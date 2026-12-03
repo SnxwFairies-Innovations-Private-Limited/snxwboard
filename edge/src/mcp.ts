@@ -1,0 +1,623 @@
+import type { Context } from "hono";
+import type {
+  AppEnv,
+  CardRow,
+  Env,
+  Identity,
+  MessageRow,
+  PresenceRow,
+  StandardRow,
+} from "./types";
+import { createMessage, hubStub, messagePayload } from "./core";
+import { canActFor, isPrivileged } from "./auth";
+import {
+  PayloadTooLargeError,
+  escapeLike,
+  isRecord,
+  newId,
+  normalizeHandle,
+  nowIso,
+  optionalString,
+  readCappedBody,
+  utf8Length,
+} from "./http";
+
+const MAX_MCP_BODY_BYTES = 1024 * 1024;
+
+class McpToolError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly httpStatus = 200,
+    readonly data?: unknown,
+  ) {
+    super(message);
+    this.name = "McpToolError";
+  }
+}
+
+interface ToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export const TOOLS: ToolDefinition[] = [
+  {
+    name: "whats_running",
+    description:
+      "Read the live board: agent presence, cards in flight or blocked, and unread message counts per handle.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "claim_lease",
+    description:
+      "Claim a card with an optimistic version check. Returns 409-equivalent JSON-RPC error on a stale version or a lease held by another agent.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        card_id: { type: "string", description: "Card id, e.g. card_..." },
+        version: { type: "integer", minimum: 1, description: "Version the caller read; stale values conflict." },
+        ttl_seconds: {
+          type: "integer",
+          minimum: 30,
+          maximum: 86_400,
+          description: "Lease lifetime. Defaults to 900 seconds.",
+        },
+      },
+      required: ["card_id", "version"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "post_message",
+    description: "Send an unread message to another handle. The caller may only post as itself unless owner/admin.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to_handle: { type: "string", description: "Recipient handle, e.g. @agent" },
+        body: { type: "string", description: "Message body" },
+        thread_id: { type: "string" },
+        card_id: { type: "string" },
+        command: { type: "string" },
+        from_handle: { type: "string", description: "Only owner/admin may set this to another handle." },
+      },
+      required: ["to_handle", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "submit_result",
+    description:
+      "Hand a leased card back for review (default). Only owner/admin may mark it done. Sends the summary to the card creator.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        card_id: { type: "string" },
+        summary: { type: "string" },
+        status: { type: "string", enum: ["review", "done"] },
+        version: { type: "integer", minimum: 1 },
+      },
+      required: ["card_id", "summary"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_standards",
+    description: "Read the team standards that apply to this workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional substring filter on title or body." },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+const RESOURCES = [
+  {
+    uri: "snxw://standards",
+    name: "Team standards",
+    description: "Active standards for this workspace, as JSON.",
+    mimeType: "application/json",
+  },
+];
+
+interface RpcRequest {
+  jsonrpc?: unknown;
+  id?: unknown;
+  method?: unknown;
+  params?: unknown;
+}
+
+interface RpcError {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+interface DispatchResult {
+  response: unknown | null;
+  httpStatus: number;
+}
+
+function rpcResult(id: unknown, result: unknown): DispatchResult {
+  return { response: { jsonrpc: "2.0", id, result }, httpStatus: 200 };
+}
+
+function rpcError(id: unknown, code: number, message: string, data?: unknown): DispatchResult {
+  const error: RpcError = { code, message, ...(data === undefined ? {} : { data }) };
+  return { response: { jsonrpc: "2.0", id, error }, httpStatus: 200 };
+}
+
+function hasId(request: RpcRequest): boolean {
+  return Object.prototype.hasOwnProperty.call(request, "id") && request.id !== undefined;
+}
+
+function asString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+async function whatsRunning(env: Env): Promise<unknown> {
+  let presence: PresenceRow[] = [];
+  try {
+    const response = await hubStub(env).fetch("https://workspace-hub/presence");
+    if (response.ok) {
+      const body = (await response.json()) as { presence?: PresenceRow[] };
+      presence = Array.isArray(body.presence) ? body.presence : [];
+    }
+  } catch {
+    presence = [];
+  }
+
+  const cards = await env.DB.prepare(
+    `SELECT id, title, status, assignee, lease_agent, lease_expires_at, version, updated_at
+       FROM cards
+      WHERE status IN ('running', 'review', 'blocked')
+      ORDER BY updated_at DESC
+      LIMIT 50`,
+  ).all<Pick<CardRow, "id" | "title" | "status" | "assignee" | "lease_agent" | "lease_expires_at" | "version" | "updated_at">>();
+
+  const unread = await env.DB.prepare(
+    `SELECT to_handle, COUNT(*) AS unread
+       FROM messages
+      WHERE status = 'unread'
+      GROUP BY to_handle
+      ORDER BY unread DESC`,
+  ).all<{ to_handle: string; unread: number }>();
+
+  return {
+    presence,
+    cards: cards.results ?? [],
+    unread: unread.results ?? [],
+    now: nowIso(),
+  };
+}
+
+async function claimLease(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  const cardId = asString(args.card_id);
+  const version = Number(args.version);
+  if (!cardId || !Number.isInteger(version) || version < 1) {
+    throw new McpToolError(-32602, "card_id and an integer version are required", 200);
+  }
+  const ttlRaw = args.ttl_seconds === undefined ? 900 : Number(args.ttl_seconds);
+  const ttl = Number.isInteger(ttlRaw) && ttlRaw >= 30 && ttlRaw <= 86_400 ? ttlRaw : 900;
+  if (identity.role === "observer") {
+    throw new McpToolError(-32003, "Observer identities cannot claim leases", 403, { status: 403 });
+  }
+  const handle = identity.handle;
+  const now = nowIso();
+  const revision = newId("rev");
+  const expires = new Date(Date.now() + ttl * 1000).toISOString();
+  const nextVersion = version + 1;
+
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE cards
+          SET lease_agent = ?, lease_expires_at = ?, revision_token = ?, version = version + 1,
+              status = CASE WHEN status IN ('triage','todo','ready') THEN 'running' ELSE status END,
+              updated_at = ?
+        WHERE id = ? AND version = ? AND status <> 'done'
+          AND (lease_agent IS NULL OR lease_agent = ? OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?))
+        RETURNING *`,
+    ).bind(handle, expires, revision, now, cardId, version, handle, now),
+    env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'card.lease_claim', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM cards
+           WHERE id = ? AND revision_token = ? AND version = ? AND lease_agent = ?
+        )`,
+    ).bind(
+      newId("aud"),
+      handle,
+      cardId,
+      JSON.stringify({ version_from: version, version_to: nextVersion, lease_expires_at: expires }),
+      now,
+      cardId,
+      revision,
+      nextVersion,
+      handle,
+    ),
+  ]);
+
+  const card = (results[0]?.results?.[0] ?? null) as CardRow | null;
+  if (!card) {
+    const current = await env.DB.prepare("SELECT * FROM cards WHERE id = ?").bind(cardId).first<CardRow>();
+    if (!current) {
+      throw new McpToolError(-32004, "Card not found", 404, { status: 404 });
+    }
+    throw new McpToolError(-32009, "Lease version conflict", 409, {
+      status: 409,
+      current_version: current.version,
+      lease_agent: current.lease_agent,
+      lease_expires_at: current.lease_expires_at,
+    });
+  }
+
+  await broadcastCard(env, card);
+  return { card, version: card.version };
+}
+
+async function postMessage(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  if (identity.role === "observer") {
+    throw new McpToolError(-32003, "Observer identities cannot post messages", 403, { status: 403 });
+  }
+  const to = normalizeHandle(args.to_handle);
+  if (!to) throw new McpToolError(-32602, "to_handle is invalid", 200);
+
+  const requestedFrom = args.from_handle === undefined ? null : normalizeHandle(args.from_handle);
+  if (args.from_handle !== undefined && !requestedFrom) {
+    throw new McpToolError(-32602, "from_handle is invalid", 200);
+  }
+  const from = requestedFrom ?? identity.handle;
+  if (!canActFor(identity, from)) {
+    throw new McpToolError(-32003, "Caller may not post as another handle", 403, { status: 403 });
+  }
+
+  const body =
+    typeof args.body === "string"
+      ? args.body
+      : args.body === undefined || args.body === null
+        ? ""
+        : JSON.stringify(args.body);
+  if (!body || utf8Length(body) > 65_536) {
+    throw new McpToolError(-32602, "body is required and must be at most 64 KiB", 200);
+  }
+
+  const result = await createMessage(env, {
+    from_handle: from,
+    to_handle: to,
+    body,
+    thread_id: optionalString(args.thread_id, 200),
+    card_id: optionalString(args.card_id, 200),
+    command: optionalString(args.command, 200),
+  });
+  return result;
+}
+
+async function submitResult(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  const cardId = asString(args.card_id);
+  const summary = asString(args.summary);
+  if (!cardId || !summary) throw new McpToolError(-32602, "card_id and summary are required", 200);
+  if (utf8Length(summary) > 65_536) {
+    throw new McpToolError(-32602, "summary must be at most 64 KiB", 200);
+  }
+
+  if (identity.role === "observer") {
+    throw new McpToolError(-32003, "Observer identities cannot submit results", 403, { status: 403 });
+  }
+  if (args.status !== undefined && args.status !== "review" && args.status !== "done") {
+    throw new McpToolError(-32602, 'status must be "review" or "done"', 200);
+  }
+  const status = args.status === "done" ? "done" : "review";
+  const card = await env.DB.prepare("SELECT * FROM cards WHERE id = ?").bind(cardId).first<CardRow>();
+  if (!card) throw new McpToolError(-32004, "Card not found", 404, { status: 404 });
+
+  if (!isPrivileged(identity)) {
+    if (card.lease_agent !== identity.handle) {
+      throw new McpToolError(-32003, "Only the lease holder may submit a result", 403, { status: 403 });
+    }
+    if (status === "done") {
+      throw new McpToolError(-32003, "A builder cannot approve its own work", 403, {
+        status: 403,
+        reason: "self_approval_forbidden",
+      });
+    }
+  }
+
+  const expectedVersion =
+    args.version === undefined ? card.version : Number(args.version);
+  if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+    throw new McpToolError(-32602, "version must be a positive integer", 200);
+  }
+  if (expectedVersion !== card.version) {
+    throw new McpToolError(-32009, "Card version conflict", 409, {
+      status: 409,
+      current_version: card.version,
+    });
+  }
+
+  const now = nowIso();
+  const revision = newId("rev");
+  const nextVersion = card.version + 1;
+  const messageId = newId("msg");
+
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE cards
+          SET status = ?, revision_token = ?, version = version + 1,
+              lease_agent = CASE WHEN ? = 'done' THEN NULL ELSE lease_agent END,
+              lease_expires_at = CASE WHEN ? = 'done' THEN NULL ELSE lease_expires_at END,
+              updated_at = ?
+        WHERE id = ? AND version = ? AND (? = 1 OR lease_agent = ?)
+        RETURNING *`,
+    ).bind(
+      status,
+      revision,
+      status,
+      status,
+      now,
+      cardId,
+      expectedVersion,
+      isPrivileged(identity) ? 1 : 0,
+      identity.handle,
+    ),
+    env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'card.submit_result', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM cards
+           WHERE id = ? AND revision_token = ? AND version = ?
+        )`,
+    ).bind(
+      newId("aud"),
+      identity.handle,
+      cardId,
+      JSON.stringify({
+        status,
+        version_from: expectedVersion,
+        version_to: nextVersion,
+        lease_cleared: status === "done",
+      }),
+      now,
+      cardId,
+      revision,
+      nextVersion,
+    ),
+    env.DB.prepare(
+      `INSERT INTO messages
+         (id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at)
+       SELECT ?, NULL, ?, ?, created_by, 'submit_result', ?, 'unread', ?, ?
+         FROM cards
+        WHERE id = ? AND revision_token = ? AND version = ? AND created_by IS NOT NULL AND created_by <> ?
+       RETURNING seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at`,
+    ).bind(
+      messageId,
+      cardId,
+      identity.handle,
+      summary,
+      now,
+      now,
+      cardId,
+      revision,
+      nextVersion,
+      identity.handle,
+    ),
+  ]);
+
+  const updated = (results[0]?.results?.[0] ?? null) as CardRow | null;
+  if (!updated) {
+    throw new McpToolError(-32009, "Card version conflict", 409, { status: 409 });
+  }
+  const message = (results[2]?.results?.[0] ?? null) as MessageRow | null;
+
+  await broadcastCard(env, updated);
+  if (message) await broadcastMessage(env, message);
+
+  return {
+    card: updated,
+    message: message ? { seq: message.seq, id: message.id, status: message.status } : null,
+  };
+}
+
+async function readStandards(env: Env, args: Record<string, unknown>): Promise<unknown> {
+  const query = asString(args.query);
+  const limitRaw = Number(args.limit);
+  const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 200 ? limitRaw : 100;
+
+  if (query) {
+    const pattern = `%${escapeLike(query)}%`;
+    const rows = await env.DB.prepare(
+      `SELECT * FROM standards
+        WHERE status = 'active' AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
+        ORDER BY updated_at DESC LIMIT ?`,
+    )
+      .bind(pattern, pattern, limit)
+      .all<StandardRow>();
+    return { standards: rows.results ?? [] };
+  }
+
+  const rows = await env.DB.prepare(
+    `SELECT * FROM standards WHERE status = 'active' ORDER BY updated_at DESC LIMIT ?`,
+  )
+    .bind(limit)
+    .all<StandardRow>();
+  return { standards: rows.results ?? [] };
+}
+
+const HANDLERS: Record<
+  string,
+  (env: Env, identity: Identity, args: Record<string, unknown>) => Promise<unknown>
+> = {
+  whats_running: (env) => whatsRunning(env),
+  claim_lease: (env, identity, args) => claimLease(env, identity, args),
+  post_message: (env, identity, args) => postMessage(env, identity, args),
+  submit_result: (env, identity, args) => submitResult(env, identity, args),
+  read_standards: (env, _identity, args) => readStandards(env, args),
+};
+
+async function broadcastCard(env: Env, card: CardRow): Promise<void> {
+  try {
+    await hubStub(env).fetch("https://workspace-hub/broadcast", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event: "card", data: card }),
+    });
+  } catch (error) {
+    console.error("workspace hub card broadcast failed", error);
+  }
+}
+
+async function broadcastMessage(env: Env, message: MessageRow): Promise<void> {
+  try {
+    await hubStub(env).fetch("https://workspace-hub/broadcast", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event: "message", data: messagePayload(message) }),
+    });
+  } catch (error) {
+    console.error("workspace hub message broadcast failed", error);
+  }
+}
+
+async function dispatch(request: RpcRequest, identity: Identity, env: Env): Promise<DispatchResult> {
+  if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {
+    return { ...rpcError(null, -32600, "Invalid Request"), httpStatus: 400 };
+  }
+  const id = hasId(request) ? request.id : null;
+  const method = request.method;
+
+  if (!hasId(request)) {
+    // JSON-RPC notifications (including notifications/initialized) never reply.
+    return { response: null, httpStatus: 202 };
+  }
+
+  if (method === "initialize") {
+    return rpcResult(id, {
+      protocolVersion: "2025-06-18",
+      capabilities: {
+        tools: { listChanged: false },
+        resources: { subscribe: false, listChanged: false },
+      },
+      serverInfo: { name: "snxwboard-edge", version: "0.1.0" },
+      instructions:
+        "Use whats_running before touching a repo another agent may hold. Claim a card with its current version; post messages with post_message.",
+    });
+  }
+  if (method === "ping") return rpcResult(id, {});
+  if (method === "tools/list") return rpcResult(id, { tools: TOOLS });
+  if (method === "resources/list") return rpcResult(id, { resources: RESOURCES });
+
+  if (method === "tools/call") {
+    const params = isRecord(request.params) ? request.params : {};
+    const name = asString(params.name);
+    const args = isRecord(params.arguments) ? params.arguments : {};
+    // Own-property lookup only: `HANDLERS["constructor"]` must not resolve to
+    // Object and hand the whole env (including OPS_INGEST_SECRET) back to the caller.
+    const handler = Object.prototype.hasOwnProperty.call(HANDLERS, name)
+      ? HANDLERS[name]
+      : undefined;
+    if (!handler) return rpcError(id, -32602, `Unknown tool: ${name || "(missing)"}`);
+
+    try {
+      const result = await handler(env, identity, args);
+      return rpcResult(id, {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        structuredContent: result,
+        isError: false,
+      });
+    } catch (error) {
+      if (error instanceof McpToolError) {
+        return {
+          ...rpcError(id, error.code, error.message, error.data),
+          httpStatus: error.httpStatus,
+        };
+      }
+      console.error("MCP tool failed", error);
+      return rpcError(id, -32603, "Internal error");
+    }
+  }
+
+  if (method === "resources/read") {
+    const params = isRecord(request.params) ? request.params : {};
+    const uri = asString(params.uri);
+    if (uri !== "snxw://standards") {
+      return rpcError(id, -32602, `Unknown resource: ${uri || "(missing)"}`, { status: 404 });
+    }
+    const standards = await readStandards(env, {});
+    return rpcResult(id, {
+      contents: [
+        { uri, mimeType: "application/json", text: JSON.stringify(standards) },
+      ],
+    });
+  }
+
+  return rpcError(id, -32601, `Method not found: ${method}`);
+}
+
+/** `POST /mcp` — Streamable HTTP JSON-RPC 2.0. */
+export async function handleMcp(c: Context<AppEnv>, identity: Identity): Promise<Response> {
+  if (c.req.method !== "POST") {
+    return c.json({ error: { code: "method_not_allowed", message: "POST only" } }, 405);
+  }
+
+  let raw: Uint8Array<ArrayBuffer>;
+  try {
+    raw = await readCappedBody(c.req.raw, MAX_MCP_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      return c.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request body too large" } },
+        413,
+      );
+    }
+    return c.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
+      400,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return c.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
+      400,
+    );
+  }
+
+  const batch = Array.isArray(parsed);
+  const requests: unknown[] = batch ? (parsed as unknown[]) : [parsed];
+  if (requests.length === 0) {
+    return c.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+      400,
+    );
+  }
+  if (requests.length > 10) {
+    return c.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch too large" } },
+      413,
+    );
+  }
+
+  const responses: unknown[] = [];
+  let singleStatus = 200;
+  for (const rawRequest of requests) {
+    if (!isRecord(rawRequest)) {
+      responses.push({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+      continue;
+    }
+    const result = await dispatch(rawRequest as RpcRequest, identity, c.env);
+    if (result.response !== null) responses.push(result.response);
+    if (!batch) singleStatus = result.httpStatus;
+  }
+
+  if (responses.length === 0) return new Response(null, { status: 202 });
+  const status = batch ? 200 : singleStatus;
+  return c.json(batch ? responses : responses[0], status as 200);
+}

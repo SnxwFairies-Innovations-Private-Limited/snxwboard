@@ -1,0 +1,226 @@
+import { describe, expect, it } from "vitest";
+import { app } from "../src/index";
+import { createTestContext, TEST_OPS_SECRET } from "./harness";
+import type { Env } from "../src/types";
+
+const encoder = new TextEncoder();
+
+function bytesOf(text: string): Uint8Array<ArrayBuffer> {
+  return encoder.encode(text) as Uint8Array<ArrayBuffer>;
+}
+
+async function sign(timestamp: string, body: Uint8Array<ArrayBuffer>, secret = TEST_OPS_SECRET): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signed = new Uint8Array(new ArrayBuffer(timestamp.length + 1 + body.byteLength));
+  signed.set(encoder.encode(`${timestamp}.`), 0);
+  signed.set(body, timestamp.length + 1);
+  const digest = await crypto.subtle.sign("HMAC", key, signed);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function signRaw(body: Uint8Array<ArrayBuffer>, secret = TEST_OPS_SECRET): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const digest = await crypto.subtle.sign("HMAC", key, body);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function gzip(body: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  const stream = new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer()) as Uint8Array<ArrayBuffer>;
+}
+
+async function postOps(
+  env: Env,
+  body: Uint8Array<ArrayBuffer>,
+  options: { timestamp?: string; signature?: string; encoding?: string; mode?: "prefixed" | "raw" } = {},
+): Promise<Response> {
+  const timestamp = options.timestamp ?? String(Math.floor(Date.now() / 1000));
+  const signature =
+    options.signature ??
+    (options.mode === "raw" ? await signRaw(body) : await sign(timestamp, body));
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-ops-timestamp": timestamp,
+    "x-ops-signature": `sha256=${signature}`,
+  };
+  if (options.encoding) headers["content-encoding"] = options.encoding;
+  return app.request(
+    "/v1/ops/events",
+    { method: "POST", headers, body },
+    env,
+  );
+}
+
+describe("ops ingest", () => {
+  it("accepts a correctly signed batch and writes it to D1", async () => {
+    const { env, db } = createTestContext();
+    const body = bytesOf(
+      JSON.stringify({ events: [{ id: "evt_1", type: "deploy", source: "ci", payload: { ok: true } }] }),
+    );
+    const response = await postOps(env, body);
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as { accepted: number; duplicates: number };
+    expect(result.accepted).toBe(1);
+    expect(result.duplicates).toBe(0);
+
+    const row = db.one<{ id: string; type: string; source: string; payload: string }>(
+      "SELECT id, type, source, payload FROM ops_events WHERE id = ?",
+      "evt_1",
+    );
+    expect(row).toMatchObject({ id: "evt_1", type: "deploy", source: "ci" });
+    expect(JSON.parse(row!.payload)).toEqual({ ok: true });
+  });
+
+  it("accepts the contract's raw-body signature as well as the timestamp-prefixed form", async () => {
+    const { env } = createTestContext();
+    const body = encoder.encode(JSON.stringify({ id: "evt_raw", type: "raw-signed" }));
+    const response = await postOps(env, body, { mode: "raw" });
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { accepted: number }).accepted).toBe(1);
+  });
+
+  it("is idempotent without an explicit id when the same body is re-sent", async () => {
+    const { env, db } = createTestContext();
+    const body = encoder.encode(JSON.stringify({ type: "deploy", payload: { revision: 7 } }));
+    expect((await postOps(env, body)).status).toBe(200);
+    const second = await postOps(env, body);
+    expect(second.status).toBe(200);
+    const result = (await second.json()) as { accepted: number; duplicates: number };
+    expect(result.accepted).toBe(0);
+    expect(result.duplicates).toBe(1);
+    expect(db.query("SELECT seq FROM ops_events WHERE type = 'deploy'")).toHaveLength(1);
+  });
+
+  it("rejects an invalid signature", async () => {
+    const { env } = createTestContext();
+    const body = bytesOf(JSON.stringify({ type: "deploy" }));
+    const response = await postOps(env, body, { signature: "0".repeat(64) });
+    expect(response.status).toBe(401);
+  });
+
+  it("rejects a replayed timestamp outside the 300 second window", async () => {
+    const { env } = createTestContext();
+    const body = bytesOf(JSON.stringify({ type: "deploy" }));
+    const stale = String(Math.floor(Date.now() / 1000) - 301);
+    const response = await postOps(env, body, { timestamp: stale, signature: await sign(stale, body) });
+    expect(response.status).toBe(401);
+  });
+
+  it("rejects missing signature headers", async () => {
+    const { env } = createTestContext();
+    const response = await app.request(
+      "/v1/ops/events",
+      { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+      env,
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it("accepts gzip bodies and enforces the size limit after inflating", async () => {
+    const { env } = createTestContext();
+    const plain = bytesOf(JSON.stringify({ id: "evt_gz", type: "gzip" }));
+    const compressed = await gzip(plain);
+    const response = await postOps(env, compressed, { encoding: "gzip" });
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as { accepted: number };
+    expect(result.accepted).toBe(1);
+  });
+
+  it("rejects a body that decompresses past 1 MB", async () => {
+    const { env } = createTestContext();
+    const huge = new Uint8Array(1024 * 1024 + 1);
+    huge.fill(0x20);
+    const compressed = await gzip(huge);
+    const response = await postOps(env, compressed, { encoding: "gzip" });
+    expect(response.status).toBe(413);
+  });
+
+  it("rejects a raw body over 1 MB", async () => {
+    const { env } = createTestContext();
+    const huge = new Uint8Array(1024 * 1024 + 1);
+    const response = await postOps(env, huge);
+    expect(response.status).toBe(413);
+  });
+
+  it("is idempotent for a repeated event id inside the signing window", async () => {
+    const { env, db } = createTestContext();
+    const body = bytesOf(JSON.stringify({ id: "evt_same", type: "deploy" }));
+    expect((await postOps(env, body)).status).toBe(200);
+    const second = await postOps(env, body);
+    expect(second.status).toBe(200);
+    const result = (await second.json()) as { accepted: number; duplicates: number };
+    expect(result.accepted).toBe(0);
+    expect(result.duplicates).toBe(1);
+    const count = db.one<{ c: number }>("SELECT COUNT(*) AS c FROM ops_events WHERE id = ?", "evt_same");
+    expect(count?.c).toBe(1);
+  });
+
+  it("rejects an unsupported content encoding", async () => {
+    const { env } = createTestContext();
+    const body = bytesOf(JSON.stringify({ type: "deploy" }));
+    const response = await postOps(env, body, { encoding: "br" });
+    expect(response.status).toBe(415);
+  });
+
+  it("returns 503 when ops ingest is not configured", async () => {
+    const { env } = createTestContext();
+    const unconfigured: Env = { ...env, OPS_INGEST_SECRET: undefined };
+    const body = bytesOf(JSON.stringify({ type: "deploy" }));
+    const response = await postOps(unconfigured, body);
+    expect(response.status).toBe(503);
+
+    const blankSecret: Env = { ...env, OPS_INGEST_SECRET: "   " };
+    const blankRes = await postOps(blankSecret, body);
+    expect(blankRes.status).toBe(503);
+  });
+
+  it("rejects a future timestamp outside the 300 second window", async () => {
+    const { env } = createTestContext();
+    const body = bytesOf(JSON.stringify({ type: "deploy" }));
+    const future = String(Math.floor(Date.now() / 1000) + 301);
+    const response = await postOps(env, body, { timestamp: future, signature: await sign(future, body) });
+    expect(response.status).toBe(401);
+  });
+
+  it("rejects an oversized body even when Content-Length lies", async () => {
+    const { env } = createTestContext();
+    const huge = new Uint8Array(1024 * 1024 + 1);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = await sign(timestamp, huge);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(huge);
+        controller.close();
+      },
+    });
+    const response = await app.request(
+      "/v1/ops/events",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": "16",
+          "x-ops-timestamp": timestamp,
+          "x-ops-signature": `sha256=${signature}`,
+        },
+        body: stream,
+        // @ts-expect-error Node fetch supports duplex for streaming request bodies.
+        duplex: "half",
+      },
+      env,
+    );
+    expect(response.status).toBe(413);
+  });
+});
