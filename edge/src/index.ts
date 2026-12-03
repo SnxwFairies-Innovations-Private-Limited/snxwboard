@@ -30,6 +30,7 @@ import { handleOpsEvent } from "./ops";
 import { handleMcp } from "./mcp";
 import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
+import { corsMiddleware } from "./cors";
 
 export { WorkspaceHub };
 
@@ -50,6 +51,8 @@ app.use("*", async (c, next) => {
   c.header("referrer-policy", "no-referrer");
   if (!c.res.headers.has("cache-control")) c.header("cache-control", "no-store");
 });
+
+app.use("*", corsMiddleware);
 
 // Machine ingest is authenticated by its HMAC, not by a bearer token.
 app.use("/v1/*", async (c, next) => {

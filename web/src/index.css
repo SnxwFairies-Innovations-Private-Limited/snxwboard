@@ -1,0 +1,327 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  /* Owner altitude gradients (180-degree, 4 stops each) */
+  --gradient-sunrise: linear-gradient(180deg, #FEE2CE 0%, #FDD2C7 35%, #FCA3A4 70%, #E78DA5 100%);
+  --gradient-cloud-line: linear-gradient(180deg, #B7E3FB 0%, #ABE0FD 35%, #B7CAFA 70%, #E4C3EA 100%);
+  --gradient-cruising: linear-gradient(180deg, #64C5FC 0%, #59B6FD 35%, #4B9EF4 70%, #3A86EB 100%);
+  --gradient-stratosphere: linear-gradient(180deg, #6F96F0 0%, #628DEC 35%, #626ACE 70%, #4854B7 100%);
+
+  /* Light theme — built on Cloud Line and Sunrise */
+  --bg-canvas: #F4F8FD;
+  --bg-surface: #FFFFFF;
+  --bg-surface-muted: #EDF3FC;
+  --bg-surface-accent: #FFF4ED;
+  --border-subtle: #C7D7EC;
+  --text-primary: #0B1528;
+  --text-secondary: #293954;
+  --text-muted: #465873;
+  --btn-primary-fg: #091326;
+  --btn-secondary-bg: #101D38;
+  --btn-secondary-fg: #F4F8FD;
+  --btn-approve-bg: #046C4E;
+  --btn-approve-fg: #FFFFFF;
+  --btn-revise-bg: #9A3F06;
+  --btn-revise-fg: #FFFFFF;
+  --link-fg: #124DA3;
+
+  /* Four clear signal states */
+  --sig-running-fg: #124DA3;
+  --sig-running-bg: #E3F2FD;
+  --sig-running-dot: #2563EB;
+  --sig-running-border: #93C5FD;
+
+  --sig-needs-fg: #8C3B07;
+  --sig-needs-bg: #FEF0DC;
+  --sig-needs-dot: #C25E0A;
+  --sig-needs-border: #F6B87A;
+
+  --sig-shipped-fg: #065F46;
+  --sig-shipped-bg: #DCFCE7;
+  --sig-shipped-dot: #059669;
+  --sig-shipped-border: #86EFAC;
+
+  --sig-failed-fg: #991B1B;
+  --sig-failed-bg: #FEE2E2;
+  --sig-failed-dot: #DC2626;
+  --sig-failed-border: #FCA5A5;
+}
+
+.dark {
+  /* Dark theme — Stratosphere deepened toward navy */
+  --bg-canvas: #0B1026;
+  --bg-surface: #121936;
+  --bg-surface-muted: #182247;
+  --bg-surface-accent: #202B5C;
+  --border-subtle: #2D3C73;
+  --text-primary: #F2F6FF;
+  --text-secondary: #C8D6F7;
+  --text-muted: #9BAFE3;
+  --btn-primary-fg: #091326;
+  --btn-secondary-bg: #E6EEFC;
+  --btn-secondary-fg: #0B1026;
+  --btn-approve-bg: #065F46;
+  --btn-approve-fg: #ECFDF5;
+  --btn-revise-bg: #92400E;
+  --btn-revise-fg: #FEF3C7;
+  --link-fg: #8CCBFF;
+
+  --sig-running-fg: #85D0FF;
+  --sig-running-bg: #10264C;
+  --sig-running-dot: #64C5FC;
+  --sig-running-border: #2F5FA3;
+
+  --sig-needs-fg: #FCD34D;
+  --sig-needs-bg: #33240F;
+  --sig-needs-dot: #F59E0B;
+  --sig-needs-border: #7C5318;
+
+  --sig-shipped-fg: #6EE7B7;
+  --sig-shipped-bg: #0E2E26;
+  --sig-shipped-dot: #34D399;
+  --sig-shipped-border: #1F6B56;
+
+  --sig-failed-fg: #FCA5A5;
+  --sig-failed-bg: #3D1623;
+  --sig-failed-dot: #F87171;
+  --sig-failed-border: #883049;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-tap-highlight-color: transparent;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Altitude atmospheric canvas backdrop */
+.altitude-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(ellipse 80% 42% at 18% 0%, rgba(183, 227, 251, 0.42), transparent 70%),
+    radial-gradient(ellipse 65% 36% at 88% 4%, rgba(254, 226, 206, 0.46), transparent 68%);
+}
+
+.dark .altitude-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(ellipse 85% 44% at 16% 0%, rgba(111, 150, 240, 0.2), transparent 68%),
+    radial-gradient(ellipse 70% 38% at 86% 6%, rgba(72, 84, 183, 0.24), transparent 70%);
+}
+
+/* Signature 3px altitude horizon bar */
+.altitude-horizon {
+  height: 3px;
+  background-image: linear-gradient(
+    90deg,
+    #FEE2CE 0%,
+    #FCA3A4 22%,
+    #B7E3FB 46%,
+    #64C5FC 68%,
+    #6F96F0 86%,
+    #4854B7 100%
+  );
+}
+
+.brand-mark {
+  background-image: var(--gradient-cloud-line);
+  color: #091326;
+}
+
+.dark .brand-mark {
+  background-image: var(--gradient-cruising);
+  color: #091326;
+}
+
+/* Semantic surfaces */
+.surface-panel {
+  background-color: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+
+.surface-muted {
+  background-color: var(--bg-surface-muted);
+  border-color: var(--border-subtle);
+}
+
+.surface-accent {
+  background-color: var(--bg-surface-accent);
+  border-color: var(--border-subtle);
+}
+
+.surface-header {
+  background-color: rgba(255, 255, 255, 0.88);
+  border-color: var(--border-subtle);
+}
+
+.dark .surface-header {
+  background-color: rgba(11, 16, 38, 0.88);
+  border-color: var(--border-subtle);
+}
+
+.surface-sunrise-wash {
+  background-color: var(--bg-surface-accent);
+  background-image: linear-gradient(180deg, rgba(254, 226, 206, 0.45) 0%, rgba(253, 210, 199, 0.16) 100%);
+  border-color: var(--sig-needs-border);
+}
+
+.dark .surface-sunrise-wash {
+  background-color: var(--bg-surface-accent);
+  background-image: linear-gradient(180deg, rgba(111, 150, 240, 0.14) 0%, rgba(72, 84, 183, 0.18) 100%);
+  border-color: var(--border-subtle);
+}
+
+/* Text tokens */
+.text-ink {
+  color: var(--text-primary);
+}
+
+.text-ink-secondary {
+  color: var(--text-secondary);
+}
+
+.text-ink-muted {
+  color: var(--text-muted);
+}
+
+.safe-link {
+  color: var(--link-fg);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Primary action built on Cruising 180-deg altitude gradient */
+.btn-cruising {
+  background-image: var(--gradient-cruising);
+  color: var(--btn-primary-fg);
+  border: 1px solid #3A86EB;
+}
+
+.btn-cruising:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.btn-secondary {
+  background-color: var(--btn-secondary-bg);
+  color: var(--btn-secondary-fg);
+}
+
+.btn-approve {
+  background-color: var(--btn-approve-bg);
+  color: var(--btn-approve-fg);
+}
+
+.btn-revise-solid {
+  background-color: var(--btn-revise-bg);
+  color: var(--btn-revise-fg);
+}
+
+/* Signal badges & dots */
+.signal-running {
+  color: var(--sig-running-fg);
+  background-color: var(--sig-running-bg);
+  border-color: var(--sig-running-border);
+}
+.dot-running {
+  background-color: var(--sig-running-dot);
+}
+
+.signal-needs-you {
+  color: var(--sig-needs-fg);
+  background-color: var(--sig-needs-bg);
+  border-color: var(--sig-needs-border);
+}
+.dot-needs-you {
+  background-color: var(--sig-needs-dot);
+}
+
+.signal-shipped {
+  color: var(--sig-shipped-fg);
+  background-color: var(--sig-shipped-bg);
+  border-color: var(--sig-shipped-border);
+}
+.dot-shipped {
+  background-color: var(--sig-shipped-dot);
+}
+
+.signal-failed {
+  color: var(--sig-failed-fg);
+  background-color: var(--sig-failed-bg);
+  border-color: var(--sig-failed-border);
+}
+.dot-failed {
+  background-color: var(--sig-failed-dot);
+}
+
+/* Precision form controls */
+.field-input {
+  background-color: var(--bg-surface-muted);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.field-input::placeholder {
+  color: var(--text-muted);
+}
+
+.field-input:focus {
+  border-color: #3A86EB;
+  outline: 2px solid rgba(58, 134, 235, 0.25);
+  outline-offset: 0;
+}
+
+/* Subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(111, 150, 240, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(98, 141, 236, 0.55);
+}
+
+/* Diff line highlighting */
+.diff-add {
+  background-color: var(--sig-shipped-bg);
+  color: var(--sig-shipped-fg);
+}
+
+.diff-del {
+  background-color: var(--sig-failed-bg);
+  color: var(--sig-failed-fg);
+}
+
+.diff-hunk {
+  background-color: var(--sig-running-bg);
+  color: var(--sig-running-fg);
+}
