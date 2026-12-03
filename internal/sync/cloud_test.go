@@ -821,3 +821,764 @@ func TestCloudBridgeInboundSSEIngestsSQLiteAndAcks(t *testing.T) {
 		t.Fatalf("ackedStatuses = %v, want [claimed claimed]", ackedStatuses)
 	}
 }
+
+func TestCloudBridgeInboundIngestFailureReconnectsAndRedelivers(t *testing.T) {
+	const (
+		cloudToken = "fake-cloud-token-ingest-fail"
+		opsSecret  = "fake-ops-secret-ingest-fail"
+		handle     = "@builder-1"
+		machineID  = "workstation-1"
+	)
+
+	var (
+		mu               sync.Mutex
+		seenLastEventIDs []string
+		ingestedIDs      []string
+		ackedIDs         []string
+		failNOnce        atomic.Bool
+	)
+	failNOnce.Store(true)
+
+	allAcked := make(chan struct{}, 1)
+	ackCount := atomic.Int32{}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/presence":
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/inbox/stream":
+			lastID := r.Header.Get("Last-Event-ID")
+			mu.Lock()
+			seenLastEventIDs = append(seenLastEventIDs, lastID)
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+
+			// Deliver frames strictly after Last-Event-ID, mirroring the real hub.
+			frames := []struct {
+				seq int
+				id  string
+				txt string
+			}{
+				{10, "msg_10", "first"},
+				{11, "msg_11", "fails-once"},
+				{12, "msg_12", "after-failure"},
+			}
+			after := 0
+			if lastID != "" {
+				fmt.Sscanf(lastID, "%d", &after)
+			}
+			for _, f := range frames {
+				if f.seq <= after {
+					continue
+				}
+				fmt.Fprintf(w, "id: %d\nevent: message\ndata: {\"seq\":%d,\"id\":\"%s\",\"thread_id\":\"thr_1\",\"from_handle\":\"@owner\",\"to_handle\":\"@builder-1\",\"body\":\"%s\"}\n\n",
+					f.seq, f.seq, f.id, f.txt)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			// Keep stream open until client disconnects or test ends.
+			<-r.Context().Done()
+
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/messages/") && strings.HasSuffix(r.URL.Path, "/ack"):
+			msgID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/messages/"), "/ack")
+			mu.Lock()
+			ackedIDs = append(ackedIDs, msgID)
+			mu.Unlock()
+			if ackCount.Add(1) == 3 {
+				select {
+				case allAcked <- struct{}{}:
+				default:
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             cloudToken,
+		OpsSecret:         opsSecret,
+		Handle:            handle,
+		MachineID:         machineID,
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     time.Hour,
+		ReconnectInitial:  15 * time.Millisecond,
+		ReconnectMax:      40 * time.Millisecond,
+	}, Options{
+		Ingest: func(_ context.Context, ev store.Event) error {
+			var body struct {
+				InboxID string `json:"inbox_id"`
+			}
+			_ = json.Unmarshal(ev.Body, &body)
+			if body.InboxID == "msg_11" && failNOnce.CompareAndSwap(true, false) {
+				return fmt.Errorf("ingest buffer full")
+			}
+			mu.Lock()
+			ingestedIDs = append(ingestedIDs, body.InboxID)
+			mu.Unlock()
+			return nil
+		},
+		Logger: discardLogger(),
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+	defer bridge.Stop()
+
+	select {
+	case <-allAcked:
+	case <-time.After(1500 * time.Millisecond):
+		mu.Lock()
+		gotIngested := append([]string(nil), ingestedIDs...)
+		gotAcked := append([]string(nil), ackedIDs...)
+		gotLastIDs := append([]string(nil), seenLastEventIDs...)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for all 3 messages to be acked: ingested=%v acked=%v lastEventIDs=%v curLastID=%q",
+			gotIngested, gotAcked, gotLastIDs, bridge.LastEventID())
+	}
+
+	// Give a brief window to ensure no duplicate acks arrive.
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantOrder := []string{"msg_10", "msg_11", "msg_12"}
+	if len(ingestedIDs) != len(wantOrder) {
+		t.Fatalf("ingestedIDs = %v, want %v", ingestedIDs, wantOrder)
+	}
+	for i, w := range wantOrder {
+		if ingestedIDs[i] != w {
+			t.Fatalf("ingestedIDs = %v, want %v", ingestedIDs, wantOrder)
+		}
+	}
+	if len(ackedIDs) != len(wantOrder) {
+		t.Fatalf("ackedIDs = %v, want %v (each acked exactly once)", ackedIDs, wantOrder)
+	}
+	for i, w := range wantOrder {
+		if ackedIDs[i] != w {
+			t.Fatalf("ackedIDs = %v, want %v", ackedIDs, wantOrder)
+		}
+	}
+	if len(seenLastEventIDs) < 2 || seenLastEventIDs[0] != "" || seenLastEventIDs[1] != "10" {
+		t.Fatalf("seenLastEventIDs = %v, want reconnect with Last-Event-ID=10", seenLastEventIDs)
+	}
+	if got := bridge.LastEventID(); got != "12" {
+		t.Fatalf("LastEventID = %q, want 12", got)
+	}
+}
+
+func decodeOpsEnvelope(t *testing.T, raw []byte) OpsEventEnvelope {
+	t.Helper()
+	plain, err := gunzipBytes(raw)
+	if err != nil {
+		t.Fatalf("gunzip ops body: %v", err)
+	}
+	var env OpsEventEnvelope
+	if err := json.Unmarshal(plain, &env); err != nil {
+		t.Fatalf("unmarshal OpsEventEnvelope: %v", err)
+	}
+	return env
+}
+
+func TestCloudBridgeOutboundRetryTransient500DeliversOnce(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		attempts       int
+		failedIDs      []string
+		deliveredCount = make(map[string]int)
+	)
+	allDelivered := make(chan struct{}, 1)
+	const wantTotal = 5
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/presence":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/inbox/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/events":
+			raw, _ := io.ReadAll(r.Body)
+			env := decodeOpsEnvelope(t, raw)
+
+			mu.Lock()
+			attempts++
+			curAttempt := attempts
+			if curAttempt <= 2 {
+				if curAttempt == 1 {
+					for _, ev := range env.Events {
+						failedIDs = append(failedIDs, ev.ID)
+					}
+				}
+				mu.Unlock()
+				http.Error(w, "transient error", http.StatusInternalServerError)
+				return
+			}
+			for _, ev := range env.Events {
+				deliveredCount[ev.ID]++
+			}
+			done := len(deliveredCount) >= wantTotal
+			mu.Unlock()
+
+			w.WriteHeader(http.StatusOK)
+			if done {
+				select {
+				case allDelivered <- struct{}{}:
+				default:
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             "fake-cloud-token-retry500",
+		OpsSecret:         "fake-ops-secret-retry500",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     15 * time.Millisecond,
+		MaxBatchSize:      10,
+		QueueSize:         32,
+		ReconnectInitial:  15 * time.Millisecond,
+		ReconnectMax:      40 * time.Millisecond,
+	}, Options{Logger: discardLogger()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+	defer bridge.Stop()
+
+	events := make([]store.Event, wantTotal)
+	for i := range events {
+		events[i] = store.Event{
+			Seq:     int64(i + 1),
+			TS:      1700000000000 + int64(i),
+			Source:  "claude",
+			Session: "s1",
+			Kind:    fold.KindToolStart,
+			Body:    json.RawMessage(fmt.Sprintf(`{"tool":"Read","idx":%d}`, i)),
+		}
+	}
+	bridge.Enqueue(events, nil)
+
+	select {
+	case <-allDelivered:
+	case <-time.After(1500 * time.Millisecond):
+		mu.Lock()
+		gotAttempts := attempts
+		gotDelivered := fmt.Sprint(deliveredCount)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for transient 500 retry delivery: attempts=%d delivered=%s", gotAttempts, gotDelivered)
+	}
+
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts < 3 {
+		t.Fatalf("attempts = %d, want >= 3 (2 failures + 1 success)", attempts)
+	}
+	if len(failedIDs) != wantTotal {
+		t.Fatalf("first failed batch had %d events, want %d", len(failedIDs), wantTotal)
+	}
+	if len(deliveredCount) != wantTotal {
+		t.Fatalf("delivered %d unique ids, want %d: %v", len(deliveredCount), wantTotal, deliveredCount)
+	}
+	for _, id := range failedIDs {
+		if deliveredCount[id] != 1 {
+			t.Fatalf("event id %q delivered %d times on 200, want exactly 1 (all=%v)", id, deliveredCount[id], deliveredCount)
+		}
+	}
+}
+
+func TestCloudBridgeOutboundSplitBatchRetriesFailedHalf(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		failedSecond   bool
+		deliveredCount = make(map[string]int)
+		postCount      int
+	)
+	allDelivered := make(chan struct{}, 1)
+	const wantTotal = 4
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/presence":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/inbox/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/events":
+			raw, _ := io.ReadAll(r.Body)
+			env := decodeOpsEnvelope(t, raw)
+
+			mu.Lock()
+			postCount++
+			n := postCount
+			// First half succeeds; second half fails once with 500, then succeeds on retry.
+			if n == 2 && !failedSecond {
+				failedSecond = true
+				mu.Unlock()
+				http.Error(w, "second half failed", http.StatusInternalServerError)
+				return
+			}
+			for _, ev := range env.Events {
+				deliveredCount[ev.ID]++
+			}
+			done := len(deliveredCount) >= wantTotal
+			mu.Unlock()
+
+			w.WriteHeader(http.StatusOK)
+			if done {
+				select {
+				case allDelivered <- struct{}{}:
+				default:
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             "fake-cloud-token-split",
+		OpsSecret:         "fake-ops-secret-split",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     15 * time.Millisecond,
+		MaxBatchSize:      10,
+		QueueSize:         32,
+		ReconnectInitial:  15 * time.Millisecond,
+		ReconnectMax:      40 * time.Millisecond,
+	}, Options{Logger: discardLogger()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+	defer bridge.Stop()
+
+	// 4 events * ~360 KiB = ~1.44 MiB redacted JSON > 1 MiB cap -> splits into [2] + [2].
+	// Use a numeric array of 90-digit integers so redact.Redact skips string regexes cleanly.
+	num := strings.Repeat("9", 90) + ","
+	pad := "[" + strings.Repeat(num, 4000) + "1]"
+	events := make([]store.Event, wantTotal)
+	for i := range events {
+		events[i] = store.Event{
+			Seq:     int64(i + 1),
+			TS:      1700000001000 + int64(i),
+			Source:  "claude",
+			Session: "s-split",
+			Kind:    fold.KindToolStart,
+			Body:    json.RawMessage(fmt.Sprintf(`{"tool":"Read","pad":%s}`, pad)),
+		}
+	}
+	bridge.Enqueue(events, nil)
+
+	select {
+	case <-allDelivered:
+	case <-time.After(3 * time.Second):
+		mu.Lock()
+		gotPosts := postCount
+		gotDelivered := fmt.Sprint(deliveredCount)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for split batch retry: posts=%d delivered=%s", gotPosts, gotDelivered)
+	}
+
+	time.Sleep(60 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !failedSecond {
+		t.Fatal("expected split batch to make at least 2 requests so second half could fail")
+	}
+	if len(deliveredCount) != wantTotal {
+		t.Fatalf("delivered %d unique events, want %d: %v", len(deliveredCount), wantTotal, deliveredCount)
+	}
+	for id, c := range deliveredCount {
+		if c != 1 {
+			t.Fatalf("event %q delivered %d times, want 1", id, c)
+		}
+	}
+}
+
+func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
+	var (
+		logMu      sync.Mutex
+		logBuf     bytes.Buffer
+		failServer atomic.Bool
+		postCount  atomic.Int32
+		mu         sync.Mutex
+		delivered  []string
+	)
+	failServer.Store(true)
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{
+		Level: slog.LevelWarn,
+	}))
+
+	firstPost := make(chan struct{}, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/presence":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/inbox/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/events":
+			postCount.Add(1)
+			select {
+			case firstPost <- struct{}{}:
+			default:
+			}
+			if failServer.Load() {
+				http.Error(w, "permanent 500", http.StatusInternalServerError)
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			env := decodeOpsEnvelope(t, raw)
+			mu.Lock()
+			for _, ev := range env.Events {
+				delivered = append(delivered, ev.ID)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	const queueCap = 6
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             "fake-cloud-token-bound",
+		OpsSecret:         "fake-ops-secret-bound",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     15 * time.Millisecond,
+		MaxBatchSize:      6,
+		QueueSize:         queueCap,
+		ReconnectInitial:  120 * time.Millisecond,
+		ReconnectMax:      240 * time.Millisecond,
+	}, Options{Logger: logger})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+
+	// Trigger initial failure so outboundLoop enters the 120ms backoff window.
+	bridge.Enqueue([]store.Event{{
+		Seq:     1,
+		TS:      1700000002000,
+		Source:  "claude",
+		Session: "s-bound",
+		Kind:    fold.KindToolStart,
+		Body:    json.RawMessage(`{"idx":1}`),
+	}}, nil)
+	select {
+	case <-firstPost:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial failed POST")
+	}
+
+	// While backing off, flood 30 events (> queueCap) one by one; queue must stay
+	// bounded to queueCap and drop oldest first.
+	for i := 2; i <= 31; i++ {
+		bridge.Enqueue([]store.Event{{
+			Seq:     int64(i),
+			TS:      1700000002000 + int64(i),
+			Source:  "claude",
+			Session: "s-bound",
+			Kind:    fold.KindToolStart,
+			Body:    json.RawMessage(fmt.Sprintf(`{"idx":%d}`, i)),
+		}}, nil)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	// Now recover server: only the newest <= queueCap events should be delivered.
+	failServer.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(delivered)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	bridge.Stop()
+
+	mu.Lock()
+	gotDelivered := append([]string(nil), delivered...)
+	mu.Unlock()
+
+	if len(gotDelivered) == 0 || len(gotDelivered) > queueCap {
+		t.Fatalf("delivered %d events after recovery, want 1..%d (got=%v)", len(gotDelivered), queueCap, gotDelivered)
+	}
+	// Oldest event (seq 1) must have been dropped; newest event (seq 31) must be present.
+	hasNewest := false
+	for _, id := range gotDelivered {
+		if strings.Contains(id, "_1_") {
+			t.Fatalf("oldest event seq 1 was not dropped: %v", gotDelivered)
+		}
+		if strings.Contains(id, "_31_") {
+			hasNewest = true
+		}
+	}
+	if !hasNewest {
+		t.Fatalf("newest event seq 31 missing from delivered %v (expected oldest-first drop)", gotDelivered)
+	}
+
+	// Check rate-limited drop warning: must be ONE warning line stating dropped count, never one per event.
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	dropLines := 0
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if strings.Contains(line, "dropped") {
+			dropLines++
+		}
+	}
+	if dropLines != 1 {
+		t.Fatalf("expected 1 rate-limited drop warning line, got %d:\n%s", dropLines, logs)
+	}
+
+	// Second check: under a permanently failing server, retries stop after the bounded attempt count.
+	var permPosts atomic.Int32
+	permServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ops/events" {
+			permPosts.Add(1)
+			http.Error(w, "down forever", http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Path == "/v1/inbox/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer permServer.Close()
+
+	bridge2 := New(Config{
+		CloudURL:          permServer.URL,
+		Token:             "fake-cloud-token-perm",
+		OpsSecret:         "fake-ops-secret-perm",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     10 * time.Millisecond,
+		MaxBatchSize:      4,
+		QueueSize:         8,
+		ReconnectInitial:  10 * time.Millisecond,
+		ReconnectMax:      15 * time.Millisecond,
+	}, Options{Logger: discardLogger()})
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	bridge2.Start(ctx2)
+	bridge2.Enqueue([]store.Event{{Seq: 99, TS: 1700000003000, Source: "claude", Session: "s-perm", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)}}, nil)
+	time.Sleep(250 * time.Millisecond)
+	bridge2.Stop()
+
+	gotAttempts := permPosts.Load()
+	if gotAttempts < 2 || gotAttempts > 8 {
+		t.Fatalf("permanent 500 attempts = %d, want bounded retry count in [2..8]", gotAttempts)
+	}
+}
+
+func TestCloudBridgeOutboundPermanent400DoesNotLoop(t *testing.T) {
+	t.Run("400_dropped_once_no_retry_loop", func(t *testing.T) {
+		var (
+			logMu       sync.Mutex
+			logBuf      bytes.Buffer
+			posts       atomic.Int32
+			return400   atomic.Bool
+			goodArrived = make(chan struct{}, 1)
+		)
+		return400.Store(true)
+		logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/ops/events":
+				posts.Add(1)
+				if return400.Load() {
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				select {
+				case goodArrived <- struct{}{}:
+				default:
+				}
+			case "/v1/inbox/stream":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				<-r.Context().Done()
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer ts.Close()
+
+		bridge := New(Config{
+			CloudURL:          ts.URL,
+			Token:             "fake-cloud-token-400",
+			OpsSecret:         "fake-ops-secret-400",
+			Handle:            "@builder-1",
+			MachineID:         "workstation-1",
+			HeartbeatInterval: time.Hour,
+			FlushInterval:     15 * time.Millisecond,
+			MaxBatchSize:      10,
+			QueueSize:         16,
+			ReconnectInitial:  15 * time.Millisecond,
+			ReconnectMax:      30 * time.Millisecond,
+		}, Options{Logger: logger})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		bridge.Start(ctx)
+		defer bridge.Stop()
+
+		bridge.Enqueue([]store.Event{
+			{Seq: 1, TS: 1700000004000, Source: "claude", Session: "s400", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)},
+			{Seq: 2, TS: 1700000004001, Source: "claude", Session: "s400", Kind: fold.KindToolEnd, Body: json.RawMessage(`{}`)},
+			{Seq: 3, TS: 1700000004002, Source: "claude", Session: "s400", Kind: fold.KindTurnEnd, Body: json.RawMessage(`{}`)},
+		}, nil)
+
+		time.Sleep(150 * time.Millisecond)
+		if got := posts.Load(); got != 1 {
+			t.Fatalf("POST /v1/ops/events count for 400 batch = %d, want exactly 1 (must not loop)", got)
+		}
+
+		logMu.Lock()
+		logs := logBuf.String()
+		logMu.Unlock()
+		if !strings.Contains(logs, "dropped=3") {
+			t.Fatalf("expected counted drop warning with dropped=3 in logs:\n%s", logs)
+		}
+
+		// Subsequent valid events still flush cleanly once server accepts them.
+		return400.Store(false)
+		bridge.Enqueue([]store.Event{
+			{Seq: 4, TS: 1700000004003, Source: "claude", Session: "s400", Kind: fold.KindSessionStart, Body: json.RawMessage(`{}`)},
+		}, nil)
+		select {
+		case <-goodArrived:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("subsequent valid event was not delivered after 400 drop")
+		}
+	})
+
+	t.Run("413_splits_batch_and_drops_single_oversized", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			delivered   = make(map[string]int)
+			singlePosts atomic.Int32
+			rejectAll   atomic.Bool
+		)
+		bothDelivered := make(chan struct{}, 1)
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/ops/events":
+				raw, _ := io.ReadAll(r.Body)
+				env := decodeOpsEnvelope(t, raw)
+				if rejectAll.Load() {
+					singlePosts.Add(1)
+					http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+					return
+				}
+				if len(env.Events) > 1 {
+					http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+					return
+				}
+				mu.Lock()
+				for _, ev := range env.Events {
+					delivered[ev.ID]++
+				}
+				done := len(delivered) >= 2
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				if done {
+					select {
+					case bothDelivered <- struct{}{}:
+					default:
+					}
+				}
+			case "/v1/inbox/stream":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				<-r.Context().Done()
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer ts.Close()
+
+		bridge := New(Config{
+			CloudURL:          ts.URL,
+			Token:             "fake-cloud-token-413",
+			OpsSecret:         "fake-ops-secret-413",
+			Handle:            "@builder-1",
+			MachineID:         "workstation-1",
+			HeartbeatInterval: time.Hour,
+			FlushInterval:     15 * time.Millisecond,
+			MaxBatchSize:      10,
+			QueueSize:         16,
+			ReconnectInitial:  15 * time.Millisecond,
+			ReconnectMax:      30 * time.Millisecond,
+		}, Options{Logger: discardLogger()})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		bridge.Start(ctx)
+		defer bridge.Stop()
+
+		// 2-event batch gets 413 -> splits into 1 + 1 -> both succeed.
+		bridge.Enqueue([]store.Event{
+			{Seq: 1, TS: 1700000005000, Source: "claude", Session: "s413", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)},
+			{Seq: 2, TS: 1700000005001, Source: "claude", Session: "s413", Kind: fold.KindToolEnd, Body: json.RawMessage(`{}`)},
+		}, nil)
+		select {
+		case <-bothDelivered:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("timed out waiting for 413 split batch to deliver both events")
+		}
+
+		// Single event gets 413 -> cannot split -> dropped without retrying forever.
+		rejectAll.Store(true)
+		bridge.Enqueue([]store.Event{
+			{Seq: 3, TS: 1700000005002, Source: "claude", Session: "s413", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)},
+		}, nil)
+		time.Sleep(150 * time.Millisecond)
+		if got := singlePosts.Load(); got != 1 {
+			t.Fatalf("single-event 413 attempts = %d, want 1 (must not loop)", got)
+		}
+	})
+}

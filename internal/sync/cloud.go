@@ -50,6 +50,8 @@ const (
 	defaultFlushInterval     = 2 * time.Second
 	defaultMaxBatchSize      = 50
 	defaultQueueSize         = 512
+	defaultMaxRetryAttempts  = 5
+	defaultDropLogInterval   = 10 * time.Second
 	defaultReconnectInitial  = 1 * time.Second
 	defaultReconnectMax      = 30 * time.Second
 	defaultHTTPTimeout       = 10 * time.Second
@@ -67,6 +69,8 @@ type Config struct {
 	FlushInterval     time.Duration
 	MaxBatchSize      int
 	QueueSize         int
+	MaxRetryAttempts  int
+	DropLogInterval   time.Duration
 	ReconnectInitial  time.Duration
 	ReconnectMax      time.Duration
 }
@@ -183,6 +187,10 @@ type Bridge struct {
 
 	mu          sync.Mutex
 	lastEventID string
+
+	dropMu          sync.Mutex
+	droppedSinceLog int
+	lastDropLog     time.Time
 }
 
 // New constructs a Bridge when cfg.Enabled() is true. If cfg is not enabled,
@@ -205,6 +213,12 @@ func New(cfg Config, opts Options) *Bridge {
 	}
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = defaultQueueSize
+	}
+	if cfg.MaxRetryAttempts <= 0 {
+		cfg.MaxRetryAttempts = defaultMaxRetryAttempts
+	}
+	if cfg.DropLogInterval <= 0 {
+		cfg.DropLogInterval = defaultDropLogInterval
 	}
 	if cfg.ReconnectInitial <= 0 {
 		cfg.ReconnectInitial = defaultReconnectInitial
@@ -288,8 +302,9 @@ func (b *Bridge) Stop() {
 }
 
 // Enqueue queues a flushed batch of events and their folded sessions for
-// asynchronous cloud delivery. It never blocks; if the outbox is full, excess
-// items are dropped so local agents are never slowed down.
+// asynchronous cloud delivery. It never blocks; if the outbox is full, the
+// oldest queued items are dropped first with a rate-limited counted warning
+// so local agents are never slowed down.
 func (b *Bridge) Enqueue(events []store.Event, sessions []fold.Session) {
 	if b == nil || len(events) == 0 {
 		return
@@ -298,6 +313,7 @@ func (b *Bridge) Enqueue(events []store.Event, sessions []fold.Session) {
 	for _, s := range sessions {
 		byID[s.ID] = s
 	}
+	dropped := 0
 	for _, ev := range events {
 		item := OutboundItem{Event: ev}
 		key := ev.Session
@@ -311,8 +327,39 @@ func (b *Bridge) Enqueue(events []store.Event, sessions []fold.Session) {
 		select {
 		case b.outbox <- item:
 		default:
-			b.log.Warn("cloud sync outbox full, dropping event", "seq", ev.Seq, "kind", ev.Kind)
+			select {
+			case <-b.outbox:
+				dropped++
+			default:
+			}
+			select {
+			case b.outbox <- item:
+			default:
+				dropped++
+			}
 		}
+	}
+	if dropped > 0 {
+		b.recordDropped(dropped, "outbox_full")
+	}
+}
+
+func (b *Bridge) recordDropped(n int, reason string) {
+	if n <= 0 {
+		return
+	}
+	now := b.now()
+	b.dropMu.Lock()
+	b.droppedSinceLog += n
+	var emitCount int
+	if b.lastDropLog.IsZero() || now.Sub(b.lastDropLog) >= b.cfg.DropLogInterval {
+		emitCount = b.droppedSinceLog
+		b.droppedSinceLog = 0
+		b.lastDropLog = now
+	}
+	b.dropMu.Unlock()
+	if emitCount > 0 {
+		b.log.Warn("cloud sync dropped outbound ops events", "dropped", emitCount, "reason", reason)
 	}
 }
 
@@ -441,7 +488,7 @@ func (b *Bridge) toOpsEvent(item OutboundItem) OpsEvent {
 		ts = b.now().UnixMilli()
 	}
 
-	body := redact.Redact(item.Event.Body)
+	body := item.Event.Body
 	if len(body) == 0 || !json.Valid(body) {
 		body = json.RawMessage("{}")
 	}
@@ -475,64 +522,99 @@ func (b *Bridge) toOpsEvent(item OutboundItem) OpsEvent {
 	}
 }
 
+type pendingOpsEvent struct {
+	ev       OpsEvent
+	attempts int
+}
+
 func (b *Bridge) outboundLoop(ctx context.Context) {
 	ticker := time.NewTicker(b.cfg.FlushInterval)
 	defer ticker.Stop()
 
-	batch := make([]OutboundItem, 0, b.cfg.MaxBatchSize)
+	pending := make([]pendingOpsEvent, 0, b.cfg.MaxBatchSize)
 	backoff := time.Duration(0)
 	var nextAllowed time.Time
 
+	trimPending := func() {
+		if excess := len(pending) - b.cfg.QueueSize; excess > 0 {
+			pending = append(pending[:0], pending[excess:]...)
+			b.recordDropped(excess, "queue_full")
+		}
+	}
+
 	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		if !nextAllowed.IsZero() && b.now().Before(nextAllowed) {
-			return
-		}
-		events := make([]OpsEvent, 0, len(batch))
-		for _, item := range batch {
-			events = append(events, b.toOpsEvent(item))
-		}
-		if err := b.sendOpsEvents(ctx, events); err != nil {
-			if ctx.Err() == nil {
-				b.log.Warn("cloud ops events post failed", "count", len(batch), "err", err)
+		for len(pending) > 0 {
+			if ctx.Err() != nil {
+				return
 			}
-			if backoff == 0 {
-				backoff = b.cfg.ReconnectInitial
-			} else {
-				backoff *= 2
-				if backoff > b.cfg.ReconnectMax {
-					backoff = b.cfg.ReconnectMax
+			if !nextAllowed.IsZero() && b.now().Before(nextAllowed) {
+				return
+			}
+			n := len(pending)
+			if n > b.cfg.MaxBatchSize {
+				n = b.cfg.MaxBatchSize
+			}
+			chunk := make([]pendingOpsEvent, n)
+			copy(chunk, pending[:n])
+			rest := pending[n:]
+
+			unsent, err := b.sendPendingOpsEvents(ctx, chunk)
+			if err != nil {
+				if ctx.Err() == nil {
+					b.log.Warn("cloud ops events post failed", "count", len(unsent), "err", err)
 				}
+				kept := make([]pendingOpsEvent, 0, len(unsent))
+				exhausted := 0
+				for _, it := range unsent {
+					if it.attempts >= b.cfg.MaxRetryAttempts {
+						exhausted++
+						continue
+					}
+					kept = append(kept, it)
+				}
+				if exhausted > 0 {
+					b.recordDropped(exhausted, "max_retries")
+				}
+				rebuilt := make([]pendingOpsEvent, 0, len(kept)+len(rest))
+				rebuilt = append(rebuilt, kept...)
+				rebuilt = append(rebuilt, rest...)
+				pending = rebuilt
+				trimPending()
+
+				if backoff == 0 {
+					backoff = b.cfg.ReconnectInitial
+				} else {
+					backoff *= 2
+					if backoff > b.cfg.ReconnectMax {
+						backoff = b.cfg.ReconnectMax
+					}
+				}
+				nextAllowed = b.now().Add(backoff)
+				return
 			}
-			nextAllowed = b.now().Add(backoff)
-			// Drop this batch after failure so memory stays strictly bounded
-			// and the local daemon never stalls.
-			batch = batch[:0]
-			return
+
+			remaining := make([]pendingOpsEvent, len(rest))
+			copy(remaining, rest)
+			pending = remaining
+			backoff = 0
+			nextAllowed = time.Time{}
 		}
-		backoff = 0
-		nextAllowed = time.Time{}
-		batch = batch[:0]
 	}
 
 	for {
 		select {
 		case item := <-b.outbox:
-			if !nextAllowed.IsZero() && b.now().Before(nextAllowed) {
-				// While backing off after a cloud outage, keep batch capped so
-				// outbox never stalls and memory stays bounded.
-				if len(batch) >= b.cfg.MaxBatchSize {
-					copy(batch, batch[1:])
-					batch[len(batch)-1] = item
-				} else {
-					batch = append(batch, item)
+			pending = append(pending, pendingOpsEvent{ev: b.toOpsEvent(item)})
+			for draining := true; draining; {
+				select {
+				case next := <-b.outbox:
+					pending = append(pending, pendingOpsEvent{ev: b.toOpsEvent(next)})
+				default:
+					draining = false
 				}
-				continue
 			}
-			batch = append(batch, item)
-			if len(batch) >= b.cfg.MaxBatchSize {
+			trimPending()
+			if (nextAllowed.IsZero() || !b.now().Before(nextAllowed)) && len(pending) >= b.cfg.MaxBatchSize {
 				flush()
 			}
 		case <-ticker.C:
@@ -543,65 +625,60 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 	}
 }
 
-// sendOpsEvents splits events as needed to satisfy the edge's 500-event and
-// 1 MiB decompressed/compressed body limits, redacts before signing, gzips,
-// signs "<timestamp>.<rawWireBytes>", and POSTs to /v1/ops/events.
-func (b *Bridge) sendOpsEvents(ctx context.Context, events []OpsEvent) error {
-	if len(events) == 0 {
-		return nil
+// sendPendingOpsEvents splits items as needed to satisfy the edge's 500-event
+// and 1 MiB decompressed/compressed body limits (as well as HTTP 413), redacts
+// before signing, gzips, signs "<timestamp>.<rawWireBytes>", and POSTs to
+// /v1/ops/events. On transient errors (network/timeout, 5xx, 408, 429) it
+// returns the unsent tail (with attempts incremented on items actually posted)
+// so outboundLoop can retry the exact same event IDs after backoff. Permanent
+// 4xx rejections (400, single-event 413, etc.) are dropped with a rate-limited
+// counted warning and are not retried.
+func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEvent) ([]pendingOpsEvent, error) {
+	if len(items) == 0 {
+		return nil, nil
 	}
-	if len(events) > maxOpsBatchEvents {
-		for start := 0; start < len(events); start += maxOpsBatchEvents {
-			end := start + maxOpsBatchEvents
-			if end > len(events) {
-				end = len(events)
-			}
-			if err := b.sendOpsEvents(ctx, events[start:end]); err != nil {
-				return err
-			}
-		}
-		return nil
+	if len(items) > maxOpsBatchEvents {
+		return b.sendSplitPending(ctx, items, maxOpsBatchEvents)
 	}
 
+	events := make([]OpsEvent, len(items))
+	for i, it := range items {
+		events[i] = it.ev
+	}
 	raw, err := json.Marshal(OpsEventEnvelope{Events: events})
 	if err != nil {
-		return fmt.Errorf("marshal /v1/ops/events: %w", err)
+		b.recordDropped(len(items), "marshal_error")
+		return nil, nil
 	}
 	// Always pass the complete outbound JSON through internal/redact BEFORE
 	// compressing and BEFORE signing.
 	redacted := []byte(redact.Redact(json.RawMessage(raw)))
 	if len(redacted) > maxOpsBodyBytes {
-		if len(events) == 1 {
-			b.log.Warn("dropping oversized ops event exceeding 1 MiB cap", "type", events[0].Type, "bytes", len(redacted))
-			return nil
+		if len(items) == 1 {
+			b.recordDropped(1, "oversized_event")
+			return nil, nil
 		}
-		mid := len(events) / 2
-		if err := b.sendOpsEvents(ctx, events[:mid]); err != nil {
-			return err
-		}
-		return b.sendOpsEvents(ctx, events[mid:])
+		return b.sendSplitPending(ctx, items, len(items)/2)
 	}
 
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	if _, err := gz.Write(redacted); err != nil {
 		_ = gz.Close()
-		return fmt.Errorf("gzip /v1/ops/events: %w", err)
+		b.recordDropped(len(items), "gzip_error")
+		return nil, nil
 	}
 	if err := gz.Close(); err != nil {
-		return fmt.Errorf("gzip close /v1/ops/events: %w", err)
+		b.recordDropped(len(items), "gzip_error")
+		return nil, nil
 	}
 	wireBytes := buf.Bytes()
 	if len(wireBytes) > maxOpsBodyBytes {
-		if len(events) == 1 {
-			b.log.Warn("dropping oversized gzipped ops event exceeding 1 MiB cap", "type", events[0].Type, "bytes", len(wireBytes))
-			return nil
+		if len(items) == 1 {
+			b.recordDropped(1, "oversized_event")
+			return nil, nil
 		}
-		mid := len(events) / 2
-		if err := b.sendOpsEvents(ctx, events[:mid]); err != nil {
-			return err
-		}
-		return b.sendOpsEvents(ctx, events[mid:])
+		return b.sendSplitPending(ctx, items, len(items)/2)
 	}
 
 	ts := strconv.FormatInt(b.now().Unix(), 10)
@@ -609,7 +686,7 @@ func (b *Bridge) sendOpsEvents(ctx context.Context, events []OpsEvent) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.baseURL+"/v1/ops/events", bytes.NewReader(wireBytes))
 	if err != nil {
-		return err
+		return bumpAttempts(items), err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
@@ -618,14 +695,64 @@ func (b *Bridge) sendOpsEvents(ctx context.Context, events []OpsEvent) error {
 
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
-		return err
+		return bumpAttempts(items), err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("POST /v1/ops/events: unexpected status %s", resp.Status)
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil, nil
 	}
-	return nil
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		if len(items) == 1 {
+			b.recordDropped(1, "http_413")
+			return nil, nil
+		}
+		return b.sendSplitPending(ctx, items, len(items)/2)
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+		resp.StatusCode != http.StatusRequestTimeout &&
+		resp.StatusCode != http.StatusTooManyRequests {
+		b.recordDropped(len(items), fmt.Sprintf("http_%d", resp.StatusCode))
+		return nil, nil
+	}
+	return bumpAttempts(items), fmt.Errorf("POST /v1/ops/events: unexpected status %s", resp.Status)
+}
+
+func (b *Bridge) sendSplitPending(ctx context.Context, items []pendingOpsEvent, splitAt int) ([]pendingOpsEvent, error) {
+	left := items[:splitAt]
+	right := items[splitAt:]
+	rem, err := b.sendPendingOpsEvents(ctx, left)
+	if err != nil {
+		out := make([]pendingOpsEvent, 0, len(rem)+len(right))
+		out = append(out, rem...)
+		out = append(out, right...)
+		return out, err
+	}
+	return b.sendPendingOpsEvents(ctx, right)
+}
+
+func bumpAttempts(items []pendingOpsEvent) []pendingOpsEvent {
+	out := make([]pendingOpsEvent, len(items))
+	copy(out, items)
+	for i := range out {
+		out[i].attempts++
+	}
+	return out
+}
+
+// sendOpsEvents is a convenience wrapper used by contract tests and callers
+// sending a slice of OpsEvent directly.
+func (b *Bridge) sendOpsEvents(ctx context.Context, events []OpsEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	items := make([]pendingOpsEvent, len(events))
+	for i, ev := range events {
+		items[i] = pendingOpsEvent{ev: ev}
+	}
+	_, err := b.sendPendingOpsEvents(ctx, items)
+	return err
 }
 
 // postBearerJSON marshals v, redacts it via internal/redact, and POSTs it to
@@ -662,11 +789,11 @@ func (b *Bridge) inboundLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		connected, err := b.drainInboxOnce(ctx)
+		resetBackoff, err := b.drainInboxOnce(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if connected {
+		if resetBackoff {
 			backoff = b.cfg.ReconnectInitial
 		}
 		if err != nil {
@@ -677,7 +804,7 @@ func (b *Bridge) inboundLoop(ctx context.Context) {
 			return
 		case <-time.After(backoff):
 		}
-		if !connected {
+		if !resetBackoff || err != nil {
 			backoff *= 2
 			if backoff > b.cfg.ReconnectMax {
 				backoff = b.cfg.ReconnectMax
@@ -715,25 +842,34 @@ func (b *Bridge) drainInboxOnce(ctx context.Context) (bool, error) {
 		frameID    string
 		frameEvent string
 		dataLines  []string
+		progressed bool
 	)
-	dispatch := func() {
+	dispatch := func() error {
 		if len(dataLines) > 0 {
 			payload := strings.Join(dataLines, "\n")
-			if b.handleInboxFrame(ctx, frameID, frameEvent, []byte(payload)) && frameID != "" {
+			if err := b.handleInboxFrame(ctx, frameID, frameEvent, []byte(payload)); err != nil {
+				return err
+			}
+			if frameID != "" {
 				b.setLastEventID(frameID)
+				progressed = true
 			}
 		} else if frameID != "" {
 			b.setLastEventID(frameID)
+			progressed = true
 		}
 		frameID = ""
 		frameEvent = ""
 		dataLines = dataLines[:0]
+		return nil
 	}
 
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r")
 		if line == "" {
-			dispatch()
+			if err := dispatch(); err != nil {
+				return progressed, err
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
@@ -750,17 +886,24 @@ func (b *Bridge) drainInboxOnce(ctx context.Context) (bool, error) {
 			dataLines = append(dataLines, val)
 		}
 	}
-	dispatch()
-	return true, sc.Err()
+	if err := dispatch(); err != nil {
+		return progressed, err
+	}
+	if err := sc.Err(); err != nil {
+		return progressed, err
+	}
+	return true, nil
 }
 
-// handleInboxFrame returns true when the frame was processed (or intentionally
-// ignored) and the SSE cursor may advance.
-func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent string, data []byte) bool {
+// handleInboxFrame returns nil when the frame was processed (or intentionally
+// ignored) and the SSE cursor may advance. It returns a non-nil error when
+// local ingest fails so the caller stops reading the stream and reconnects
+// from the last good Last-Event-ID.
+func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent string, data []byte) error {
 	var msg InboxMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
 		b.log.Debug("cloud inbox skip invalid json", "err", err)
-		return true
+		return nil
 	}
 	if msg.ID == "" {
 		msg.ID = frameID
@@ -769,7 +912,7 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 		msg.Type = frameEvent
 	}
 	if !isActionableInboxType(msg.Type) {
-		return true
+		return nil
 	}
 
 	from := msg.FromHandle
@@ -834,7 +977,7 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 
 	rawBody, err := json.Marshal(bodyMap)
 	if err != nil {
-		return true
+		return nil
 	}
 
 	session := msg.Session
@@ -866,7 +1009,7 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 	if b.ingestFn != nil {
 		if err := b.ingestFn(ctx, ev); err != nil {
 			b.log.Warn("cloud inbox local ingest failed", "id", msg.ID, "err", err)
-			return false
+			return fmt.Errorf("local ingest %s: %w", msg.ID, err)
 		}
 	}
 
@@ -875,7 +1018,7 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 			b.log.Warn("cloud inbox ack failed", "id", msg.ID, "err", err)
 		}
 	}
-	return true
+	return nil
 }
 
 func (b *Bridge) ackMessage(ctx context.Context, id string) error {
