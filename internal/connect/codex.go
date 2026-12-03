@@ -65,7 +65,10 @@ func editCodex(path string, block *string) (bool, error) {
 		return false, nil
 	}
 
-	after := mergeTOMLSection(before, block)
+	after, err := mergeTOMLSection(before, block)
+	if err != nil {
+		return false, err
+	}
 	if bytes.Equal(before, after) {
 		return false, nil
 	}
@@ -89,16 +92,20 @@ func editCodex(path string, block *string) (bool, error) {
 	return true, nil
 }
 
-// mergeTOMLSection replaces or removes [mcp_servers.snxwboard] (and any
-// [mcp_servers.snxwboard.*] sub-tables) while preserving all other TOML lines,
-// comments, and whitespace verbatim.
-func mergeTOMLSection(before []byte, block *string) []byte {
+// mergeTOMLSection replaces or removes [mcp_servers.snxwboard] (including
+// [mcp_servers.snxwboard.*] sub-tables, dotted keys, and single-line inline
+// tables targeting mcp_servers.snxwboard) while preserving all other TOML
+// lines, comments, and whitespace verbatim. If mcp_servers itself is defined
+// as an inline table or a snxwboard entry spans multiple lines in an inline
+// construct, mergeTOMLSection refuses cleanly with an error instead of writing
+// a duplicate or corrupt TOML.
+func mergeTOMLSection(before []byte, block *string) ([]byte, error) {
 	src := string(before)
 	if len(bytes.TrimSpace(before)) == 0 {
 		if block == nil {
-			return before
+			return before, nil
 		}
-		return []byte(*block)
+		return []byte(*block), nil
 	}
 
 	lines := strings.Split(src, "\n")
@@ -109,6 +116,7 @@ func mergeTOMLSection(before []byte, block *string) []byte {
 
 	var (
 		out      []string
+		curTable []string
 		skipping bool
 		replaced bool
 		foundAny bool
@@ -120,8 +128,9 @@ func mergeTOMLSection(before []byte, block *string) []byte {
 	}
 
 	for _, line := range lines {
-		if name, ok := tomlTableHeader(line); ok {
-			if isCodexSnxwSection(name) {
+		if hdr, ok := parseTOMLTableHeader(line); ok {
+			curTable = hdr
+			if isCodexSnxwPath(hdr) {
 				foundAny = true
 				skipping = true
 				if block != nil && !replaced {
@@ -144,17 +153,37 @@ func mergeTOMLSection(before []byte, block *string) []byte {
 					}
 				}
 			}
+			out = append(out, line)
+			continue
 		}
 		if skipping {
 			continue
 		}
+
+		if keys, rhs, ok := parseTOMLKeyValue(line); ok {
+			fullPath := make([]string, 0, len(curTable)+len(keys))
+			fullPath = append(fullPath, curTable...)
+			fullPath = append(fullPath, keys...)
+
+			if len(fullPath) == 1 && fullPath[0] == "mcp_servers" {
+				if block != nil || strings.Contains(rhs, "snxwboard") {
+					return nil, errors.New("cannot update snxwboard in config.toml: mcp_servers is defined as an inline table; convert it to a [mcp_servers] table first")
+				}
+			} else if isCodexSnxwPath(fullPath) {
+				if !isSingleLineTOMLValue(rhs) {
+					return nil, errors.New("cannot update snxwboard in config.toml: existing snxwboard entry spans multiple lines; remove it manually first")
+				}
+				foundAny = true
+				// Remove the dotted/inline key without emitting a [table]
+				// header mid-section, so sibling keys in curTable stay intact.
+				continue
+			}
+		}
+
 		out = append(out, line)
 	}
 
-	if !foundAny {
-		if block == nil {
-			return before
-		}
+	if block != nil && !replaced {
 		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
 			out = out[:len(out)-1]
 		}
@@ -165,47 +194,280 @@ func mergeTOMLSection(before []byte, block *string) []byte {
 	}
 
 	if block == nil {
+		if !foundAny {
+			return before, nil
+		}
 		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
 			out = out[:len(out)-1]
 		}
 		if len(out) == 0 {
-			return []byte{}
+			return []byte{}, nil
 		}
 	}
 
 	res := strings.Join(out, "\n") + "\n"
-	return []byte(res)
+	return []byte(res), nil
 }
 
-// tomlTableHeader extracts the table name from a TOML [table] or [[array]]
-// header line, ignoring trailing comments. Returns ("", false) for non-headers.
-func tomlTableHeader(line string) (string, bool) {
+// parseTOMLTableHeader parses a TOML [table] or [[array]] header line,
+// ignoring trailing comments and respecting quoted key segments.
+func parseTOMLTableHeader(line string) ([]string, bool) {
 	s := strings.TrimSpace(line)
 	if !strings.HasPrefix(s, "[") {
-		return "", false
+		return nil, false
 	}
 	double := strings.HasPrefix(s, "[[")
-	closeDelim := "]"
 	startIdx := 1
 	if double {
-		closeDelim = "]]"
 		startIdx = 2
 	}
-	endIdx := strings.Index(s[startIdx:], closeDelim)
-	if endIdx < 0 {
-		return "", false
+	inDouble, inSingle, escaped := false, false, false
+	closeIdx := -1
+	for i := startIdx; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ']':
+			if double {
+				if i+1 < len(s) && s[i+1] == ']' {
+					closeIdx = i
+				}
+			} else {
+				closeIdx = i
+			}
+		}
+		if closeIdx >= 0 {
+			break
+		}
 	}
-	rest := strings.TrimSpace(s[startIdx+endIdx+len(closeDelim):])
+	if closeIdx < 0 {
+		return nil, false
+	}
+	afterClose := closeIdx + 1
+	if double {
+		afterClose++
+	}
+	rest := strings.TrimSpace(s[afterClose:])
 	if rest != "" && !strings.HasPrefix(rest, "#") {
-		return "", false
+		return nil, false
 	}
-	name := strings.TrimSpace(s[startIdx : startIdx+endIdx])
-	if name == "" {
-		return "", false
-	}
-	return name, true
+	return parseTOMLKeyPath(s[startIdx:closeIdx])
 }
 
-func isCodexSnxwSection(name string) bool {
-	return name == codexSectionName || strings.HasPrefix(name, codexSectionName+".")
+// parseTOMLKeyValue extracts the dotted key path and raw value from a TOML
+// assignment line (`key = value`). Returns ok=false for comments, blanks, or
+// non-assignment lines.
+func parseTOMLKeyValue(line string) ([]string, string, bool) {
+	s := strings.TrimSpace(line)
+	if s == "" || strings.HasPrefix(s, "#") || strings.HasPrefix(s, "[") {
+		return nil, "", false
+	}
+	inDouble, inSingle, escaped := false, false, false
+	eqIdx := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return nil, "", false
+		case '=':
+			eqIdx = i
+		}
+		if eqIdx >= 0 {
+			break
+		}
+	}
+	if eqIdx <= 0 {
+		return nil, "", false
+	}
+	keys, ok := parseTOMLKeyPath(s[:eqIdx])
+	if !ok {
+		return nil, "", false
+	}
+	return keys, strings.TrimSpace(s[eqIdx+1:]), true
+}
+
+// parseTOMLKeyPath splits a TOML key or dotted key path into unquoted segments.
+func parseTOMLKeyPath(raw string) ([]string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false
+	}
+	var segs []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			return nil, false
+		}
+		switch s[i] {
+		case '"':
+			i++
+			var sb strings.Builder
+			closed := false
+			for i < len(s) {
+				c := s[i]
+				i++
+				if c == '\\' && i < len(s) {
+					sb.WriteByte(s[i])
+					i++
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+				sb.WriteByte(c)
+			}
+			if !closed {
+				return nil, false
+			}
+			segs = append(segs, sb.String())
+		case '\'':
+			i++
+			start := i
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i >= len(s) {
+				return nil, false
+			}
+			segs = append(segs, s[start:i])
+			i++
+		default:
+			start := i
+			for i < len(s) && isTOMLBareKeyChar(s[i]) {
+				i++
+			}
+			if i == start {
+				return nil, false
+			}
+			segs = append(segs, s[start:i])
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i == len(s) {
+			break
+		}
+		if s[i] != '.' {
+			return nil, false
+		}
+		i++
+		if i >= len(s) {
+			return nil, false
+		}
+	}
+	return segs, len(segs) > 0
+}
+
+func isTOMLBareKeyChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+// isSingleLineTOMLValue reports whether rhs is a complete, balanced value on a
+// single line (no unclosed quotes, braces, brackets, or multi-line string
+// delimiters).
+func isSingleLineTOMLValue(rhs string) bool {
+	if rhs == "" {
+		return false
+	}
+	if strings.HasPrefix(rhs, `"""`) || strings.HasPrefix(rhs, `'''`) {
+		delim := rhs[:3]
+		return strings.Contains(rhs[3:], delim)
+	}
+	inDouble, inSingle, escaped := false, false, false
+	braces, brackets := 0, 0
+	for i := 0; i < len(rhs); i++ {
+		c := rhs[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '#':
+			return braces == 0 && brackets == 0
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '{':
+			braces++
+		case '}':
+			braces--
+			if braces < 0 {
+				return false
+			}
+		case '[':
+			brackets++
+		case ']':
+			brackets--
+			if brackets < 0 {
+				return false
+			}
+		}
+	}
+	return !inDouble && !inSingle && braces == 0 && brackets == 0
+}
+
+func isCodexSnxwPath(path []string) bool {
+	return len(path) >= 2 && path[0] == "mcp_servers" && path[1] == "snxwboard"
 }

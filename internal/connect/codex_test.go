@@ -135,3 +135,152 @@ func TestDisconnectCodexNoOpWhenMissingOrUnrelated(t *testing.T) {
 		t.Fatal("backup created for no-op disconnect")
 	}
 }
+
+func TestConnectCodexReplacesDottedKeysWithoutDuplicating(t *testing.T) {
+	t.Run("root_dotted_keys", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		existing := `model = "default"
+mcp_servers.snxwboard.url = "http://127.0.0.1:9999/old"
+mcp_servers.snxwboard.http_headers = { Authorization = "Bearer oldtok" }
+reasoning_effort = "high"
+`
+		if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		changed, err := ConnectCodex(path, "127.0.0.1:7766", "newtok")
+		if err != nil || !changed {
+			t.Fatalf("ConnectCodex: changed=%v err=%v", changed, err)
+		}
+
+		b, _ := os.ReadFile(path)
+		got := string(b)
+		if strings.Contains(got, "oldtok") || strings.Contains(got, "/old") {
+			t.Fatalf("stale dotted key remained:\n%s", got)
+		}
+		if strings.Count(got, "snxwboard") != 1 {
+			t.Fatalf("expected single snxwboard definition, got:\n%s", got)
+		}
+		// Sibling root key must remain before [mcp_servers.snxwboard].
+		idxSibling := strings.Index(got, `reasoning_effort = "high"`)
+		idxSection := strings.Index(got, `[mcp_servers.snxwboard]`)
+		if idxSibling < 0 || idxSection < 0 || idxSibling > idxSection {
+			t.Fatalf("sibling root key misplaced relative to section:\n%s", got)
+		}
+
+		// Idempotent on second connect.
+		if changed, err := ConnectCodex(path, "127.0.0.1:7766", "newtok"); err != nil || changed {
+			t.Fatalf("second connect: changed=%v err=%v, want no-op", changed, err)
+		}
+	})
+
+	t.Run("dotted_keys_under_mcp_servers_table", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		existing := `[mcp_servers]
+snxwboard.url = "http://127.0.0.1:9999/old"
+snxwboard.http_headers = { Authorization = "Bearer oldtok" }
+other.url = "http://127.0.0.1:8888/mcp"
+`
+		if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		changed, err := ConnectCodex(path, "127.0.0.1:7766", "newtok")
+		if err != nil || !changed {
+			t.Fatalf("ConnectCodex: changed=%v err=%v", changed, err)
+		}
+
+		b, _ := os.ReadFile(path)
+		got := string(b)
+		if strings.Contains(got, "oldtok") || strings.Count(got, "snxwboard") != 1 {
+			t.Fatalf("duplicate or stale snxwboard entry:\n%s", got)
+		}
+		idxOther := strings.Index(got, `other.url = "http://127.0.0.1:8888/mcp"`)
+		idxSection := strings.Index(got, `[mcp_servers.snxwboard]`)
+		if idxOther < 0 || idxSection < 0 || idxOther > idxSection {
+			t.Fatalf("sibling key swallowed into [mcp_servers.snxwboard]:\n%s", got)
+		}
+	})
+}
+
+func TestConnectCodexHandlesInlineTablesCleanly(t *testing.T) {
+	t.Run("inline_table_under_mcp_servers_replaced", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		existing := `[mcp_servers]
+snxwboard = { url = "http://127.0.0.1:9999/old", http_headers = { Authorization = "Bearer oldtok" } }
+other = { url = "http://127.0.0.1:8888/mcp" }
+`
+		if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		changed, err := ConnectCodex(path, "127.0.0.1:7766", "newtok")
+		if err != nil || !changed {
+			t.Fatalf("ConnectCodex: changed=%v err=%v", changed, err)
+		}
+
+		b, _ := os.ReadFile(path)
+		got := string(b)
+		if strings.Contains(got, "oldtok") || strings.Count(got, "snxwboard") != 1 {
+			t.Fatalf("duplicate or stale inline table:\n%s", got)
+		}
+		idxOther := strings.Index(got, `other = { url = "http://127.0.0.1:8888/mcp" }`)
+		idxSection := strings.Index(got, `[mcp_servers.snxwboard]`)
+		if idxOther < 0 || idxSection < 0 || idxOther > idxSection {
+			t.Fatalf("sibling inline table swallowed into [mcp_servers.snxwboard]:\n%s", got)
+		}
+	})
+
+	t.Run("root_dotted_inline_table_replaced", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		existing := `model = "default"
+mcp_servers.snxwboard = { url = "http://127.0.0.1:9999/old" }
+`
+		if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		changed, err := ConnectCodex(path, "127.0.0.1:7766", "newtok")
+		if err != nil || !changed {
+			t.Fatalf("ConnectCodex: changed=%v err=%v", changed, err)
+		}
+		b, _ := os.ReadFile(path)
+		got := string(b)
+		if strings.Contains(got, "/old") || strings.Count(got, "snxwboard") != 1 {
+			t.Fatalf("duplicate or stale root inline table:\n%s", got)
+		}
+
+		// Disconnect also removes an existing inline-table entry cleanly.
+		if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := DisconnectCodex(path); err != nil || !changed {
+			t.Fatalf("DisconnectCodex on inline table: changed=%v err=%v", changed, err)
+		}
+		b, _ = os.ReadFile(path)
+		if strings.Contains(string(b), "snxwboard") {
+			t.Fatalf("snxwboard remained after disconnect:\n%s", string(b))
+		}
+	})
+
+	t.Run("top_level_mcp_servers_inline_table_refused_cleanly", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		existing := `mcp_servers = { snxwboard = { url = "http://127.0.0.1:9999/old" } }
+`
+		if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		changed, err := ConnectCodex(path, "127.0.0.1:7766", "newtok")
+		if err == nil || changed {
+			t.Fatalf("expected clean refusal error, got changed=%v err=%v", changed, err)
+		}
+		b, _ := os.ReadFile(path)
+		if string(b) != existing {
+			t.Fatalf("file was modified despite refusal:\n%s", string(b))
+		}
+		if _, err := os.Stat(path + ".snxw.bak"); err == nil {
+			t.Fatal("backup should not be created when refusing")
+		}
+	})
+}
