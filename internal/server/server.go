@@ -129,7 +129,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/sessions", s.auth(http.HandlerFunc(s.handleSessions)))
 	mux.Handle("GET /v1/stream", s.auth(http.HandlerFunc(s.handleStream)))
 	mux.Handle("POST /mcp", s.auth(mcpboard.New(&localMCPBackend{srv: s})))
-	return s.loopbackGuard(mux)
+	return s.loopbackGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" && r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 // Start loads persisted session state and begins the single writer goroutine.

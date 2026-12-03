@@ -86,3 +86,28 @@ func TestMCPEndpointAuthAndTools(t *testing.T) {
 		t.Fatalf("batch length = %d, want 2", len(batch))
 	}
 }
+
+func TestMCPEndpointMethodNotAllowed(t *testing.T) {
+	s, _ := newTestServer(t, 0)
+	h := s.Handler()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			req := httptest.NewRequest(method, "http://127.0.0.1/mcp", nil)
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s /mcp status = %d, want 405 (body=%q)", method, rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Allow"); got != http.MethodPost {
+				t.Fatalf("%s /mcp Allow header = %q, want %q", method, got, http.MethodPost)
+			}
+			// Must not fall through to the web UI HTML.
+			if strings.Contains(strings.ToLower(rec.Body.String()), "<html") {
+				t.Fatalf("%s /mcp unexpectedly returned HTML web UI", method)
+			}
+		})
+	}
+}
