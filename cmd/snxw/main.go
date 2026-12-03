@@ -50,11 +50,11 @@ usage:
   snxw emit <kind> [json]  post an event to the daemon
   snxw mcp                 serve the board to an MCP client over stdio
   snxw connect claude [--project DIR] [--config-dir DIR]
-                           add snxw hooks to Claude Code settings
+                           add HTTP hooks to Claude Code settings (auto-reports sessions)
   snxw connect codex [--config-dir DIR]
-                           register snxwboard MCP server in Codex config.toml
+                           register POST /mcp in Codex config.toml (MCP tools only; does not auto-push events)
   snxw connect opencode [--config-dir DIR]
-                           register snxwboard MCP server in opencode.json
+                           register POST /mcp in opencode.json (MCP tools only; set OPENCODE_SERVER_URL for live SSE sessions)
   snxw disconnect <claude|codex|opencode> [--project DIR] [--config-dir DIR]
                            remove snxwboard from the agent config
   snxw version             print the version
@@ -66,7 +66,7 @@ environment:
   CLAUDE_CONFIG_DIR        default Claude Code profile directory
   CODEX_HOME               default Codex config directory
   XDG_CONFIG_HOME          base config dir for OpenCode ($XDG_CONFIG_HOME/opencode)
-  OPENCODE_SERVER_URL      optional OpenCode serve URL for SSE event streaming
+  OPENCODE_SERVER_URL      opencode serve URL required to stream live OpenCode sessions over SSE
   OPENCODE_SERVER_PASSWORD optional bearer token for OPENCODE_SERVER_URL
   SNXW_CLOUD_URL           hosted control plane URL (optional; all 5 cloud vars required)
   SNXW_CLOUD_TOKEN         bearer token for presence, inbox stream and message ack

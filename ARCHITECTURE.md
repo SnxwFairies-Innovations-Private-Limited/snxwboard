@@ -55,9 +55,11 @@ into per-session state, and streams small deltas to the UIs (web, TUI, CLI) and 
 | Source | Mechanism | Process spawn per event |
 |---|---|---|
 | Claude Code | `type: "http"` hooks POST the hook JSON to `http://127.0.0.1:7766/v1/hooks/claude`: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Notification, Stop, SubagentStop, SessionEnd. Supports multiple profiles via `--config-dir` or `CLAUDE_CONFIG_DIR`, or per-project via `--project`. | none |
-| Codex | `snxw connect codex [--config-dir DIR]` (or `CODEX_HOME`) merges `[mcp_servers.snxwboard]` pointing at `POST /mcp` into `config.toml` with one-time backup and `0600` atomic writes. | none |
-| OpenCode | `snxw connect opencode [--config-dir DIR]` (or `XDG_CONFIG_HOME`) merges `mcp.snxwboard` into `opencode.json`. When `OPENCODE_SERVER_URL` (and optional `OPENCODE_SERVER_PASSWORD`) is set, the daemon subscribes to `GET /event` (SSE) with exponential backoff and folds bus events asynchronously. | none |
+| Codex | `snxw connect codex [--config-dir DIR]` (or `CODEX_HOME`) merges `[mcp_servers.snxwboard]` pointing at `POST /mcp` into `config.toml` with one-time backup and `0600` atomic writes. Registers MCP tools (including `snxw_ingest`); does not push session lifecycle hooks automatically. | none |
+| OpenCode | `snxw connect opencode [--config-dir DIR]` (or `XDG_CONFIG_HOME`) merges `mcp.snxwboard` into `opencode.json` for MCP tools. Live OpenCode sessions stream automatically only when `OPENCODE_SERVER_URL` (and optional `OPENCODE_SERVER_PASSWORD`) is set, subscribing to `GET /event` (SSE) with exponential backoff and folding bus events asynchronously. | none |
 | Anything else | `snxw emit` CLI, or `POST /v1/events` | caller's choice |
+| GitHub | *(planned)* GraphQL batch per repo for PRs + check rollups, REST events with `If-None-Match`; honours `X-Poll-Interval`; webhooks when self-hosted with a public URL | n/a |
+| MCP servers | *(planned)* snxwboard as an MCP **client**: user-listed external MCP servers polled through their tools on a schedule and mapped to feed items | n/a |
 
 Fold rules turn adapter events into session state. Example: Claude `Notification` with a permission prompt, or
 `Stop` with no follow-up, sets `waiting_for_you` and triggers a desktop notification.
@@ -119,6 +121,9 @@ D1 + Durable Object deployment). It is **completely disabled by default** unless
 - **Inbound inbox (`GET /v1/inbox/stream?handle=...`):** SSE consumer authenticated with `Authorization: Bearer <token>`,
   resuming with numeric `Last-Event-ID`, ignoring non-message broadcasts (`presence`, `card`, `ops`), redacting and
   ingesting received messages into the local store, and acknowledging them via `POST /v1/messages/:id/ack` with
-  `{"status":"claimed"}`.
-- **Resilience & safety:** exponential backoff on failures across presence, ops ingest, and inbox reconnects; bounded
-  in-memory queue; bearer tokens and HMAC secrets are never logged.
+  `{"status":"claimed"}`. If local ingest fails for a frame, the consumer aborts the current stream without advancing
+  `Last-Event-ID` and reconnects with backoff so the failed frame is redelivered rather than skipped.
+- **Resilience & safety:** exponential backoff with bounded retries of the same event IDs on transient `/v1/ops/events`
+  failures (including failed halves of split batches), distinct handling for permanent 4xx rejections (split on 413,
+  drop with a counted warning on 400/single-event 413), bounded in-memory queue dropping oldest first with a
+  rate-limited counted warning; bearer tokens and HMAC secrets are never logged.

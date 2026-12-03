@@ -98,7 +98,7 @@ func runConnectCodex(on bool, configDir string) error {
 		fmt.Println("already up to date:", path)
 	case on:
 		fmt.Println("connected Codex:", path)
-		fmt.Println("Codex now connects to snxwboard over Streamable HTTP POST /mcp.")
+		fmt.Println("Codex now has access to snxwboard MCP tools over POST /mcp (sessions appear on the board only when snxw_ingest or snxw emit is called).")
 	default:
 		fmt.Println("disconnected Codex:", path)
 	}
@@ -131,7 +131,7 @@ func runConnectOpenCode(on bool, configDir string) error {
 		fmt.Println("already up to date:", path)
 	case on:
 		fmt.Println("connected OpenCode:", path)
-		fmt.Println("OpenCode now connects to snxwboard over Streamable HTTP POST /mcp.")
+		fmt.Println("OpenCode now has access to snxwboard MCP tools over POST /mcp (set OPENCODE_SERVER_URL when running snxw up to stream live OpenCode sessions over SSE).")
 	default:
 		fmt.Println("disconnected OpenCode:", path)
 	}

@@ -14,9 +14,9 @@ ones are blocked on you, sorted to the top.
 - **No telemetry.** None, not even opt-out. Cloud sync is completely off unless explicitly configured.
 - **Secrets stay out.** API keys, tokens, passwords and `.env` values in tool input are redacted before anything
   is stored or forwarded.
-- **Never slows your agent.** Claude Code talks to it over native HTTP hooks with a 2 s timeout, Codex and OpenCode
-  connect over Streamable HTTP `POST /mcp`, and OpenCode events stream asynchronously over SSE. If snxwboard is
-  down, your agents carry on.
+- **Never slows your agent.** Claude Code pushes lifecycle events over native HTTP hooks with a 2 s timeout;
+  OpenCode streams live bus events asynchronously over SSE when `OPENCODE_SERVER_URL` is set; Codex and OpenCode
+  connect to the board's MCP tools over Streamable HTTP `POST /mcp`. If snxwboard is down, your agents carry on.
 - **Keyboard-first.** `j`/`k` to move, `w` for the next session waiting for you, `/` to filter.
 
 > **Status: pre-alpha.** Claude Code (including multi-profile), Codex, OpenCode, Streamable HTTP + stdio MCP, and
@@ -29,15 +29,27 @@ Needs Go 1.26.11 or newer (release binaries come with v0.1).
 ```sh
 go install github.com/snxwfairies/snxwboard/cmd/snxw@latest
 snxw up                  # daemon on 127.0.0.1:7766; leave it running
-snxw connect claude      # adds HTTP hooks to ~/.claude/settings.json (backup kept)
-snxw connect codex       # adds [mcp_servers.snxwboard] to ~/.codex/config.toml
-snxw connect opencode    # adds mcp.snxwboard to ~/.config/opencode/opencode.json
+snxw connect claude      # adds HTTP hooks to ~/.claude/settings.json (auto-reports sessions)
+snxw connect codex       # registers [mcp_servers.snxwboard] in ~/.codex/config.toml (MCP tools only)
+snxw connect opencode    # registers mcp.snxwboard in ~/.config/opencode/opencode.json (MCP tools only)
 snxw open                # the board in your browser, signed in
 ```
 
-Start a Claude Code, Codex, or OpenCode session. It appears on the board. `snxw disconnect <claude|codex|opencode>`
-removes the integration cleanly without clobbering other settings, and every connector keeps a one-time `.snxw.bak`
-backup of the original file.
+What each connector does (and does not do):
+
+- **Claude Code (`snxw connect claude`):** installs native HTTP hooks into `~/.claude/settings.json`. New Claude Code
+  sessions automatically push lifecycle and tool events and appear on the board.
+- **Codex (`snxw connect codex`):** registers `[mcp_servers.snxwboard]` (`POST /mcp`) in `~/.codex/config.toml` so
+  Codex can call snxwboard MCP tools (`whats_running`, `list_sessions`, `get_session`, `search_feed`, `notify_me`,
+  `snxw_ingest`). Registering the MCP server does **not** automatically push Codex session events to the board; Codex
+  only appears on the board when it explicitly calls `snxw_ingest` (or `snxw emit` / `POST /v1/events`).
+- **OpenCode (`snxw connect opencode`):** registers `mcp.snxwboard` (`POST /mcp`) in
+  `~/.config/opencode/opencode.json` so OpenCode can call snxwboard MCP tools. Registering the MCP server alone does
+  **not** stream OpenCode sessions to the board; live OpenCode sessions appear automatically only when `snxw up` is
+  started with `OPENCODE_SERVER_URL` pointing at `opencode serve` (plus `OPENCODE_SERVER_PASSWORD` if auth is enabled).
+
+`snxw disconnect <claude|codex|opencode>` removes the integration cleanly without clobbering other settings, and every
+connector keeps a one-time `.snxw.bak` backup of the original file.
 
 ### Multi-profile and custom config directories
 
