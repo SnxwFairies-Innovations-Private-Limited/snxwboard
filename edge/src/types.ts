@@ -25,6 +25,8 @@ export interface Env {
   WORKSPACE_ID?: string;
   /** Heartbeat period in ms. Defaults to 25000 (25s). */
   HEARTBEAT_MS?: string;
+  /** Comma-separated explicit CORS origins (no wildcards). Fails closed when unset. */
+  CORS_ALLOWED_ORIGINS?: string;
 }
 
 export interface AppVars {

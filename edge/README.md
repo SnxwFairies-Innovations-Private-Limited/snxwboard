@@ -63,6 +63,9 @@ rather than mocked.
    # Optional: enable human web sessions via Cloudflare Access (both required; fails closed if unset):
    bunx wrangler secret put CF_ACCESS_TEAM_DOMAIN
    bunx wrangler secret put CF_ACCESS_AUD
+
+   # Optional: allow browser clients on explicit origins (comma-separated, no wildcards):
+   bunx wrangler secret put CORS_ALLOWED_ORIGINS
    ```
 
 4. **Create the first owner**
