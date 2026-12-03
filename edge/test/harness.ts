@@ -1,0 +1,187 @@
+import type {
+  D1Database,
+  DurableObjectNamespace,
+  DurableObjectState,
+} from "@cloudflare/workers-types";
+import type { Env, Role } from "../src/types";
+import { WorkspaceHub } from "../src/hub";
+import { sha256Hex } from "../src/auth";
+import { TestD1 } from "./d1";
+
+export const TEST_OPS_SECRET = "test-ops-secret-not-a-real-secret";
+
+class FakeStorage {
+  private readonly data = new Map<string, unknown>();
+
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.data.get(key) as T | undefined;
+  }
+
+  async put(key: string, value: unknown): Promise<void> {
+    this.data.set(key, value);
+  }
+
+  async delete(key: string): Promise<boolean> {
+    return this.data.delete(key);
+  }
+
+  async list<T>(options?: { prefix?: string }): Promise<Map<string, T>> {
+    const prefix = options?.prefix ?? "";
+    const out = new Map<string, T>();
+    for (const [key, value] of this.data) {
+      if (key.startsWith(prefix)) out.set(key, value as T);
+    }
+    return out;
+  }
+}
+
+class FakeState {
+  readonly storage = new FakeStorage();
+  waitUntil(promise: Promise<unknown>): void {
+    void promise.catch(() => undefined);
+  }
+  blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T> {
+    return fn();
+  }
+}
+
+export interface TestContext {
+  db: TestD1;
+  env: Env;
+  hub: WorkspaceHub;
+  state: FakeState;
+}
+
+export function createTestContext(): TestContext {
+  const db = new TestD1();
+  const state = new FakeState();
+
+  const env = {
+    DB: db as unknown as D1Database,
+    WORKSPACE_HUB: undefined as unknown as DurableObjectNamespace,
+    OPS_INGEST_SECRET: TEST_OPS_SECRET,
+    HEARTBEAT_MS: "40",
+    WORKSPACE_ID: "test",
+  } as Env;
+
+  const hub = new WorkspaceHub(state as unknown as DurableObjectState, env);
+
+  const namespace = {
+    idFromName: (name: string) => name,
+    idFromString: (id: string) => id,
+    newUniqueId: () => crypto.randomUUID(),
+    get: (id: unknown) => ({
+      id,
+      name: String(id),
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        hub.fetch(new Request(input as RequestInfo, init)),
+    }),
+    jurisdiction: () => namespace,
+  };
+
+  env.WORKSPACE_HUB = namespace as unknown as DurableObjectNamespace;
+  return { db, env, hub, state };
+}
+
+export interface SeededIdentity {
+  handle: string;
+  token: string;
+  headers: Record<string, string>;
+}
+
+export async function seedIdentity(
+  db: TestD1,
+  handle: string,
+  role: Role,
+  token?: string,
+  email?: string,
+): Promise<SeededIdentity> {
+  const rawToken = token ?? `tok_${handle.replace(/^@/, "")}_${crypto.randomUUID().replace(/-/g, "")}`;
+  const hash = await sha256Hex(rawToken);
+  const now = new Date().toISOString();
+  db.db
+    .prepare(
+      `INSERT INTO identities (id, handle, email, display_name, role, token_hash, machine_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      `idn_${crypto.randomUUID().replace(/-/g, "")}`,
+      handle,
+      email ? email.toLowerCase() : null,
+      null,
+      role,
+      hash,
+      null,
+      now,
+      now,
+    );
+  return { handle, token: rawToken, headers: { authorization: `Bearer ${rawToken}` } };
+}
+
+export interface CallOptions {
+  method?: string;
+  token?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+}
+
+export async function call(
+  // Hono's app object; kept loose so tests do not depend on its generic type.
+  app: { request: (...args: never[]) => Response | Promise<Response> },
+  env: Env,
+  path: string,
+  options: CallOptions = {},
+): Promise<Response> {
+  const headers = new Headers(options.headers);
+  if (options.token) headers.set("authorization", `Bearer ${options.token}`);
+  let body: string | undefined;
+  if (options.body !== undefined) {
+    headers.set("content-type", "application/json");
+    body = JSON.stringify(options.body);
+  }
+  return (app.request as unknown as (
+    input: string,
+    init: RequestInit,
+    env: Env,
+  ) => Promise<Response>)(path, { method: options.method ?? "GET", headers, body }, env);
+}
+
+export interface SseRead {
+  text: string;
+  reader: ReadableStreamDefaultReader<Uint8Array>;
+}
+
+export async function readSse(
+  response: Response,
+  until: (text: string) => boolean,
+  timeoutMs = 3000,
+): Promise<SseRead> {
+  if (!response.body) throw new Error("SSE response has no body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`SSE timeout after ${timeoutMs}ms; received: ${text.slice(0, 600)}`));
+    }, timeoutMs);
+  });
+  try {
+    while (!until(text)) {
+      const result = await Promise.race([reader.read(), timeout]);
+      if (result.done) break;
+      text += decoder.decode(result.value, { stream: true });
+    }
+    return { text, reader };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function closeSse(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  try {
+    await reader.cancel();
+  } catch {
+    // Already closed.
+  }
+}
