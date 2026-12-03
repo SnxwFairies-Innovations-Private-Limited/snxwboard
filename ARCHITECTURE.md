@@ -17,10 +17,12 @@ into per-session state, and streams small deltas to the UIs (web, TUI, CLI) and 
 1. **Never slow or break an agent.** Ingest endpoints answer `204` after an in-memory append and never block on
    disk, network or locks. Hooks are configured with short timeouts and the default `onFailure: continue`, so a
    stopped daemon is a non-blocking error, not a stuck agent.
-2. **Local-first, private by default.** Binds `127.0.0.1` only. Every request needs the per-install token from
-   `~/.config/snxw/token` (0600). No telemetry of any kind. Secrets in captured tool input (keys, tokens, `.env`
-   values, `Authorization` headers, high-entropy strings) are redacted at ingest, before storage. Prompt text and
-   file contents are off by default and kept only if the user opts in per source.
+2. **Local-first, private by default.** Binds `127.0.0.1` only, and wraps every HTTP route in a loopback guard that
+   rejects non-loopback `Host` and `Origin` headers (DNS-rebinding defence) unless the user explicitly opts in with
+   `SNXW_ALLOW_REMOTE=1`. Every API and MCP request needs the per-install token from `~/.config/snxw/token` (0600).
+   No telemetry of any kind. Secrets in captured tool input (keys, tokens, `.env` values, `Authorization` headers,
+   high-entropy strings) are redacted at ingest, before storage or optional cloud forwarding. Prompt text and file
+   contents are off by default and kept only if the user opts in per source.
 3. **Push, never poll, between our own processes.** UIs and MCP clients hold one SSE stream each.
 4. **Measured, not claimed.** Every budget below has a benchmark in CI that fails the build when exceeded.
 
@@ -50,14 +52,14 @@ into per-session state, and streams small deltas to the UIs (web, TUI, CLI) and 
 
 ## Ingest adapters
 
-| Source | Mechanism (verified against vendor docs, 2026-11-11) | Process spawn per event |
+| Source | Mechanism | Process spawn per event |
 |---|---|---|
-| Claude Code | `type: "http"` hooks POST the hook JSON to `http://127.0.0.1:7766/v1/hooks/claude`: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Notification, Stop, SubagentStop, SessionEnd | none |
-| Codex | `type: "mcp_tool"` hooks call our MCP tool `snxw_ingest` on SessionStart, PreToolUse, PostToolUse, Stop, SubagentStop. `command` hook running `snxw hook codex` as a fallback | none (fallback: one) |
-| OpenCode | the daemon subscribes to `opencode serve` at `GET /event` (SSE) and maps bus events | none |
+| Claude Code | `type: "http"` hooks POST the hook JSON to `http://127.0.0.1:7766/v1/hooks/claude`: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Notification, Stop, SubagentStop, SessionEnd. Supports multiple profiles via `--config-dir` or `CLAUDE_CONFIG_DIR`, or per-project via `--project`. | none |
+| Codex | `snxw connect codex [--config-dir DIR]` (or `CODEX_HOME`) merges `[mcp_servers.snxwboard]` pointing at `POST /mcp` into `config.toml` with one-time backup and `0600` atomic writes. Registers MCP tools (including `snxw_ingest`); does not push session lifecycle hooks automatically. | none |
+| OpenCode | `snxw connect opencode [--config-dir DIR]` (or `XDG_CONFIG_HOME`) merges `mcp.snxwboard` into `opencode.json` for MCP tools. Live OpenCode sessions stream automatically only when `OPENCODE_SERVER_URL` (and optional `OPENCODE_SERVER_PASSWORD`) is set, subscribing to `GET /event` (SSE) with exponential backoff and folding bus events asynchronously. | none |
 | Anything else | `snxw emit` CLI, or `POST /v1/events` | caller's choice |
-| GitHub | GraphQL batch per repo for PRs + check rollups, REST events with `If-None-Match`; honours `X-Poll-Interval`; webhooks when self-hosted with a public URL | n/a |
-| MCP servers | snxwboard as an MCP **client**: user-listed servers (Sentry, Linear, Vercel, …) are polled through their tools on a schedule and mapped to feed items | n/a |
+| GitHub | *(planned)* GraphQL batch per repo for PRs + check rollups, REST events with `If-None-Match`; honours `X-Poll-Interval`; webhooks when self-hosted with a public URL | n/a |
+| MCP servers | *(planned)* snxwboard as an MCP **client**: user-listed external MCP servers polled through their tools on a schedule and mapped to feed items | n/a |
 
 Fold rules turn adapter events into session state. Example: Claude `Notification` with a permission prompt, or
 `Stop` with no follow-up, sets `waiting_for_you` and triggers a desktop notification.
@@ -79,14 +81,16 @@ Fold rules turn adapter events into session state. Example: Claude `Notification
 
 ## MCP server
 
-`snxw mcp` (stdio, implemented) and `POST /mcp` (streamable HTTP, token-auth, still open). The stdio server
-speaks newline-delimited JSON-RPC and answers `initialize`, `tools/list`, `tools/call` and `ping`; it reads the
-daemon's own HTTP surface rather than opening SQLite a second time.
+Both `snxw mcp` (stdio) and `POST /mcp` (Streamable HTTP, behind the daemon bearer-token middleware) share the same
+`mcpboard.Server` JSON-RPC dispatch and tool handlers (`initialize`, `tools/list`, `tools/call`, `ping`).
 
-- Tools: `snxw_ingest` (used by Codex hooks), `list_sessions`, `get_session`, `search_feed`, `notify_me`
-  (an agent can ask for the human's attention), `whats_running` (summary for an agent deciding whether to
-  touch a repo another agent is editing).
-- Resources: `snxw://sessions`, `snxw://sessions/{id}`, `snxw://feed`.
+- `snxw mcp` speaks newline-delimited JSON-RPC over stdio and reads the daemon's HTTP surface rather than opening SQLite
+  a second time.
+- `POST /mcp` serves directly in-process via `localMCPBackend`, handling single JSON-RPC requests (`200 OK`), batch arrays,
+  notifications (`202 Accepted` with empty body), and returning `MCP-Protocol-Version` on every response.
+
+Tools: `snxw_ingest`, `list_sessions`, `get_session`, `search_feed`, `notify_me` (an agent can ask for the human's
+attention), and `whats_running` (summary for an agent deciding whether to touch a repo another agent is editing).
 
 ## Performance budgets (CI-enforced)
 
@@ -101,8 +105,25 @@ daemon's own HTTP surface rather than opening SQLite a second time.
 | GitHub requests per watched repo per hour with no changes | ≤ 4 that count against the rate limit (304s are free) |
 | CLI cold start (`snxw status`) | < 15 ms |
 
-## Sync (later, optional)
+## Optional cloud sync bridge
 
-A self-hostable relay (single binary, or a Cloudflare Worker + D1) that forwards encrypted deltas between your
-machines. End-to-end encrypted with a key that never leaves your devices; the relay only stores ciphertext and
-`seq` cursors.
+The daemon can optionally bridge local sessions and events to a hosted control plane (for example a Cloudflare Worker +
+D1 + Durable Object deployment). It is **completely disabled by default** unless all five variables are set:
+`SNXW_CLOUD_URL`, `SNXW_CLOUD_TOKEN`, `SNXW_OPS_SECRET`, `SNXW_HANDLE`, and `SNXW_MACHINE_ID`.
+
+- **Outbound presence (`POST /v1/presence`):** periodic heartbeats authenticated with `Authorization: Bearer <token>`,
+  reporting `handle`, `machine_id`, derived `status` (`online | running | waiting_for_you`), and active `repo`/`branch`.
+- **Outbound ops events (`POST /v1/ops/events`):** batched folded events queued via a bounded, non-blocking outbox
+  (`OnFlush` never blocks SQLite commits or HTTP ingest). Every batch is redacted via `internal/redact`, split to stay
+  within the 500-event and 1 MiB caps, gzip-compressed (`Content-Encoding: gzip`), and signed with
+  `HMAC-SHA256(SNXW_OPS_SECRET, "<unix-seconds>." + rawBody)` in `x-ops-timestamp` and
+  `x-ops-signature: sha256=<hex>`.
+- **Inbound inbox (`GET /v1/inbox/stream?handle=...`):** SSE consumer authenticated with `Authorization: Bearer <token>`,
+  resuming with numeric `Last-Event-ID`, ignoring non-message broadcasts (`presence`, `card`, `ops`), redacting and
+  ingesting received messages into the local store, and acknowledging them via `POST /v1/messages/:id/ack` with
+  `{"status":"claimed"}`. If local ingest fails for a frame, the consumer aborts the current stream without advancing
+  `Last-Event-ID` and reconnects with backoff so the failed frame is redelivered rather than skipped.
+- **Resilience & safety:** exponential backoff with bounded retries of the same event IDs on transient `/v1/ops/events`
+  failures (including failed halves of split batches), distinct handling for permanent 4xx rejections (split on 413,
+  drop with a counted warning on 400/single-event 413), bounded in-memory queue dropping oldest first with a
+  rate-limited counted warning; bearer tokens and HMAC secrets are never logged.

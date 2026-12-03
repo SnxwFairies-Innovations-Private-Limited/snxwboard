@@ -18,11 +18,28 @@ import (
 // hookPath marks a hook as ours: any http hook whose URL ends with it.
 const hookPath = "/v1/hooks/claude"
 
-// ClaudeSettingsPath returns ~/.claude/settings.json, or
+// ClaudeSettingsPath returns ~/.claude/settings.json (or
+// $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set), or
 // <dir>/.claude/settings.local.json for a single project.
 func ClaudeSettingsPath(projectDir string) (string, error) {
+	return ClaudeSettingsPathWithConfigDir(projectDir, "")
+}
+
+// ClaudeSettingsPathWithConfigDir resolves the Claude Code settings path,
+// respecting precedence:
+//  1. projectDir -> <projectDir>/.claude/settings.local.json
+//  2. configDir (--config-dir flag) -> <configDir>/settings.json
+//  3. CLAUDE_CONFIG_DIR env var -> <CLAUDE_CONFIG_DIR>/settings.json
+//  4. default -> ~/.claude/settings.json (byte-identical when no override is set)
+func ClaudeSettingsPathWithConfigDir(projectDir, configDir string) (string, error) {
 	if projectDir != "" {
 		return filepath.Join(projectDir, ".claude", "settings.local.json"), nil
+	}
+	if configDir == "" {
+		configDir = os.Getenv("CLAUDE_CONFIG_DIR")
+	}
+	if configDir != "" {
+		return filepath.Join(configDir, "settings.json"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

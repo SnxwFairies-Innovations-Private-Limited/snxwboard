@@ -73,7 +73,7 @@ func TestHistoryValidation(t *testing.T) {
 			t.Errorf("%q: status %d, want 400", q, code)
 		}
 	}
-	req := httptest.NewRequest(http.MethodGet, "/v1/events?session=a", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/v1/events?session=a", nil)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -105,7 +105,7 @@ func TestHistoryAcrossSessions(t *testing.T) {
 func TestUIServedWithCSP(t *testing.T) {
 	s, _ := newTestServer(t, 0)
 	for path, ctype := range map[string]string{"/": "text/html", "/app.js": "javascript", "/app.css": "text/css"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)
 		if rec.Code != 200 {

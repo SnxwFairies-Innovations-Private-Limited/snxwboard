@@ -18,9 +18,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/snxwfairies/snxwboard/internal/adapter/opencode"
 	"github.com/snxwfairies/snxwboard/internal/config"
+	"github.com/snxwfairies/snxwboard/internal/fold"
 	"github.com/snxwfairies/snxwboard/internal/server"
 	"github.com/snxwfairies/snxwboard/internal/store"
+	cloudsync "github.com/snxwfairies/snxwboard/internal/sync"
 )
 
 // version is set at release time with -ldflags "-X main.version=v1.2.3".
@@ -40,17 +43,36 @@ func init() {
 const usage = `snxw — local event daemon for coding agents
 
 usage:
-  snxw up                  run the daemon in the foreground
+  snxw up                  run the daemon in the foreground (HTTP API, UI, POST /mcp)
   snxw status              print daemon health
   snxw open                open the board in your browser, signed in
   snxw token               print the auth token
   snxw emit <kind> [json]  post an event to the daemon
   snxw mcp                 serve the board to an MCP client over stdio
-  snxw connect claude [--project DIR]
-                           add snxw hooks to Claude Code settings
-  snxw disconnect claude [--project DIR]
-                           remove them again
+  snxw connect claude [--project DIR] [--config-dir DIR]
+                           add HTTP hooks to Claude Code settings (auto-reports sessions)
+  snxw connect codex [--config-dir DIR]
+                           register POST /mcp in Codex config.toml (MCP tools only; does not auto-push events)
+  snxw connect opencode [--config-dir DIR]
+                           register POST /mcp in opencode.json (MCP tools only; set OPENCODE_SERVER_URL for live SSE sessions)
+  snxw disconnect <claude|codex|opencode> [--project DIR] [--config-dir DIR]
+                           remove snxwboard from the agent config
   snxw version             print the version
+
+environment:
+  SNXW_HOME                data directory (default: user config dir + /snxw)
+  SNXW_ADDR                listen address (default: 127.0.0.1:7766)
+  SNXW_ALLOW_REMOTE=1      opt in to non-loopback bind and Host/Origin headers
+  CLAUDE_CONFIG_DIR        default Claude Code profile directory
+  CODEX_HOME               default Codex config directory
+  XDG_CONFIG_HOME          base config dir for OpenCode ($XDG_CONFIG_HOME/opencode)
+  OPENCODE_SERVER_URL      opencode serve URL required to stream live OpenCode sessions over SSE
+  OPENCODE_SERVER_PASSWORD optional bearer token for OPENCODE_SERVER_URL
+  SNXW_CLOUD_URL           hosted control plane URL (optional; all 5 cloud vars required)
+  SNXW_CLOUD_TOKEN         bearer token for presence, inbox stream and message ack
+  SNXW_OPS_SECRET          HMAC-SHA256 secret for POST /v1/ops/events
+  SNXW_HANDLE              agent handle on the control plane (e.g. @builder-1)
+  SNXW_MACHINE_ID          stable machine identifier reported in presence and ops events
 `
 
 func main() {
@@ -108,15 +130,53 @@ func runUp() error {
 	}
 	defer st.Close()
 
-	srv := server.New(server.Options{
+	var (
+		srv    *server.Server
+		bridge *cloudsync.Bridge
+	)
+
+	srv = server.New(server.Options{
 		Store:   st,
 		Token:   cfg.Token,
 		Version: version,
 		Logger:  logger,
+		OnFlush: func(events []store.Event, sessions []fold.Session) {
+			bridge.Enqueue(events, sessions)
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if cloudCfg := cloudsync.ConfigFromEnv(); cloudCfg.Enabled() {
+		bridge = cloudsync.New(cloudCfg, cloudsync.Options{
+			Sessions: srv.SessionsSnapshot,
+			Ingest: func(_ context.Context, ev store.Event) error {
+				if !srv.EnqueueEvent(ev) {
+					return errors.New("ingest buffer full")
+				}
+				return nil
+			},
+			Logger: logger,
+		})
+		bridge.Start(ctx)
+		defer bridge.Stop()
+		logger.Info("cloud sync bridge enabled", "url", cloudCfg.CloudURL, "handle", cloudCfg.Handle, "machine_id", cloudCfg.MachineID)
+	}
+
+	if ocURL := strings.TrimSpace(os.Getenv("OPENCODE_SERVER_URL")); ocURL != "" {
+		ocSub := opencode.NewSubscriber(opencode.Options{
+			URL:      ocURL,
+			Password: strings.TrimSpace(os.Getenv("OPENCODE_SERVER_PASSWORD")),
+			OnEvent: func(ev store.Event) {
+				srv.EnqueueEvent(ev)
+			},
+			Logger: logger,
+		})
+		ocSub.Start(ctx)
+		defer ocSub.Stop()
+		logger.Info("opencode sse subscriber enabled", "url", ocURL)
+	}
 
 	logger.Info("snxw starting", "version", version, "dir", cfg.Dir, "addr", cfg.Addr)
 	return srv.Serve(ctx, cfg.Addr)

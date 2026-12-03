@@ -9,7 +9,7 @@ import (
 )
 
 func postHook(h http.Handler, token, payload string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/v1/hooks/claude", strings.NewReader(payload))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/hooks/claude", strings.NewReader(payload))
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
