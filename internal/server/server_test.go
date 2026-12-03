@@ -47,7 +47,7 @@ func newTestServer(t *testing.T, capacity int) (*Server, *store.Store) {
 }
 
 func post(h http.Handler, token, payload string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/v1/events", strings.NewReader(payload))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/events", strings.NewReader(payload))
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -89,7 +89,7 @@ func TestAuth(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/v1/events", strings.NewReader(`{"source":"cli","kind":"x"}`))
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/events", strings.NewReader(`{"source":"cli","kind":"x"}`))
 			if tc.header != "" {
 				req.Header.Set("Authorization", tc.header)
 			}
@@ -103,7 +103,7 @@ func TestAuth(t *testing.T) {
 
 	t.Run("stream requires token", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/stream", nil))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/v1/stream", nil))
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401", rec.Code)
 		}
@@ -113,7 +113,7 @@ func TestAuth(t *testing.T) {
 func TestHealthzOpen(t *testing.T) {
 	s, _ := newTestServer(t, 0)
 	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -128,6 +128,97 @@ func TestHealthzOpen(t *testing.T) {
 	if !body.OK || body.Version != "test" {
 		t.Fatalf("health = %+v", body)
 	}
+}
+
+func TestLoopbackDNSRebindingProtection(t *testing.T) {
+	t.Setenv("SNXW_ALLOW_REMOTE", "")
+	s, st := newTestServer(t, 0)
+	h := s.Handler()
+
+	hostCases := []struct {
+		name string
+		host string
+		want int
+	}{
+		{"evil host rejected", "evil.example.com", http.StatusForbidden},
+		{"evil host with port rejected", "evil.example.com:7766", http.StatusForbidden},
+		{"spoofed suffix rejected", "127.0.0.1.example.com:7766", http.StatusForbidden},
+		{"ipv4 loopback allowed", "127.0.0.1:7766", http.StatusOK},
+		{"localhost allowed", "localhost:7766", http.StatusOK},
+		{"ipv6 loopback allowed", "[::1]:7766", http.StatusOK},
+	}
+	for _, tc := range hostCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+			req.Host = tc.host
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("Host=%q status = %d, want %d (body %s)", tc.host, rec.Code, tc.want, rec.Body)
+			}
+		})
+	}
+
+	originCases := []struct {
+		name   string
+		origin string
+		want   int
+	}{
+		{"cross-origin evil rejected", "https://evil.example.com", http.StatusForbidden},
+		{"null origin rejected", "null", http.StatusForbidden},
+		{"origin with path rejected", "http://127.0.0.1:7766/extra", http.StatusForbidden},
+		{"loopback localhost origin allowed", "http://localhost:7766", http.StatusOK},
+		{"loopback ipv4 origin allowed", "http://127.0.0.1:7766", http.StatusOK},
+		{"loopback ipv6 origin allowed", "http://[::1]:7766", http.StatusOK},
+	}
+	for _, tc := range originCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+			req.Host = "127.0.0.1:7766"
+			req.Header.Set("Origin", tc.origin)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("Origin=%q status = %d, want %d (body %s)", tc.origin, rec.Code, tc.want, rec.Body)
+			}
+		})
+	}
+
+	// Agent hook route still works on loopback and still rejects rebinding hosts.
+	t.Run("claude hook allowed on loopback", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7766/v1/hooks/claude", strings.NewReader(`{"session_id":"lb-1","hook_event_name":"Stop"}`))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("hook loopback status = %d, want 204", rec.Code)
+		}
+		waitForEvents(t, st, 1)
+	})
+
+	t.Run("claude hook rejected on non-loopback host", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7766/v1/hooks/claude", strings.NewReader(`{"session_id":"lb-2","hook_event_name":"Stop"}`))
+		req.Host = "evil.example.com:7766"
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("hook evil host status = %d, want 403", rec.Code)
+		}
+	})
+
+	// Opt-in remote mode allows non-loopback Host and Origin headers.
+	t.Run("allow remote mode permits non-loopback host and origin", func(t *testing.T) {
+		t.Setenv("SNXW_ALLOW_REMOTE", "1")
+		req := httptest.NewRequest(http.MethodGet, "http://board.example.com:7766/healthz", nil)
+		req.Host = "board.example.com:7766"
+		req.Header.Set("Origin", "https://board.example.com")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("remote mode status = %d, want 200 (body %s)", rec.Code, rec.Body)
+		}
+	})
 }
 
 func TestIngestSingle(t *testing.T) {
@@ -491,7 +582,7 @@ func TestStreamResume(t *testing.T) {
 
 func TestStreamRejectsBadCursor(t *testing.T) {
 	s, _ := newTestServer(t, 0)
-	req := httptest.NewRequest(http.MethodGet, "/v1/stream", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/v1/stream", nil)
 	req.Header.Set("Authorization", "Bearer "+testToken)
 	req.Header.Set("Last-Event-ID", "abc")
 	rec := httptest.NewRecorder()
@@ -552,7 +643,7 @@ func BenchmarkIngest(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/events", bytes.NewReader(payload))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/events", bytes.NewReader(payload))
 		req.Header.Set("Authorization", "Bearer "+testToken)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

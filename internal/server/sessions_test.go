@@ -17,7 +17,7 @@ import (
 
 func getJSON(t *testing.T, h http.Handler, path string, out any) int {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
 	req.Header.Set("Authorization", "Bearer "+testToken)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -315,7 +315,7 @@ func TestSessionStreamCoalesces(t *testing.T) {
 
 func TestStreamUnknownView(t *testing.T) {
 	s, _ := newTestServer(t, 0)
-	req := httptest.NewRequest(http.MethodGet, "/v1/stream?view=nope", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/v1/stream?view=nope", nil)
 	req.Header.Set("Authorization", "Bearer "+testToken)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)

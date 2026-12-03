@@ -195,3 +195,90 @@ func TestBackupKeepsTheOriginal(t *testing.T) {
 		t.Fatalf("backup = %s, want the original %s", b, orig)
 	}
 }
+
+func TestClaudeSettingsPathMultiProfile(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+	// Default with no overrides must remain ~/.claude/settings.json.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDefault, err := ClaudeSettingsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, ".claude", "settings.json"); gotDefault != want {
+		t.Fatalf("default path = %q, want %q", gotDefault, want)
+	}
+
+	// CLAUDE_CONFIG_DIR overrides default.
+	envDir := filepath.Join(t.TempDir(), "claude-work")
+	t.Setenv("CLAUDE_CONFIG_DIR", envDir)
+	gotEnv, err := ClaudeSettingsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(envDir, "settings.json"); gotEnv != want {
+		t.Fatalf("env path = %q, want %q", gotEnv, want)
+	}
+
+	// Explicit --config-dir overrides CLAUDE_CONFIG_DIR.
+	flagDir := filepath.Join(t.TempDir(), "claude-personal")
+	gotFlag, err := ClaudeSettingsPathWithConfigDir("", flagDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(flagDir, "settings.json"); gotFlag != want {
+		t.Fatalf("flag path = %q, want %q", gotFlag, want)
+	}
+
+	// --project still takes precedence over --config-dir and CLAUDE_CONFIG_DIR.
+	projDir := filepath.Join(t.TempDir(), "my-project")
+	gotProj, err := ClaudeSettingsPathWithConfigDir(projDir, flagDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(projDir, ".claude", "settings.local.json"); gotProj != want {
+		t.Fatalf("project path = %q, want %q", gotProj, want)
+	}
+
+	// Three independent Claude Code profiles connect and disconnect without clobbering each other.
+	base := t.TempDir()
+	profiles := []string{
+		filepath.Join(base, "profile-a"),
+		filepath.Join(base, "profile-b"),
+		filepath.Join(base, "profile-c"),
+	}
+	for i, dir := range profiles {
+		p, err := ClaudeSettingsPathWithConfigDir("", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(`{"account":"`+filepath.Base(dir)+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := ConnectClaude(p, "127.0.0.1:7766", "tok-shared")
+		if err != nil || !changed {
+			t.Fatalf("profile %d connect: changed=%v err=%v", i+1, changed, err)
+		}
+	}
+	// Disconnect profile 2; profiles 1 and 3 keep their hooks intact.
+	p2, _ := ClaudeSettingsPathWithConfigDir("", profiles[1])
+	if changed, err := DisconnectClaude(p2); err != nil || !changed {
+		t.Fatalf("disconnect profile 2: changed=%v err=%v", changed, err)
+	}
+	for _, idx := range []int{0, 2} {
+		p, _ := ClaudeSettingsPathWithConfigDir("", profiles[idx])
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "/v1/hooks/claude") {
+			t.Fatalf("profile %d lost hooks when profile 2 disconnected", idx+1)
+		}
+	}
+}

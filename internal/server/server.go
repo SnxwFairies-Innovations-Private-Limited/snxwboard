@@ -11,12 +11,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/snxwfairies/snxwboard/internal/fold"
+	"github.com/snxwfairies/snxwboard/internal/mcpboard"
+	"github.com/snxwfairies/snxwboard/internal/redact"
 	"github.com/snxwfairies/snxwboard/internal/store"
 	"github.com/snxwfairies/snxwboard/internal/web"
 )
@@ -39,6 +42,10 @@ type Options struct {
 	// IngestCapacity is how many events may sit in memory before ingest
 	// answers 503. Defaults to 4096.
 	IngestCapacity int
+	// OnFlush is an optional non-blocking callback invoked after each SQLite
+	// batch commit with the persisted events and touched sessions. Used by
+	// optional bridges such as cloud sync.
+	OnFlush func(events []store.Event, sessions []fold.Session)
 }
 
 // Server is the ingest + stream daemon.
@@ -49,6 +56,7 @@ type Server struct {
 	log     *slog.Logger
 	ingest  chan store.Event
 	folder  *fold.Folder
+	onFlush func(events []store.Event, sessions []fold.Session)
 
 	startOnce       sync.Once
 	stopOnce        sync.Once
@@ -77,14 +85,38 @@ func New(opts Options) *Server {
 		log:     opts.Logger,
 		ingest:  make(chan store.Event, opts.IngestCapacity),
 		folder:  fold.New(),
+		onFlush: opts.OnFlush,
 		closing: make(chan struct{}),
 		done:    make(chan struct{}),
 		subs:    make(map[*subscriber]struct{}),
 	}
 }
 
-// Handler returns the HTTP routes. /healthz is open; every /v1 route needs the
-// bearer token.
+// EnqueueEvent redacts and queues a single event from an in-process adapter or
+// bridge into the daemon fold engine without blocking.
+func (s *Server) EnqueueEvent(ev store.Event) bool {
+	if ev.TS == 0 {
+		ev.TS = time.Now().UnixMilli()
+	}
+	if ev.Session == "" {
+		ev.Session = ev.Source
+	}
+	ev.Body = redact.Redact(ev.Body)
+	if len(ev.Body) == 0 {
+		ev.Body = json.RawMessage("null")
+	}
+	return s.enqueue([]store.Event{ev})
+}
+
+// SessionsSnapshot returns the current folded sessions from SQLite.
+func (s *Server) SessionsSnapshot(ctx context.Context) ([]fold.Session, error) {
+	_, sessions, err := s.snapshotSessions(ctx)
+	return sessions, err
+}
+
+// Handler returns the HTTP routes. /healthz is open; every /v1 route and /mcp
+// need the bearer token. All routes are wrapped in loopback DNS rebinding and
+// cross-origin protection unless SNXW_ALLOW_REMOTE=1.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -96,7 +128,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /", web.Handler())
 	mux.Handle("GET /v1/sessions", s.auth(http.HandlerFunc(s.handleSessions)))
 	mux.Handle("GET /v1/stream", s.auth(http.HandlerFunc(s.handleStream)))
-	return mux
+	mux.Handle("POST /mcp", s.auth(mcpboard.New(&localMCPBackend{srv: s})))
+	return s.loopbackGuard(mux)
 }
 
 // Start loads persisted session state and begins the single writer goroutine.
@@ -192,6 +225,57 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version})
+}
+
+// loopbackGuard blocks DNS rebinding and cross-origin browser requests by
+// enforcing a loopback Host header (127.0.0.1, localhost, or [::1]) and, when
+// an Origin header is present, requiring it to point to a loopback host.
+// Opt-in remote mode (SNXW_ALLOW_REMOTE=1) bypasses this check.
+func (s *Server) loopbackGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if os.Getenv("SNXW_ALLOW_REMOTE") != "1" {
+			if !isAllowedLoopbackHost(r.Host) {
+				writeError(w, http.StatusForbidden, "forbidden host")
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedLoopbackOrigin(origin) {
+				writeError(w, http.StatusForbidden, "forbidden origin")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAllowedLoopbackHost(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isAllowedLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return isAllowedLoopbackHost(u.Host)
 }
 
 func (s *Server) auth(next http.Handler) http.Handler {
