@@ -79,8 +79,12 @@ func Translate(raw []byte) (Event, error) {
 	put("cwd", ev.Cwd)
 
 	switch env.Type {
-	case "session.created", "session.updated":
+	case "session.created":
 		ev.Kind = fold.KindSessionStart
+		put("title", firstString(nestedStr(props, "info", "title"), strField(props, "title")))
+		put("model", firstString(nestedStr(props, "info", "model"), strField(props, "model")))
+	case "session.updated":
+		ev.Kind = fold.KindSessionUpdate
 		put("title", firstString(nestedStr(props, "info", "title"), strField(props, "title")))
 		put("model", firstString(nestedStr(props, "info", "model"), strField(props, "model")))
 	case "session.idle":

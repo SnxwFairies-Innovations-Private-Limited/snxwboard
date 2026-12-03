@@ -211,3 +211,28 @@ func TestRestoreUndoesAFold(t *testing.T) {
 		t.Fatal("new session survived the undo")
 	}
 }
+
+func TestSessionUpdatePreservesStatusAndTool(t *testing.T) {
+	f := New()
+	apply(t, f, 1, KindSessionStart, `{"title":"initial"}`)
+	apply(t, f, 2, KindToolStart, `{"tool":"Bash"}`)
+	apply(t, f, 3, KindAttention, `{"reason":"permission"}`)
+
+	p := apply(t, f, 4, KindSessionUpdate, `{"title":"renamed","model":"model-v2"}`)
+	want(t, p, "title", "renamed")
+	want(t, p, "model", "model-v2")
+	absent(t, p, "status", "tool")
+
+	s, _ := f.Get("s1")
+	if s.Status != StatusWaiting || s.Tool != "Bash" || s.Title != "renamed" || s.Model != "model-v2" {
+		t.Fatalf("session after update = %+v, want waiting/Bash/renamed/model-v2", s)
+	}
+
+	apply(t, f, 5, KindTurnEnd, `{}`)
+	p = apply(t, f, 6, KindSessionUpdate, `{"title":"final"}`)
+	want(t, p, "title", "final")
+	absent(t, p, "status")
+	if s, _ := f.Get("s1"); s.Status != StatusIdle {
+		t.Fatalf("status after idle update = %s, want idle", s.Status)
+	}
+}

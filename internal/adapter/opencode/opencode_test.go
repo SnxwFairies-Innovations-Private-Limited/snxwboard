@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,12 @@ func TestTranslateOpenCodeEvents(t *testing.T) {
 			name:        "session.created",
 			payload:     `{"type":"session.created","properties":{"info":{"id":"oc-1","title":"Fix tests","directory":"/repo/app"}}}`,
 			wantKind:    fold.KindSessionStart,
+			wantSession: "oc-1",
+		},
+		{
+			name:        "session.updated",
+			payload:     `{"type":"session.updated","properties":{"info":{"id":"oc-1","title":"Fix tests (v2)","directory":"/repo/app"}}}`,
+			wantKind:    fold.KindSessionUpdate,
 			wantSession: "oc-1",
 		},
 		{
@@ -227,5 +234,69 @@ func TestSubscriberReconnectsWithBackoffAndFeedsFolder(t *testing.T) {
 	}
 	if attempts.Load() < 4 {
 		t.Fatalf("attempts = %d, want >= 4", attempts.Load())
+	}
+}
+
+func TestSessionUpdatedDoesNotResetFoldStateMidTurn(t *testing.T) {
+	raws := []string{
+		`{"type":"session.created","properties":{"info":{"id":"oc-mid","title":"Initial","directory":"/repo/app"}}}`,
+		`{"type":"tool.execute.before","properties":{"sessionID":"oc-mid","tool":"bash","callID":"c1"}}`,
+		`{"type":"permission.asked","properties":{"sessionID":"oc-mid","tool":"bash","title":"Allow shell"}}`,
+		`{"type":"session.updated","properties":{"info":{"id":"oc-mid","title":"Updated mid-turn","model":"default"}}}`,
+	}
+
+	folder := fold.New()
+	for i, raw := range raws {
+		ev, err := Translate([]byte(raw))
+		if err != nil {
+			t.Fatalf("step %d Translate: %v", i, err)
+		}
+		body, _ := json.Marshal(ev.Body)
+		folder.Apply(store.Event{
+			Seq:     int64(i + 1),
+			TS:      int64(1000 + i),
+			Source:  Source,
+			Session: ev.Session,
+			Kind:    ev.Kind,
+			Body:    body,
+		})
+	}
+
+	sess, ok := folder.Get("oc-mid")
+	if !ok {
+		t.Fatal("missing oc-mid session")
+	}
+	if sess.Status != fold.StatusWaiting {
+		t.Fatalf("status = %q after session.updated mid-turn, want %q", sess.Status, fold.StatusWaiting)
+	}
+	if sess.Tool != "bash" {
+		t.Fatalf("tool = %q after session.updated mid-turn, want bash", sess.Tool)
+	}
+	if sess.Title != "Updated mid-turn" || sess.Model != "default" {
+		t.Fatalf("metadata not updated: %+v", sess)
+	}
+
+	// Also verify session.updated after session.idle does not flip idle back to running.
+	for i, raw := range []string{
+		`{"type":"session.idle","properties":{"sessionID":"oc-mid"}}`,
+		`{"type":"session.updated","properties":{"info":{"id":"oc-mid","title":"Idle title"}}}`,
+	} {
+		ev, err := Translate([]byte(raw))
+		if err != nil {
+			t.Fatalf("idle step %d Translate: %v", i, err)
+		}
+		body, _ := json.Marshal(ev.Body)
+		folder.Apply(store.Event{
+			Seq:     int64(10 + i),
+			TS:      int64(2000 + i),
+			Source:  Source,
+			Session: ev.Session,
+			Kind:    ev.Kind,
+			Body:    body,
+		})
+	}
+	sess, _ = folder.Get("oc-mid")
+	if sess.Status != fold.StatusIdle || sess.Title != "Idle title" {
+		t.Fatalf("after idle session.updated = %+v, want status=idle title='Idle title'", sess)
 	}
 }
