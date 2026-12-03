@@ -38,7 +38,8 @@ export function sanitizeExternalUrl(raw: string): string | null {
 
 /**
  * Validates and normalizes an API or local daemon base URL.
- * Allows only http:/https:, strips query strings and fragments so tokens can never be placed in URLs.
+ * Allows only http:/https:, strips query strings, fragments, trailing slashes,
+ * and any trailing `/v1` path segment so requests never produce `/v1/v1/...`.
  */
 export function sanitizeApiBaseUrl(raw: string): string | null {
   const safe = sanitizeExternalUrl(raw);
@@ -46,7 +47,11 @@ export function sanitizeApiBaseUrl(raw: string): string | null {
   const url = new URL(safe);
   url.search = '';
   url.hash = '';
-  return url.toString().replace(/\/+$/, '');
+  let pathname = url.pathname.replace(/\/+$/, '');
+  while (/\/v1$/i.test(pathname)) {
+    pathname = pathname.slice(0, -3).replace(/\/+$/, '');
+  }
+  return `${url.origin}${pathname}`;
 }
 
 export type TextSegment =

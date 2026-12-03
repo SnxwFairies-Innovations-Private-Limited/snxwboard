@@ -13,7 +13,12 @@ import { CommandPalette } from './components/CommandPalette';
 import { DeliveryBoard } from './components/DeliveryBoard';
 import { FleetAndSchedules } from './components/FleetAndSchedules';
 import { QuickCaptureModal } from './components/QuickCaptureModal';
-import { buildDecisionPayload, ReviewInbox } from './components/ReviewInbox';
+import {
+  buildDecisionPayload,
+  getVisibleInboxCards,
+  isCardAwaitingDecision,
+  ReviewInbox,
+} from './components/ReviewInbox';
 import { StandardsAndSettings } from './components/StandardsAndSettings';
 import {
   ApiError,
@@ -36,6 +41,7 @@ import {
 } from './lib/demoData';
 import { sanitizeApiBaseUrl } from './lib/security';
 import type {
+  AppStreamStatus,
   Card,
   ConnectionConfig,
   CreateCardPayload,
@@ -137,15 +143,16 @@ export function App(props: AppProps) {
   const [standards, setStandards] = useState<Standard[]>(DEMO_STANDARDS);
   const [schedules, setSchedules] = useState<Schedule[]>(DEMO_SCHEDULES);
 
-  const [selectedInboxIdx, setSelectedInboxIdx] = useState(0);
+  const [showOtherInboxCards, setShowOtherInboxCards] = useState(false);
+  const [selectedInboxCardId, setSelectedInboxCardId] = useState<string | null>(null);
   const [reviseCardId, setReviseCardId] = useState<string | null>(null);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [streamStatus, setStreamStatus] = useState<
-    'connecting' | 'connected' | 'reconnecting' | 'closed' | 'demo'
-  >(() => (config.demoMode || !config.apiUrl ? 'demo' : 'connecting'));
+  const [streamStatus, setStreamStatus] = useState<AppStreamStatus>(() =>
+    config.demoMode || !config.apiUrl ? 'demo' : 'connecting',
+  );
 
   const isDemo = config.demoMode || !config.apiUrl.trim();
 
@@ -209,8 +216,9 @@ export function App(props: AppProps) {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
-          showToast('Authentication failed (401). Check your bearer token in Settings.');
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setStreamStatus('auth_error');
+          showToast('Signed out / token rejected. Check your credentials in Settings.');
         } else {
           showToast('Could not reach edge API. Verify URL, token, and CORS settings.');
         }
@@ -220,6 +228,15 @@ export function App(props: AppProps) {
       handle: config.ownerHandle || '@owner',
       onStatusChange: (status) => {
         if (!cancelled) setStreamStatus(status);
+      },
+      onError: (err) => {
+        if (
+          !cancelled &&
+          err instanceof ApiError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          showToast('Signed out / token rejected. Update credentials in Settings.');
+        }
       },
       onEvent: (evt) => {
         try {
@@ -290,9 +307,21 @@ export function App(props: AppProps) {
   }, [client, config.ownerHandle, showToast]);
 
   const needsYouCards = useMemo(
-    () => cards.filter((c) => c.status === 'needs_you'),
+    () => cards.filter(isCardAwaitingDecision),
     [cards],
   );
+
+  const visibleInboxCards = useMemo(
+    () => getVisibleInboxCards(cards, showOtherInboxCards),
+    [cards, showOtherInboxCards],
+  );
+
+  const activeInboxCardId = useMemo(() => {
+    if (selectedInboxCardId && visibleInboxCards.some((c) => c.id === selectedInboxCardId)) {
+      return selectedInboxCardId;
+    }
+    return visibleInboxCards[0]?.id ?? null;
+  }, [selectedInboxCardId, visibleInboxCards]);
 
   const handleDecision = useCallback(
     async (cardId: string, payload: DecisionPayload) => {
@@ -413,26 +442,34 @@ export function App(props: AppProps) {
       } else if (e.key === 'q' || e.key === 'Q') {
         e.preventDefault();
         setCaptureOpen(true);
-      } else if (activeTab === 'inbox' && needsYouCards.length > 0) {
-        const clampedIdx = Math.min(selectedInboxIdx, needsYouCards.length - 1);
-        const currentCard = needsYouCards[clampedIdx];
+      } else if (activeTab === 'inbox' && visibleInboxCards.length > 0) {
+        const currentIdx = visibleInboxCards.findIndex((c) => c.id === activeInboxCardId);
+        const currentCard = currentIdx >= 0 ? visibleInboxCards[currentIdx] : undefined;
         if (!currentCard) return;
 
         if (e.key === 'j') {
           e.preventDefault();
-          setSelectedInboxIdx((idx) => Math.min(idx + 1, needsYouCards.length - 1));
+          const nextCard = visibleInboxCards[Math.min(currentIdx + 1, visibleInboxCards.length - 1)];
+          if (nextCard) setSelectedInboxCardId(nextCard.id);
         } else if (e.key === 'k') {
           e.preventDefault();
-          setSelectedInboxIdx((idx) => Math.max(idx - 1, 0));
-        } else if (e.key === 'a') {
+          const prevCard = visibleInboxCards[Math.max(currentIdx - 1, 0)];
+          if (prevCard) setSelectedInboxCardId(prevCard.id);
+        } else if (e.key === 'a' || e.key === 'f' || e.key === 'u') {
           e.preventDefault();
-          void handleDecision(currentCard.id, buildDecisionPayload('approve'));
-        } else if (e.key === 'f') {
-          e.preventDefault();
-          setReviseCardId(currentCard.id);
-        } else if (e.key === 'u') {
-          e.preventDefault();
-          void handleDecision(currentCard.id, buildDecisionPayload('revert'));
+          if (!isCardAwaitingDecision(currentCard)) {
+            showToast(
+              `Selected card "${currentCard.title}" is not awaiting a decision (${currentCard.edge_status}).`,
+            );
+            return;
+          }
+          if (e.key === 'a') {
+            void handleDecision(currentCard.id, buildDecisionPayload('approve'));
+          } else if (e.key === 'f') {
+            setReviseCardId(currentCard.id);
+          } else if (e.key === 'u') {
+            void handleDecision(currentCard.id, buildDecisionPayload('revert'));
+          }
         }
       }
     };
@@ -440,13 +477,14 @@ export function App(props: AppProps) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeInboxCardId,
     activeTab,
     captureOpen,
     handleDecision,
-    needsYouCards,
     paletteOpen,
     reviseCardId,
-    selectedInboxIdx,
+    showToast,
+    visibleInboxCards,
   ]);
 
   const handleCreateCard = async (payload: CreateCardPayload) => {
@@ -669,12 +707,16 @@ export function App(props: AppProps) {
             </div>
 
             <span
-              className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium sm:inline-flex ${
+              className={`${
+                streamStatus === 'auth_error' ? 'inline-flex' : 'hidden sm:inline-flex'
+              } items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
                 streamStatus === 'connected'
                   ? 'signal-shipped'
                   : streamStatus === 'demo'
                     ? 'signal-running'
-                    : 'signal-needs-you'
+                    : streamStatus === 'auth_error'
+                      ? 'signal-failed'
+                      : 'signal-needs-you'
               }`}
             >
               <span
@@ -683,14 +725,18 @@ export function App(props: AppProps) {
                     ? 'dot-shipped'
                     : streamStatus === 'demo'
                       ? 'dot-running'
-                      : 'dot-needs-you animate-pulse'
+                      : streamStatus === 'auth_error'
+                        ? 'dot-failed'
+                        : 'dot-needs-you animate-pulse'
                 }`}
               />
               {streamStatus === 'demo'
                 ? 'Demo Mode'
                 : streamStatus === 'connected'
                   ? 'Live SSE'
-                  : streamStatus}
+                  : streamStatus === 'auth_error'
+                    ? 'Signed out / token rejected'
+                    : streamStatus}
             </span>
           </div>
 
@@ -769,11 +815,32 @@ export function App(props: AppProps) {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 py-7 sm:px-6">
+        {streamStatus === 'auth_error' && (
+          <div
+            role="alert"
+            className="signal-failed mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs font-medium"
+          >
+            <span>
+              Signed out / token rejected — live stream paused. Update your bearer token or
+              Cloudflare Access session in Settings to reconnect.
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('standards')}
+              className="surface-panel text-ink rounded-lg border px-3 py-1.5 text-xs font-semibold transition hover:opacity-90"
+            >
+              Open Settings
+            </button>
+          </div>
+        )}
+
         {activeTab === 'inbox' && (
           <ReviewInbox
             cards={cards}
-            selectedIndex={selectedInboxIdx}
-            onSelectIndex={setSelectedInboxIdx}
+            selectedCardId={activeInboxCardId}
+            onSelectCard={setSelectedInboxCardId}
+            showOtherStatuses={showOtherInboxCards}
+            onToggleShowOtherStatuses={() => setShowOtherInboxCards((prev) => !prev)}
             reviseCardId={reviseCardId}
             onOpenRevise={setReviseCardId}
             onDecision={handleDecision}

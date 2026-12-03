@@ -15,6 +15,7 @@ import { SnxwBoardClient } from '../lib/api';
 import { sanitizeApiBaseUrl } from '../lib/security';
 import { SafeText } from './SafeText';
 import type {
+  AppStreamStatus,
   AuthMode,
   Card,
   ConnectionConfig,
@@ -27,7 +28,7 @@ export interface StandardsAndSettingsProps {
   cards: Card[];
   config: ConnectionConfig;
   hasToken: boolean;
-  streamStatus: 'connecting' | 'connected' | 'reconnecting' | 'closed' | 'demo';
+  streamStatus: AppStreamStatus;
   onCreateStandard: (payload: CreateStandardPayload) => Promise<void>;
   onSaveConfig: (next: ConnectionConfig, newToken?: string) => void;
   onClearToken: () => void;
@@ -318,7 +319,9 @@ export function StandardsAndSettings({
                   ? 'Zero-Config Demo Mode'
                   : streamStatus === 'connected'
                     ? 'Connected (Live SSE)'
-                    : `Stream: ${streamStatus}`}
+                    : streamStatus === 'auth_error'
+                      ? 'Signed out / token rejected'
+                      : `Stream: ${streamStatus}`}
               </span>
             </div>
             <label className="text-ink-secondary flex cursor-pointer items-center gap-1.5 text-xs">

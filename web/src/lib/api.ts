@@ -26,6 +26,7 @@ import type {
   Schedule,
   SSEEvent,
   Standard,
+  StreamStatus,
   ThreadMessage,
 } from './types';
 
@@ -424,9 +425,18 @@ export interface StreamSubscriptionOptions {
   initialLastEventId?: string;
   onEvent: (event: SSEEvent) => void;
   onError?: (error: unknown) => void;
-  onStatusChange?: (status: 'connecting' | 'connected' | 'reconnecting' | 'closed') => void;
+  onStatusChange?: (status: StreamStatus) => void;
   reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
   maxRetries?: number;
+}
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  baseDelayMs: number,
+  maxDelayMs = 15000,
+): number {
+  return Math.min(baseDelayMs * Math.pow(1.5, Math.max(0, attempt - 1)), maxDelayMs);
 }
 
 export class SnxwBoardClient {
@@ -720,9 +730,11 @@ export class SnxwBoardClient {
     const controller = new AbortController();
     const parser = new SSEStreamParser(options.initialLastEventId);
     const reconnectDelayMs = options.reconnectDelayMs ?? 1500;
+    const maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
     const maxRetries = options.maxRetries ?? Infinity;
 
     let closed = false;
+    let authRejected = false;
     let retries = 0;
 
     const run = async (): Promise<void> => {
@@ -746,6 +758,17 @@ export class SnxwBoardClient {
             credentials: this.getCredentials(),
             signal: controller.signal,
           });
+
+          if (response.status === 401 || response.status === 403) {
+            const rawError = await response.text().catch(() => '');
+            const safeBody = redactSecret(rawError, this.token);
+            authRejected = true;
+            options.onError?.(
+              new ApiError(response.status, safeBody, 'Signed out / token rejected'),
+            );
+            options.onStatusChange?.('auth_error');
+            break;
+          }
 
           if (!response.ok || !response.body) {
             throw new ApiError(response.status, 'Failed to open SSE stream');
@@ -781,7 +804,7 @@ export class SnxwBoardClient {
         if (retries > maxRetries) break;
 
         options.onStatusChange?.('reconnecting');
-        const backoff = Math.min(reconnectDelayMs * Math.pow(1.5, retries - 1), 15000);
+        const backoff = computeReconnectDelayMs(retries, reconnectDelayMs, maxReconnectDelayMs);
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, backoff);
           controller.signal.addEventListener(
@@ -795,7 +818,9 @@ export class SnxwBoardClient {
         });
       }
 
-      options.onStatusChange?.('closed');
+      if (!authRejected) {
+        options.onStatusChange?.('closed');
+      }
     };
 
     void run();

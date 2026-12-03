@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { buildDecisionPayload } from '../components/ReviewInbox';
 import {
+  ApiError,
+  computeReconnectDelayMs,
   mapBoardStatusToEdge,
   mapEdgeCard,
   mapEdgeMessage,
@@ -20,6 +22,7 @@ import type {
   EdgeScheduleRecord,
   EdgeStandardRecord,
   SSEEvent,
+  StreamStatus,
 } from '../lib/types';
 
 function makeJsonResponse(body: unknown, status = 200): Response {
@@ -189,6 +192,54 @@ describe('SnxwBoardClient REST mappers and outbound payloads', () => {
       status: 'unread',
     });
   });
+
+  it('normalizes API URLs with trailing /v1 or trailing slashes so requests never hit /v1/v1/...', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/health')) {
+        return makeJsonResponse({ ok: true, service: 'snxwboard-edge' });
+      }
+      if (url.includes('/v1/inbox/stream')) {
+        return new Response(makeChunkedStream([':ok\n\n']), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return makeJsonResponse({ cards: [] });
+    });
+
+    for (const rawBase of [
+      'https://api.example.com/',
+      'https://api.example.com/v1',
+      'https://api.example.com/v1/',
+      'https://api.example.com/v1///',
+    ]) {
+      requestedUrls.length = 0;
+      const client = new SnxwBoardClient({
+        baseUrl: rawBase,
+        token: 'tok_fake_norm_1234',
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+
+      await client.checkHealth();
+      await client.getCards();
+      const sub = client.subscribeInboxStream({
+        handle: '@owner',
+        maxRetries: 0,
+        onEvent: () => undefined,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      sub.close();
+
+      expect(requestedUrls).toEqual([
+        'https://api.example.com/health',
+        'https://api.example.com/v1/cards',
+        'https://api.example.com/v1/inbox/stream?handle=%40owner',
+      ]);
+    }
+  });
 });
 
 describe('SSEStreamParser and fetch-based Last-Event-ID reconnect', () => {
@@ -265,6 +316,89 @@ describe('SSEStreamParser and fetch-based Last-Event-ID reconnect', () => {
 
     const parsedMsg = mapEdgeMessage(JSON.parse(received[0]!.data) as EdgeMessageRecord);
     expect(parsedMsg).toMatchObject({ id: 'msg_1', seq: 1001, body: 'first' });
+  });
+
+  it('stops retrying immediately on 401 and 403 and emits auth_error', async () => {
+    for (const statusCode of [401, 403] as const) {
+      const statuses: StreamStatus[] = [];
+      const errors: unknown[] = [];
+      const fetchMock = vi.fn(async () =>
+        new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'rejected' } }), {
+          status: statusCode,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+      const client = new SnxwBoardClient({
+        baseUrl: 'https://api.example.com',
+        token: 'tok_fake_rejected_1234',
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+
+      const sub = client.subscribeInboxStream({
+        handle: '@owner',
+        reconnectDelayMs: 5,
+        onEvent: () => undefined,
+        onStatusChange: (status) => statuses.push(status),
+        onError: (err) => errors.push(err),
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      sub.close();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(statuses).toEqual(['connecting', 'auth_error']);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toBeInstanceOf(ApiError);
+      expect((errors[0] as ApiError).status).toBe(statusCode);
+    }
+  });
+
+  it('retries transient 5xx failures with capped exponential backoff and recovers', async () => {
+    expect(computeReconnectDelayMs(1, 1500, 15000)).toBe(1500);
+    expect(computeReconnectDelayMs(2, 1500, 15000)).toBe(2250);
+    expect(computeReconnectDelayMs(20, 1500, 15000)).toBe(15000);
+
+    let attempts = 0;
+    const statuses: StreamStatus[] = [];
+    const received: SSEEvent[] = [];
+
+    const fetchMock = vi.fn(async () => {
+      attempts += 1;
+      if (attempts <= 2) {
+        return new Response('temporary outage', { status: 503 });
+      }
+      return new Response(
+        makeChunkedStream(['id: 55\nevent: message\ndata: {"id":"msg_ok","body":"ok"}\n\n']),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    });
+
+    const client = new SnxwBoardClient({
+      baseUrl: 'https://api.example.com',
+      token: 'tok_fake_retry_1234',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const sub = client.subscribeInboxStream({
+      handle: '@owner',
+      reconnectDelayMs: 5,
+      maxReconnectDelayMs: 15,
+      maxRetries: 5,
+      onStatusChange: (status) => statuses.push(status),
+      onEvent: (evt) => {
+        received.push(evt);
+        sub.close();
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    sub.close();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(statuses).toContain('reconnecting');
+    expect(statuses).toContain('connected');
+    expect(received).toHaveLength(1);
   });
 });
 

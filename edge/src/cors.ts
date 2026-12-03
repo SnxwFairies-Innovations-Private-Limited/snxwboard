@@ -46,16 +46,11 @@ export function matchAllowedOrigin(
   return allowed.has(normalized) ? normalized : null;
 }
 
-function appendVaryOrigin(headers: Headers): void {
-  const current = headers.get("vary");
-  if (!current) {
-    headers.set("vary", "Origin");
-    return;
-  }
+function nextVaryValue(current: string | null): string | null {
+  if (!current) return "Origin";
   const values = current.split(",").map((part) => part.trim().toLowerCase());
-  if (!values.includes("origin")) {
-    headers.set("vary", `${current}, Origin`);
-  }
+  if (values.includes("origin")) return null;
+  return `${current}, Origin`;
 }
 
 /**
@@ -90,8 +85,14 @@ export const corsMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
 
   if (allowedOrigin) {
-    c.res.headers.set("access-control-allow-origin", allowedOrigin);
-    c.res.headers.set("access-control-allow-credentials", "true");
-    appendVaryOrigin(c.res.headers);
+    // Use Hono's c.header() instead of mutating c.res.headers directly.
+    // In Cloudflare Workers, responses from Durable Objects or fetch() have
+    // immutable headers; c.header() rebuilds c.res without buffering its body.
+    c.header("access-control-allow-origin", allowedOrigin);
+    c.header("access-control-allow-credentials", "true");
+    const vary = nextVaryValue(c.res.headers.get("vary"));
+    if (vary) {
+      c.header("vary", vary);
+    }
   }
 };

@@ -29,6 +29,10 @@ export type SurfaceTab = 'inbox' | 'board' | 'fleet' | 'standards';
 
 export type ThemeMode = 'dark' | 'light';
 
+export type StreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'auth_error' | 'closed';
+
+export type AppStreamStatus = StreamStatus | 'demo';
+
 /** Exact shape returned by edge/src/index.ts and WorkspaceHub card broadcasts. */
 export interface EdgeCardRecord {
   id: string;

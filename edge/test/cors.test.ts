@@ -1,6 +1,8 @@
+import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { app } from "../src/index";
-import { parseAllowedOrigins } from "../src/cors";
+import { corsMiddleware, parseAllowedOrigins } from "../src/cors";
+import type { AppEnv } from "../src/types";
 import { call, closeSse, createTestContext, readSse, seedIdentity } from "./harness";
 
 function corsHeaderNames(response: Response): string[] {
@@ -141,5 +143,122 @@ describe("cors", () => {
     });
     expect(unsetRes.status).toBe(200);
     expect(corsHeaderNames(unsetRes)).toEqual([]);
+  });
+
+  it("handles routes returning a Response with immutable headers without mutating or buffering", async () => {
+    const { env } = createTestContext();
+    env.CORS_ALLOWED_ORIGINS = "https://board.example.com";
+
+    function freezeHeaders(res: Response): Response {
+      const immutableError = () => {
+        throw new TypeError("Can't modify immutable headers.");
+      };
+      Object.defineProperty(res.headers, "set", { value: immutableError });
+      Object.defineProperty(res.headers, "append", { value: immutableError });
+      Object.defineProperty(res.headers, "delete", { value: immutableError });
+      return res;
+    }
+
+    let pushChunk: ((chunk: string) => void) | undefined;
+    const isolated = new Hono<AppEnv>();
+    isolated.use("*", corsMiddleware);
+    isolated.get("/immutable-json", () =>
+      freezeHeaders(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json", vary: "Accept-Encoding" },
+        }),
+      ),
+    );
+    isolated.get("/immutable-stream", () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(":ok\n\n"));
+          pushChunk = (chunk: string) => controller.enqueue(encoder.encode(chunk));
+        },
+      });
+      return freezeHeaders(
+        new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      );
+    });
+
+    const jsonRes = await call(isolated, env, "/immutable-json", {
+      headers: { origin: "https://board.example.com" },
+    });
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("access-control-allow-origin")).toBe("https://board.example.com");
+    expect(jsonRes.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(jsonRes.headers.get("vary")).toContain("Accept-Encoding");
+    expect(jsonRes.headers.get("vary")).toContain("Origin");
+    expect(await jsonRes.json()).toEqual({ ok: true });
+
+    // Streaming response with immutable headers must pass through without buffering.
+    const streamRes = await call(isolated, env, "/immutable-stream", {
+      headers: { origin: "https://board.example.com" },
+    });
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("access-control-allow-origin")).toBe("https://board.example.com");
+    expect(streamRes.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(streamRes.headers.get("vary")).toContain("Origin");
+
+    const first = await readSse(streamRes, (text) => text.includes(":ok\n\n"));
+    pushChunk?.("event: ping\ndata: live\n\n");
+    const nextChunk = await first.reader.read();
+    expect(new TextDecoder().decode(nextChunk.value)).toContain("data: live");
+    await closeSse(first.reader);
+  });
+
+  it("streams /v1/inbox/stream with CORS headers for allowlisted origins and emits none for disallowed origins", async () => {
+    const { env, db } = createTestContext();
+    env.CORS_ALLOWED_ORIGINS = "https://board.example.com";
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const builder = await seedIdentity(db, "@builder-1", "builder");
+
+    const allowedStream = await call(app, env, "/v1/inbox/stream?handle=@owner", {
+      token: owner.token,
+      headers: { origin: "https://board.example.com" },
+    });
+    expect(allowedStream.status).toBe(200);
+    expect(allowedStream.headers.get("access-control-allow-origin")).toBe("https://board.example.com");
+    expect(allowedStream.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(allowedStream.headers.get("vary")).toContain("Origin");
+
+    // Verify stream delivers initial keepalive and subsequent live message without buffering.
+    const initial = await readSse(allowedStream, (text) => text.includes(":ok\n\n"));
+    const postRes = await call(app, env, "/v1/messages", {
+      method: "POST",
+      token: builder.token,
+      body: {
+        from_handle: "@builder-1",
+        to_handle: "@owner",
+        body: "Live SSE frame over CORS",
+      },
+    });
+    expect(postRes.status).toBe(200);
+
+    const decoder = new TextDecoder();
+    let liveText = "";
+    const deadline = Date.now() + 2000;
+    while (!liveText.includes("Live SSE frame over CORS") && Date.now() < deadline) {
+      const chunk = await initial.reader.read();
+      if (chunk.done) break;
+      liveText += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(liveText).toContain("event: message");
+    expect(liveText).toContain("Live SSE frame over CORS");
+    await closeSse(initial.reader);
+
+    const disallowedStream = await call(app, env, "/v1/inbox/stream?handle=@owner", {
+      token: owner.token,
+      headers: { origin: "https://evil.example.com" },
+    });
+    expect(disallowedStream.status).toBe(200);
+    expect(corsHeaderNames(disallowedStream)).toEqual([]);
+    const disallowedRead = await readSse(disallowedStream, (text) => text.includes(":ok\n\n"));
+    await closeSse(disallowedRead.reader);
   });
 });

@@ -19,12 +19,25 @@ import type { Card, DecisionAction, DecisionPayload, ReviewerVerdict } from '../
 
 export interface ReviewInboxProps {
   cards: Card[];
-  selectedIndex: number;
-  onSelectIndex: (index: number) => void;
+  selectedCardId: string | null;
+  onSelectCard: (cardId: string) => void;
+  showOtherStatuses: boolean;
+  onToggleShowOtherStatuses: () => void;
   reviseCardId: string | null;
   onOpenRevise: (cardId: string | null) => void;
   onDecision: (cardId: string, payload: DecisionPayload) => Promise<void>;
   busyCardId: string | null;
+}
+
+export function isCardAwaitingDecision(card: Card): boolean {
+  return card.status === 'needs_you';
+}
+
+export function getVisibleInboxCards(cards: Card[], showOtherStatuses: boolean): Card[] {
+  const needsYou = cards.filter(isCardAwaitingDecision);
+  if (!showOtherStatuses) return needsYou;
+  const other = cards.filter((c) => !isCardAwaitingDecision(c));
+  return [...needsYou, ...other];
 }
 
 /**
@@ -111,23 +124,28 @@ function DiffBlock({ diff }: { diff: string }) {
 
 export function ReviewInbox({
   cards,
-  selectedIndex,
-  onSelectIndex,
+  selectedCardId,
+  onSelectCard,
+  showOtherStatuses,
+  onToggleShowOtherStatuses,
   reviseCardId,
   onOpenRevise,
   onDecision,
   busyCardId,
 }: ReviewInboxProps) {
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
-  const [showOtherStatuses, setShowOtherStatuses] = useState(false);
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
   const [promoteFlags, setPromoteFlags] = useState<Record<string, boolean>>({});
   const [standardTitles, setStandardTitles] = useState<Record<string, string>>({});
   const feedbackRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const needsYouCards = cards.filter((c) => c.status === 'needs_you');
-  const otherCards = cards.filter((c) => c.status !== 'needs_you');
-  const visibleCards = showOtherStatuses ? [...needsYouCards, ...otherCards] : needsYouCards;
+  const needsYouCards = cards.filter(isCardAwaitingDecision);
+  const otherCards = cards.filter((c) => !isCardAwaitingDecision(c));
+  const visibleCards = getVisibleInboxCards(cards, showOtherStatuses);
+  const effectiveSelectedCardId =
+    selectedCardId && visibleCards.some((c) => c.id === selectedCardId)
+      ? selectedCardId
+      : (visibleCards[0]?.id ?? null);
 
   useEffect(() => {
     if (reviseCardId && feedbackRef.current) {
@@ -179,7 +197,7 @@ export function ReviewInbox({
 
         <button
           type="button"
-          onClick={() => setShowOtherStatuses((prev) => !prev)}
+          onClick={onToggleShowOtherStatuses}
           className="surface-panel text-ink rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:opacity-90"
         >
           {showOtherStatuses
@@ -202,10 +220,11 @@ export function ReviewInbox({
         </div>
       ) : (
         <div className="space-y-4">
-          {visibleCards.map((card, index) => {
-            const isSelected = index === selectedIndex;
+          {visibleCards.map((card) => {
+            const isSelected = card.id === effectiveSelectedCardId;
+            const awaitingDecision = isCardAwaitingDecision(card);
             const isExpanded = Boolean(expandedDiffs[card.id]);
-            const isRevising = reviseCardId === card.id;
+            const isRevising = awaitingDecision && reviseCardId === card.id;
             const isBusy = busyCardId === card.id;
             const promoteChecked = Boolean(promoteFlags[card.id]);
             const canRevise = Boolean(card.lease_agent);
@@ -213,7 +232,9 @@ export function ReviewInbox({
             return (
               <article
                 key={card.id}
-                onClick={() => onSelectIndex(index)}
+                data-card-id={card.id}
+                data-selected={isSelected ? 'true' : 'false'}
+                onClick={() => onSelectCard(card.id)}
                 className={`surface-panel overflow-hidden rounded-2xl border transition ${
                   isSelected ? 'ring-2 ring-[#3A86EB]/55' : ''
                 }`}
@@ -410,49 +431,59 @@ export function ReviewInbox({
                 </div>
 
                 {/* Mobile-first one-tap decision bar */}
-                <div
-                  className="surface-muted grid grid-cols-3 gap-2.5 border-t p-3 sm:flex sm:items-center sm:justify-end sm:px-6"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void onDecision(card.id, buildDecisionPayload('revert'))}
-                    className="signal-failed inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50 sm:min-h-[38px]"
+                {awaitingDecision ? (
+                  <div
+                    className="surface-muted grid grid-cols-3 gap-2.5 border-t p-3 sm:flex sm:items-center sm:justify-end sm:px-6"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>Revert</span>
-                    <kbd className="hidden rounded border border-current/25 px-1 text-[10px] sm:inline">
-                      u
-                    </kbd>
-                  </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void onDecision(card.id, buildDecisionPayload('revert'))}
+                      className="signal-failed inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50 sm:min-h-[38px]"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Revert</span>
+                      <kbd className="hidden rounded border border-current/25 px-1 text-[10px] sm:inline">
+                        u
+                      </kbd>
+                    </button>
 
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => onOpenRevise(isRevising ? null : card.id)}
-                    className="signal-needs-you inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50 sm:min-h-[38px]"
-                  >
-                    <MessageSquareWarning className="h-3.5 w-3.5" />
-                    <span>Revise</span>
-                    <kbd className="hidden rounded border border-current/25 px-1 text-[10px] sm:inline">
-                      f
-                    </kbd>
-                  </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => onOpenRevise(isRevising ? null : card.id)}
+                      className="signal-needs-you inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50 sm:min-h-[38px]"
+                    >
+                      <MessageSquareWarning className="h-3.5 w-3.5" />
+                      <span>Revise</span>
+                      <kbd className="hidden rounded border border-current/25 px-1 text-[10px] sm:inline">
+                        f
+                      </kbd>
+                    </button>
 
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void onDecision(card.id, buildDecisionPayload('approve'))}
-                    className="btn-approve inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition hover:opacity-95 disabled:opacity-50 sm:min-h-[38px]"
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void onDecision(card.id, buildDecisionPayload('approve'))}
+                      className="btn-approve inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition hover:opacity-95 disabled:opacity-50 sm:min-h-[38px]"
+                    >
+                      <Check className="h-4 w-4" />
+                      <span>Approve</span>
+                      <kbd className="hidden rounded border border-current/25 px-1 text-[10px] sm:inline">
+                        a
+                      </kbd>
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    className="surface-muted text-ink-muted flex items-center justify-between border-t px-5 py-2.5 text-xs sm:px-6"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    <Check className="h-4 w-4" />
-                    <span>Approve</span>
-                    <kbd className="hidden rounded border border-current/25 px-1 text-[10px] sm:inline">
-                      a
-                    </kbd>
-                  </button>
-                </div>
+                    <span>Not awaiting a decision ({card.edge_status})</span>
+                    <span className="font-mono text-[11px]">Shortcuts disabled</span>
+                  </div>
+                )}
               </article>
             );
           })}

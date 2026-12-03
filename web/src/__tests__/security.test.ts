@@ -168,8 +168,10 @@ describe('browser security controls', () => {
     const inboxHtml = renderToStaticMarkup(
       createElement(ReviewInbox, {
         cards: [hostileCard],
-        selectedIndex: 0,
-        onSelectIndex: () => undefined,
+        selectedCardId: hostileCard.id,
+        onSelectCard: () => undefined,
+        showOtherStatuses: false,
+        onToggleShowOtherStatuses: () => undefined,
         reviseCardId: null,
         onOpenRevise: () => undefined,
         onDecision: async () => undefined,
@@ -250,7 +252,16 @@ describe('browser security controls', () => {
     expect(sanitizeExternalUrl('https://user:pass@example.com')).toBeNull();
 
     expect(sanitizeApiBaseUrl('https://api.example.com/v1?token=leak#x')).toBe(
-      'https://api.example.com/v1',
+      'https://api.example.com',
+    );
+    expect(sanitizeApiBaseUrl('https://api.example.com/')).toBe('https://api.example.com');
+    expect(sanitizeApiBaseUrl('https://api.example.com/v1/')).toBe('https://api.example.com');
+    expect(sanitizeApiBaseUrl('https://api.example.com/v1/v1/')).toBe('https://api.example.com');
+    expect(sanitizeApiBaseUrl('https://api.example.com/edge/v1/')).toBe(
+      'https://api.example.com/edge',
+    );
+    expect(sanitizeApiBaseUrl('https://api.example.com/v10/')).toBe(
+      'https://api.example.com/v10',
     );
     expect(sanitizeApiBaseUrl('javascript:alert(1)')).toBeNull();
 
