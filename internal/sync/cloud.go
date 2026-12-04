@@ -652,7 +652,8 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
 		resp.StatusCode != http.StatusRequestTimeout &&
-		resp.StatusCode != http.StatusTooManyRequests {
+		resp.StatusCode != http.StatusTooManyRequests &&
+		resp.StatusCode != http.StatusUnauthorized {
 		b.recordDropped(len(items), fmt.Sprintf("http_%d", resp.StatusCode))
 		return nil, nil
 	}
@@ -822,12 +823,12 @@ func (b *Bridge) drainInboxOnce(ctx context.Context) (bool, error) {
 			dataLines = append(dataLines, val)
 		}
 	}
-	if err := dispatch(); err != nil {
-		return progressed, err
-	}
 	if err := sc.Err(); err != nil {
 		return progressed, err
 	}
+	// Do not dispatch an unterminated trailing frame on EOF. SSE events are
+	// terminated by a blank line; dispatching here would advance the cursor past
+	// a truncated event.
 	return true, nil
 }
 
