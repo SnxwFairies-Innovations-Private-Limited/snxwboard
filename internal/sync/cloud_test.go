@@ -93,9 +93,9 @@ func TestCloudBridgeRedactsBeforeSigning(t *testing.T) {
 		opsSecret  = "fake-ops-secret-123"
 		handle     = "@builder-1"
 		machineID  = "workstation-1"
-		rawKey     = "sk-123456789012345678901234"
-		rawGH      = "ghp_123456789012345678901234567890123456"
 	)
+	rawKey := "sk-" + strings.Repeat("x", 24)
+	rawGH := "ghp_" + strings.Repeat("x", 36)
 
 	var (
 		mu             sync.Mutex
@@ -266,6 +266,7 @@ func TestCloudBridgeOutboundGzipBatchHMAC(t *testing.T) {
 		handle     = "@builder-1"
 		machineID  = "workstation-1"
 	)
+	rawKey := "sk-" + strings.Repeat("x", 24)
 
 	type capturedReq struct {
 		contentType     string
@@ -356,7 +357,7 @@ func TestCloudBridgeOutboundGzipBatchHMAC(t *testing.T) {
 				Source:  "claude",
 				Session: "sess-batch",
 				Kind:    fold.KindToolEnd,
-				Body:    json.RawMessage(`{"tool":"Bash","token":"sk-123456789012345678901234"}`),
+				Body:    json.RawMessage(`{"tool":"Bash","token":"` + rawKey + `"}`),
 			},
 			{
 				Seq:     3,
@@ -406,7 +407,7 @@ func TestCloudBridgeOutboundGzipBatchHMAC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gunzip ops batch: %v", err)
 	}
-	if strings.Contains(string(plain), "sk-123456789012345678901234") {
+	if strings.Contains(string(plain), rawKey) {
 		t.Fatalf("decompressed batch leaked secret: %s", plain)
 	}
 
@@ -559,10 +560,10 @@ func TestCloudBridgeOutboundBackoffOnFailure(t *testing.T) {
 
 func TestCloudBridgeNoSecretInLogs(t *testing.T) {
 	const (
-		cloudToken   = "fake-super-secret-cloud-bearer-token-xyz"
-		opsSecret    = "fake-super-secret-ops-hmac-key-xyz"
-		inlineSecret = "sk-999988887777666655554444"
+		cloudToken = "fake-super-secret-cloud-bearer-token-xyz"
+		opsSecret  = "fake-super-secret-ops-hmac-key-xyz"
 	)
+	inlineSecret := "sk-" + strings.Repeat("y", 24)
 
 	var (
 		logMu        sync.Mutex
@@ -1705,7 +1706,6 @@ func TestCloudBridgeInboundTruncatedEventDoesNotAdvanceCursor(t *testing.T) {
 }
 
 func TestCloudBridgeInboundEOFTruncatedEventDoesNotAdvanceCursor(t *testing.T) {
-	// No trailing blank line: connection closes mid-frame.
 	sse := "id: 99\nevent: message\ndata: {\"type\":\"message\",\"text\":\"hel"
 
 	var (

@@ -826,9 +826,6 @@ func (b *Bridge) drainInboxOnce(ctx context.Context) (bool, error) {
 	if err := sc.Err(); err != nil {
 		return progressed, err
 	}
-	// Do not dispatch an unterminated trailing frame on EOF. SSE events are
-	// terminated by a blank line; dispatching here would advance the cursor past
-	// a truncated event.
 	return true, nil
 }
 

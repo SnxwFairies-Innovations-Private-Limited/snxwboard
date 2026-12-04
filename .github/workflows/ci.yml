@@ -164,7 +164,7 @@ jobs:
       - run: |
           bun run --cwd edge typecheck
           bun test --cwd edge
-          bunx --cwd edge vitest run
+          bunx --cwd edge vitest run --maxWorkers=4
           bun run --cwd edge deploy:dry
           bun run --cwd web test:contract
 

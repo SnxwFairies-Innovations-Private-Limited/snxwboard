@@ -35,7 +35,7 @@ function collectSourceFiles(dir: string): string[] {
 
 describe('browser security controls', () => {
   it('never places bearer token in URLs, query strings, logs, or error messages', async () => {
-    const fakeToken = 'tok_fake_secret_must_never_leak_9876543210';
+    const fakeToken = 'placeholder-token-never-leak';
     const seenUrls: string[] = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
@@ -114,7 +114,7 @@ describe('browser security controls', () => {
   });
 
   it('keeps the bearer token completely out of rendered page HTML across all surfaces', () => {
-    const fakeToken = 'tok_fake_html_leak_check_1234567890';
+    const fakeToken = 'placeholder-token-html-leak';
     const liveConfig = {
       apiUrl: 'https://api.example.com',
       authMode: 'bearer' as const,
