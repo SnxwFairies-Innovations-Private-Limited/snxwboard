@@ -477,7 +477,7 @@ describe("authorization hardening", () => {
   it("never leaks tokens, token hashes, or secrets in any response", async () => {
     const { env, db } = createTestContext();
     const owner = await seedIdentity(db, "@owner", "owner");
-    const rawNewToken = "brand-new-test-token-value-123456";
+    const rawNewToken = "placeholder-token-created-not-secret";
 
     const ownerHash = db.one<{ token_hash: string }>(
       "SELECT token_hash FROM identities WHERE handle = ?",
@@ -498,7 +498,7 @@ describe("authorization hardening", () => {
     const patchedId = await call(app, env, "/v1/identities/@fresh", {
       method: "PATCH",
       token: owner.token,
-      body: { display_name: "Fresh Bot", token: "rotated-test-token-value-789012" },
+      body: { display_name: "Fresh Bot", token: "placeholder-token-rotated-not-secret" },
     });
     expect(patchedId.status).toBe(200);
     const rotatedHash = db.one<{ token_hash: string }>(
@@ -511,7 +511,7 @@ describe("authorization hardening", () => {
       ownerHash,
       rawNewToken,
       freshHash,
-      "rotated-test-token-value-789012",
+      "placeholder-token-rotated-not-secret",
       rotatedHash,
       env.OPS_INGEST_SECRET!,
     ];

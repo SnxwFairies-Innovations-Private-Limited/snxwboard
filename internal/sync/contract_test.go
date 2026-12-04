@@ -277,6 +277,7 @@ func edgeNormaliseEvents(parsed any, seed string) ([]edgeNormalisedEvent, bool) 
 
 func TestContractOpsIngestBridgeToEdge(t *testing.T) {
 	const opsSecret = "fake-contract-ops-secret-0123456789"
+	apiKey := "sk-" + strings.Repeat("x", 24)
 	fixedNow := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
 	verifier := newEdgeOpsVerifier(opsSecret, func() time.Time { return fixedNow })
@@ -348,7 +349,7 @@ func TestContractOpsIngestBridgeToEdge(t *testing.T) {
 				Source:  "claude",
 				Session: "s-contract",
 				Kind:    fold.KindToolStart,
-				Body:    json.RawMessage(`{"tool":"Bash","command":"API_KEY=sk-123456789012345678901234 go test"}`),
+				Body:    json.RawMessage(`{"tool":"Bash","command":"API_KEY=` + apiKey + ` go test"}`),
 			},
 			{
 				Seq:     11,
@@ -387,7 +388,7 @@ func TestContractOpsIngestBridgeToEdge(t *testing.T) {
 		t.Fatalf("event[1] normalised = %+v", events[1])
 	}
 	payloadJSON, _ := json.Marshal(events[0].Payload)
-	if strings.Contains(string(payloadJSON), "sk-123456789012345678901234") || !strings.Contains(string(payloadJSON), "[redacted]") {
+	if strings.Contains(string(payloadJSON), apiKey) || !strings.Contains(string(payloadJSON), "[redacted]") {
 		t.Fatalf("event[0] payload not redacted: %s", payloadJSON)
 	}
 

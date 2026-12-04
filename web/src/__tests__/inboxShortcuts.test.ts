@@ -179,7 +179,7 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
       root.render(
         createElement(App, {
           initialConfig: LIVE_CONFIG,
-          initialToken: 'tok_fake_shortcuts_test_1234',
+          initialToken: 'placeholder-token-shortcuts',
           initialTab: 'inbox',
         }),
       );
@@ -220,7 +220,7 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
       root.render(
         createElement(App, {
           initialConfig: LIVE_CONFIG,
-          initialToken: 'tok_fake_shortcuts_test_1234',
+          initialToken: 'placeholder-token-shortcuts',
           initialTab: 'inbox',
         }),
       );
@@ -262,7 +262,7 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
       root.render(
         createElement(App, {
           initialConfig: LIVE_CONFIG,
-          initialToken: 'tok_fake_shortcuts_test_1234',
+          initialToken: 'placeholder-token-shortcuts',
           initialTab: 'inbox',
         }),
       );
@@ -326,7 +326,7 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
         root.render(
           createElement(App, {
             initialConfig: LIVE_CONFIG,
-            initialToken: 'tok_fake_rejected_ui_test',
+            initialToken: 'placeholder-token-rejected-ui',
             initialTab: 'inbox',
           }),
         );

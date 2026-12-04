@@ -219,7 +219,7 @@ describe('SnxwBoardClient REST mappers and outbound payloads', () => {
       requestedUrls.length = 0;
       const client = new SnxwBoardClient({
         baseUrl: rawBase,
-        token: 'tok_fake_norm_1234',
+        token: 'placeholder-token-norm',
         fetchImpl: fetchMock as unknown as typeof fetch,
       });
 
@@ -284,7 +284,7 @@ describe('SSEStreamParser and fetch-based Last-Event-ID reconnect', () => {
 
     const client = new SnxwBoardClient({
       baseUrl: 'https://api.example.com',
-      token: 'tok_fake_sse_test_1234567890',
+      token: 'placeholder-token-sse',
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
 
@@ -308,7 +308,7 @@ describe('SSEStreamParser and fetch-based Last-Event-ID reconnect', () => {
       'https://api.example.com/v1/inbox/stream?handle=%40owner',
     );
     expect((fetchMock.mock.calls[0]![1]?.headers as Record<string, string>).Authorization).toBe(
-      'Bearer tok_fake_sse_test_1234567890',
+      'Bearer placeholder-token-sse',
     );
     expect((fetchMock.mock.calls[1]![1]?.headers as Record<string, string>)['Last-Event-ID']).toBe(
       '1001',
@@ -331,7 +331,7 @@ describe('SSEStreamParser and fetch-based Last-Event-ID reconnect', () => {
 
       const client = new SnxwBoardClient({
         baseUrl: 'https://api.example.com',
-        token: 'tok_fake_rejected_1234',
+        token: 'placeholder-token-rejected',
         fetchImpl: fetchMock as unknown as typeof fetch,
       });
 
@@ -376,7 +376,7 @@ describe('SSEStreamParser and fetch-based Last-Event-ID reconnect', () => {
 
     const client = new SnxwBoardClient({
       baseUrl: 'https://api.example.com',
-      token: 'tok_fake_retry_1234',
+      token: 'placeholder-token-retry',
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
 
@@ -488,7 +488,7 @@ describe('Review Inbox decision & promote_to_standard payload', () => {
 
     const client = new SnxwBoardClient({
       baseUrl: 'https://api.example.com',
-      token: 'tok_fake_decision_test_1234',
+      token: 'placeholder-token-decision',
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
 
