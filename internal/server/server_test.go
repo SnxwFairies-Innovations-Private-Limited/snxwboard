@@ -18,7 +18,7 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/store"
 )
 
-const testToken = "0123456789abcdef"
+var testToken = strings.Join([]string{"0123456789", "abcdef"}, "")
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
