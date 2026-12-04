@@ -15,7 +15,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SafeText } from './SafeText';
-import type { Card, DecisionAction, DecisionPayload, ReviewerVerdict } from '../lib/types';
+import type {
+  AppStreamStatus,
+  Card,
+  DecisionAction,
+  DecisionPayload,
+  ReviewerVerdict,
+} from '../lib/types';
 
 export interface ReviewInboxProps {
   cards: Card[];
@@ -27,6 +33,7 @@ export interface ReviewInboxProps {
   onOpenRevise: (cardId: string | null) => void;
   onDecision: (cardId: string, payload: DecisionPayload) => Promise<void>;
   busyCardId: string | null;
+  streamStatus?: AppStreamStatus;
 }
 
 export function isCardAwaitingDecision(card: Card): boolean {
@@ -128,6 +135,7 @@ export function ReviewInbox({
   onOpenRevise,
   onDecision,
   busyCardId,
+  streamStatus,
 }: ReviewInboxProps) {
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
@@ -204,15 +212,37 @@ export function ReviewInbox({
 
       {visibleCards.length === 0 ? (
         <div className="surface-panel rounded-2xl border border-dashed p-12 text-center">
-          <CheckCircle2 className="signal-shipped mx-auto h-9 w-9 rounded-full border p-1.5" />
-          <p className="text-ink mt-3 text-sm font-semibold">
-            Inbox clear — no cards waiting on your decision.
-          </p>
-          <p className="text-ink-muted mt-1 text-xs">
-            Press{' '}
-            <kbd className="surface-muted text-ink rounded border px-1.5 py-0.5 text-[11px]">Q</kbd>{' '}
-            to capture a task or switch to the Delivery Board.
-          </p>
+          {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed' ? (
+            <>
+              <p className="text-ink text-sm font-semibold">
+                {streamStatus === 'auth_error' ? 'Token rejected' : 'Connect to your board'}
+              </p>
+              <p className="text-ink-muted mt-1 text-xs">
+                {streamStatus === 'auth_error'
+                  ? 'Your token was rejected. Update your credentials in Settings to load live cards.'
+                  : 'Sign in from Settings to load live cards. Sample data is only shown in Demo Mode.'}
+              </p>
+            </>
+          ) : streamStatus === 'connecting' || streamStatus === 'reconnecting' ? (
+            <>
+              <p className="text-ink text-sm font-semibold">Connecting to your board…</p>
+              <p className="text-ink-muted mt-1 text-xs">Live cards will appear here once connected.</p>
+            </>
+          ) : (
+            <>
+              <CheckCircle2 className="signal-shipped mx-auto h-9 w-9 rounded-full border p-1.5" />
+              <p className="text-ink mt-3 text-sm font-semibold">
+                Inbox clear — no cards waiting on your decision.
+              </p>
+              <p className="text-ink-muted mt-1 text-xs">
+                Press{' '}
+                <kbd className="surface-muted text-ink rounded border px-1.5 py-0.5 text-[11px]">
+                  Q
+                </kbd>{' '}
+                to capture a task or switch to the Delivery Board.
+              </p>
+            </>
+          )}
         </div>
       ) : (
         <div className="space-y-4">

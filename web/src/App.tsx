@@ -128,6 +128,10 @@ export interface AppProps {
   initialTab?: SurfaceTab;
 }
 
+function emptyState<T>(): T[] {
+  return [];
+}
+
 export function App(props: AppProps) {
   const { initialConfig, initialToken, initialTab } = props;
   const [config, setConfig] = useState<ConnectionConfig>(() => initialConfig ?? loadInitialConfig());
@@ -135,11 +139,20 @@ export function App(props: AppProps) {
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [activeTab, setActiveTab] = useState<SurfaceTab>(initialTab ?? 'inbox');
 
-  const [cards, setCards] = useState<Card[]>(DEMO_CARDS);
-  const [messages, setMessages] = useState<ThreadMessage[]>(DEMO_MESSAGES);
-  const [presence, setPresence] = useState<PresenceNode[]>(DEMO_PRESENCE);
-  const [standards, setStandards] = useState<Standard[]>(DEMO_STANDARDS);
-  const [schedules, setSchedules] = useState<Schedule[]>(DEMO_SCHEDULES);
+  const initialIsDemo = config.demoMode || !config.apiUrl.trim();
+  const [cards, setCards] = useState<Card[]>(() => (initialIsDemo ? DEMO_CARDS : emptyState()));
+  const [messages, setMessages] = useState<ThreadMessage[]>(() =>
+    initialIsDemo ? DEMO_MESSAGES : emptyState(),
+  );
+  const [presence, setPresence] = useState<PresenceNode[]>(() =>
+    initialIsDemo ? DEMO_PRESENCE : emptyState(),
+  );
+  const [standards, setStandards] = useState<Standard[]>(() =>
+    initialIsDemo ? DEMO_STANDARDS : emptyState(),
+  );
+  const [schedules, setSchedules] = useState<Schedule[]>(() =>
+    initialIsDemo ? DEMO_SCHEDULES : emptyState(),
+  );
 
   const [showOtherInboxCards, setShowOtherInboxCards] = useState(false);
   const [selectedInboxCardId, setSelectedInboxCardId] = useState<string | null>(null);
@@ -148,9 +161,11 @@ export function App(props: AppProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [streamStatus, setStreamStatus] = useState<AppStreamStatus>(() =>
-    config.demoMode || !config.apiUrl ? 'demo' : 'connecting',
-  );
+  const [streamStatus, setStreamStatus] = useState<AppStreamStatus>(() => {
+    if (initialIsDemo) return 'demo';
+    if (config.authMode === 'bearer' && !sessionToken.trim()) return 'auth_required';
+    return 'connecting';
+  });
 
   const isDemo = config.demoMode || !config.apiUrl.trim();
 
@@ -190,11 +205,28 @@ export function App(props: AppProps) {
   useEffect(() => {
     if (!client) {
       setStreamStatus('demo');
+      setCards(DEMO_CARDS);
+      setMessages(DEMO_MESSAGES);
+      setPresence(DEMO_PRESENCE);
+      setStandards(DEMO_STANDARDS);
+      setSchedules(DEMO_SCHEDULES);
       return;
     }
 
     let cancelled = false;
+    setCards([]);
     setMessages([]);
+    setPresence([]);
+    setStandards([]);
+    setSchedules([]);
+
+    const hasToken = sessionToken.trim().length > 0;
+    if (config.authMode === 'bearer' && !hasToken) {
+      setStreamStatus('auth_required');
+      return;
+    }
+
+    setStreamStatus('connecting');
 
     void Promise.all([
       client.getCards(),
@@ -212,9 +244,17 @@ export function App(props: AppProps) {
       .catch((err: unknown) => {
         if (cancelled) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          setStreamStatus('auth_error');
-          showToast('Signed out / token rejected. Check your credentials in Settings.');
+          if (config.authMode === 'bearer' && !hasToken) {
+            setStreamStatus('auth_required');
+          } else if (hasToken) {
+            setStreamStatus('auth_error');
+            showToast('Signed out / token rejected. Check your credentials in Settings.');
+          } else {
+            setStreamStatus('auth_required');
+            showToast('Sign in required. Connect with your credentials in Settings.');
+          }
         } else {
+          setStreamStatus('closed');
           showToast('Could not reach edge API. Verify URL, token, and CORS settings.');
         }
       });
@@ -230,7 +270,12 @@ export function App(props: AppProps) {
           err instanceof ApiError &&
           (err.status === 401 || err.status === 403)
         ) {
-          showToast('Signed out / token rejected. Update credentials in Settings.');
+          if (hasToken) {
+            setStreamStatus('auth_error');
+            showToast('Signed out / token rejected. Update credentials in Settings.');
+          } else {
+            setStreamStatus('auth_required');
+          }
         }
       },
       onEvent: (evt) => {
@@ -297,7 +342,7 @@ export function App(props: AppProps) {
       cancelled = true;
       sub.close();
     };
-  }, [client, config.ownerHandle, showToast]);
+  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast]);
 
   const needsYouCards = useMemo(
     () => cards.filter(isCardAwaitingDecision),
@@ -318,6 +363,7 @@ export function App(props: AppProps) {
 
   const handleDecision = useCallback(
     async (cardId: string, payload: DecisionPayload) => {
+      if (busyCardId) return;
       setBusyCardId(cardId);
       try {
         if (client) {
@@ -406,7 +452,7 @@ export function App(props: AppProps) {
         setBusyCardId(null);
       }
     },
-    [cards, client, config.ownerHandle, showToast],
+    [busyCardId, cards, client, config.ownerHandle, showToast],
   );
 
   useEffect(() => {
@@ -447,6 +493,7 @@ export function App(props: AppProps) {
           if (prevCard) setSelectedInboxCardId(prevCard.id);
         } else if (e.key === 'a' || e.key === 'f' || e.key === 'u') {
           e.preventDefault();
+          if (busyCardId) return;
           if (!isCardAwaitingDecision(currentCard)) {
             showToast(
               `Selected card "${currentCard.title}" is not awaiting a decision (${currentCard.edge_status}).`,
@@ -469,6 +516,7 @@ export function App(props: AppProps) {
   }, [
     activeInboxCardId,
     activeTab,
+    busyCardId,
     captureOpen,
     handleDecision,
     paletteOpen,
@@ -694,7 +742,9 @@ export function App(props: AppProps) {
 
             <span
               className={`${
-                streamStatus === 'auth_error' ? 'inline-flex' : 'hidden sm:inline-flex'
+                streamStatus === 'auth_error' || streamStatus === 'auth_required'
+                  ? 'inline-flex'
+                  : 'hidden sm:inline-flex'
               } items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
                 streamStatus === 'connected'
                   ? 'signal-shipped'
@@ -717,12 +767,14 @@ export function App(props: AppProps) {
                 }`}
               />
               {streamStatus === 'demo'
-                ? 'Demo Mode'
+                ? 'Demo Mode (sample)'
                 : streamStatus === 'connected'
                   ? 'Live SSE'
-                  : streamStatus === 'auth_error'
-                    ? 'Signed out / token rejected'
-                    : streamStatus}
+                  : streamStatus === 'auth_required'
+                    ? 'Sign in required'
+                    : streamStatus === 'auth_error'
+                      ? 'Signed out / token rejected'
+                      : streamStatus}
             </span>
           </div>
 
@@ -798,6 +850,24 @@ export function App(props: AppProps) {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-7 sm:px-6">
+        {streamStatus === 'auth_required' && !isDemo && (
+          <div className="surface-panel mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs">
+            <div>
+              <p className="text-ink font-semibold">Connect to your board</p>
+              <p className="text-ink-muted mt-0.5">
+                Enter your bearer token in Settings to load live data from this board.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('standards')}
+              className="btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90"
+            >
+              Open Settings
+            </button>
+          </div>
+        )}
+
         {streamStatus === 'auth_error' && (
           <div
             role="alert"
@@ -828,6 +898,7 @@ export function App(props: AppProps) {
             onOpenRevise={setReviseCardId}
             onDecision={handleDecision}
             busyCardId={busyCardId}
+            streamStatus={streamStatus}
           />
         )}
 
@@ -839,6 +910,7 @@ export function App(props: AppProps) {
             availableHandles={availableHandles}
             onCreateCard={handleCreateCard}
             onPostMessage={handlePostMessage}
+            streamStatus={streamStatus}
           />
         )}
 
@@ -849,6 +921,7 @@ export function App(props: AppProps) {
             availableHandles={availableHandles}
             onCreateSchedule={handleCreateSchedule}
             onDeleteSchedule={handleDeleteSchedule}
+            streamStatus={streamStatus}
           />
         )}
 

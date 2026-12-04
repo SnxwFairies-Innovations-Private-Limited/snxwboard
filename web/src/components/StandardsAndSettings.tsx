@@ -287,7 +287,11 @@ export function StandardsAndSettings({
           ))}
           {standards.length === 0 && (
             <div className="surface-panel rounded-2xl border border-dashed p-6 text-center">
-              <p className="text-ink-muted text-xs">No active standards yet.</p>
+              <p className="text-ink-muted text-xs">
+                {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed'
+                  ? 'Connect from Settings to load live standards. Sample data is only shown in Demo Mode.'
+                  : 'No active standards yet.'}
+              </p>
             </div>
           )}
         </div>
@@ -316,9 +320,11 @@ export function StandardsAndSettings({
                   ? 'Zero-Config Demo Mode'
                   : streamStatus === 'connected'
                     ? 'Connected (Live SSE)'
-                    : streamStatus === 'auth_error'
-                      ? 'Signed out / token rejected'
-                      : `Stream: ${streamStatus}`}
+                    : streamStatus === 'auth_required'
+                      ? 'Sign in required'
+                      : streamStatus === 'auth_error'
+                        ? 'Signed out / token rejected'
+                        : `Stream: ${streamStatus}`}
               </span>
             </div>
             <label className="text-ink-secondary flex cursor-pointer items-center gap-1.5 text-xs">

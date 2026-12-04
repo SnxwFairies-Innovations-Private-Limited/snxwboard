@@ -4,6 +4,7 @@ import { KNOWN_COMMANDS, KNOWN_HANDLES } from '../lib/quickCapture';
 import { SafeText } from './SafeText';
 import type {
   AgentPresenceStatus,
+  AppStreamStatus,
   CreateSchedulePayload,
   PresenceNode,
   Schedule,
@@ -15,6 +16,7 @@ export interface FleetAndSchedulesProps {
   availableHandles: string[];
   onCreateSchedule: (payload: CreateSchedulePayload) => Promise<void>;
   onDeleteSchedule: (scheduleId: string) => Promise<void>;
+  streamStatus?: AppStreamStatus;
 }
 
 function statusPill(status: AgentPresenceStatus): { dot: string; label: string; badge: string } {
@@ -52,6 +54,7 @@ export function FleetAndSchedules({
   availableHandles,
   onCreateSchedule,
   onDeleteSchedule,
+  streamStatus,
 }: FleetAndSchedulesProps) {
   const [name, setName] = useState('');
   const [cron, setCron] = useState('0 9 * * 1-5');
@@ -102,7 +105,9 @@ export function FleetAndSchedules({
         {presence.length === 0 ? (
           <div className="surface-panel rounded-2xl border border-dashed p-8 text-center">
             <p className="text-ink-muted text-xs">
-              No agents have published presence yet. Connected daemons report via POST /v1/presence.
+              {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed'
+                ? 'Connect from Settings to load live fleet presence. Sample data is only shown in Demo Mode.'
+                : 'No agents have published presence yet. Connected daemons report via POST /v1/presence.'}
             </p>
           </div>
         ) : (
@@ -287,7 +292,9 @@ export function FleetAndSchedules({
             ))}
             {schedules.length === 0 && (
               <p className="text-ink-muted p-6 text-center text-xs">
-                No recurring schedules configured yet.
+                {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed'
+                  ? 'Connect from Settings to load live schedules. Sample data is only shown in Demo Mode.'
+                  : 'No recurring schedules configured yet.'}
               </p>
             )}
           </div>

@@ -29,7 +29,13 @@ export type SurfaceTab = 'inbox' | 'board' | 'fleet' | 'standards';
 
 export type ThemeMode = 'dark' | 'light';
 
-export type StreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'auth_error' | 'closed';
+export type StreamStatus =
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'auth_required'
+  | 'auth_error'
+  | 'closed';
 
 export type AppStreamStatus = StreamStatus | 'demo';
 
