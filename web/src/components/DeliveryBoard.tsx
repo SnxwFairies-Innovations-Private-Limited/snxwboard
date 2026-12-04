@@ -3,6 +3,7 @@ import { GitBranch, MessageSquare, Plus, Send } from 'lucide-react';
 import { getComposerSuggestions, KNOWN_HANDLES, parseQuickCapture } from '../lib/quickCapture';
 import { SafeText } from './SafeText';
 import type {
+  AppStreamStatus,
   BoardColumnStatus,
   Card,
   CreateCardPayload,
@@ -18,6 +19,7 @@ export interface DeliveryBoardProps {
   availableHandles: string[];
   onCreateCard: (payload: CreateCardPayload) => Promise<void>;
   onPostMessage: (payload: CreateMessagePayload) => Promise<void>;
+  streamStatus?: AppStreamStatus;
 }
 
 const COLUMNS: {
@@ -39,6 +41,7 @@ export function DeliveryBoard({
   availableHandles,
   onCreateCard,
   onPostMessage,
+  streamStatus,
 }: DeliveryBoardProps) {
   const [selectedCardId, setSelectedCardId] = useState<string>(cards[0]?.id ?? '');
   const [composerText, setComposerText] = useState('');
@@ -178,6 +181,20 @@ export function DeliveryBoard({
           </div>
         </form>
       )}
+
+      {cards.length === 0 &&
+        (streamStatus === 'auth_required' ||
+          streamStatus === 'auth_error' ||
+          streamStatus === 'closed') ? (
+        <div className="surface-panel rounded-2xl border border-dashed p-8 text-center">
+          <p className="text-ink text-sm font-semibold">Connect to your board</p>
+          <p className="text-ink-muted mt-1 text-xs">
+            {streamStatus === 'auth_error'
+              ? 'Your token was rejected. Update your credentials in Settings to load live cards.'
+              : 'Sign in from Settings to load live cards. Sample data is only shown in Demo Mode.'}
+          </p>
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-5">
         {COLUMNS.map((col) => {
