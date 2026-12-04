@@ -29,7 +29,6 @@ func getJSON(t *testing.T, h http.Handler, path string, out any) int {
 	return rec.Code
 }
 
-// drain collects every SSE message that arrives within d.
 func (r *sseReader) drain(d time.Duration) []sseMsg {
 	var out []sseMsg
 	timer := time.NewTimer(d)
@@ -98,7 +97,6 @@ func TestSessionsSnapshotEndpoint(t *testing.T) {
 	}
 }
 
-// sessionsSnapshot mirrors GET /v1/sessions.
 type sessionsSnapshot struct {
 	Seq      int64           `json:"seq"`
 	Sessions []foldedSession `json:"sessions"`
@@ -165,7 +163,6 @@ func TestFoldPersistedAcrossRestart(t *testing.T) {
 		t.Fatalf("reloaded session = %+v", got)
 	}
 
-	// Counters continue from the persisted state, not from zero.
 	post(s2.Handler(), testToken, `{"source":"claude","session":"s1","kind":"tool.start","body":{"tool":"Bash"}}`)
 	waitForEvents(t, st2, 4)
 	if code := getJSON(t, s2.Handler(), "/v1/sessions", &snap); code != http.StatusOK {
@@ -241,8 +238,6 @@ func TestSessionStreamResumesWithSnapshot(t *testing.T) {
 	resp := openStream(t, ts.URL+"/v1/stream?view=sessions", testToken, header)
 	reader := newSSEReader(resp.Body)
 
-	// A resume never replays raw events: the snapshot is the state as of the
-	// client's cursor, then only newer patches follow.
 	msg := reader.next(t)
 	if msg.event != "snap" || msg.id != "2" {
 		t.Fatalf("message = %+v", msg)
@@ -347,9 +342,6 @@ func TestSessionsSnapshotFromManySources(t *testing.T) {
 	}
 }
 
-// A failed write must not leave folded state ahead of the database. The
-// sessions table is dropped behind the daemon's back, so the batch fails at
-// the session upsert, after the fold already ran.
 func TestFoldUndoneWhenWriteFails(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.db")
 	st, err := store.Open(path)
@@ -378,7 +370,7 @@ func TestFoldUndoneWhenWriteFails(t *testing.T) {
 	raw.Close()
 
 	post(s.Handler(), testToken, `[{"source":"x","session":"ok","kind":"tool.start"},{"source":"x","session":"lost","kind":"tool.start"}]`)
-	time.Sleep(300 * time.Millisecond) // > flush interval
+	time.Sleep(300 * time.Millisecond)
 
 	if sess, _ := s.folder.Get("ok"); sess.ToolCalls != 1 {
 		t.Fatalf("ok session ran ahead of the log: %+v", sess)

@@ -73,7 +73,6 @@ export function StandardsAndSettings({
   const [healthMessage, setHealthMessage] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
-  // Uncontrolled password input: the saved bearer token is never rendered into HTML.
   const tokenInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleAddStandard = async (e: React.FormEvent) => {
@@ -183,7 +182,6 @@ export function StandardsAndSettings({
 
   return (
     <section aria-label="Standards and Settings" className="grid gap-8 lg:grid-cols-12">
-      {/* Left: Promoted snxw://standards */}
       <div className="space-y-4 lg:col-span-7">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -295,7 +293,6 @@ export function StandardsAndSettings({
         </div>
       </div>
 
-      {/* Right: Connection & Sign-In */}
       <div className="space-y-4 lg:col-span-5">
         <div className="flex items-center gap-2.5">
           <Server className="text-ink-muted h-5 w-5" />

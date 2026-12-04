@@ -1,15 +1,3 @@
-// Package mcpboard serves the board to agent clients over the Model Context
-// Protocol, so an agent can act on what the daemon folded instead of only
-// looking at it: read the sessions, read the feed, and ask for the human.
-//
-// Only the subset a stdio client needs is implemented — initialize,
-// tools/list, tools/call and ping — because every MCP client has to support
-// that much, and the rest (resources, prompts, sampling) is deliberately out
-// of scope for the first cut. Messages are newline-delimited JSON-RPC 2.0, one
-// object per line, which is what the stdio transport specifies.
-//
-// The backend is an interface so the tools can be tested without a daemon and
-// so the same tools can later be served over streamable HTTP in-process.
 package mcpboard
 
 import (
@@ -24,12 +12,8 @@ import (
 	"sync"
 )
 
-// ProtocolVersion is the MCP revision this server speaks. A client asking for
-// a different one is answered with this, and decides for itself whether it can
-// proceed.
 const ProtocolVersion = "2025-06-18"
 
-// Session is the folded state of one agent session, as the board sees it.
 type Session struct {
 	ID        string `json:"id"`
 	Source    string `json:"source,omitempty"`
@@ -43,7 +27,6 @@ type Session struct {
 	UpdatedAt int64  `json:"updatedAt,omitempty"`
 }
 
-// Event is one entry of the append-only feed.
 type Event struct {
 	Seq     int64           `json:"seq"`
 	TS      int64           `json:"ts,omitempty"`
@@ -53,7 +36,6 @@ type Event struct {
 	Body    json.RawMessage `json:"body,omitempty"`
 }
 
-// IngestEvent is a new event an agent wants recorded.
 type IngestEvent struct {
 	Kind    string          `json:"kind"`
 	Session string          `json:"session,omitempty"`
@@ -61,29 +43,19 @@ type IngestEvent struct {
 	Body    json.RawMessage `json:"body,omitempty"`
 }
 
-// Backend is the slice of the daemon the tools need. Every method must respect
-// the caller's context: a tools/call from an agent must never outlive it.
 type Backend interface {
 	Sessions(ctx context.Context) ([]Session, error)
 	History(ctx context.Context, session string, limit int) ([]Event, error)
 	Ingest(ctx context.Context, ev IngestEvent) error
 }
 
-// Server answers MCP requests from one client at a time.
 type Server struct {
 	backend Backend
-	// mu serialises writes to out; the loop itself is single-threaded, but a
-	// caller may add notifications later without re-deriving that guarantee.
-	mu sync.Mutex
+	mu      sync.Mutex
 }
 
-// New returns a server reading the given backend.
 func New(b Backend) *Server { return &Server{backend: b} }
 
-// Serve reads newline-delimited JSON-RPC from in and writes answers to out
-// until in is closed or ctx is cancelled. Reading runs in its own goroutine so
-// that a cancelled context (Ctrl-C, SIGTERM) returns even while the client is
-// idle and no line has arrived.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -135,8 +107,6 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 		var req request
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			// A line we cannot parse cannot be answered to any id; tell the
-			// client with a null id, as JSON-RPC requires.
 			if err := s.write(w, errorResponse(nil, codeParse, "invalid JSON: "+err.Error())); err != nil {
 				return err
 			}
@@ -144,7 +114,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 		resp, send := s.handle(ctx, req)
 		if !send {
-			continue // a notification: no response, ever
+			continue
 		}
 		if err := s.write(w, resp); err != nil {
 			return err
@@ -202,12 +172,8 @@ func errorResponse(id json.RawMessage, code int, msg string) response {
 	return response{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg}}
 }
 
-// handle answers one request. The bool is false for notifications, which take
-// no reply.
 func (s *Server) handle(ctx context.Context, req request) (response, bool) {
 	if req.ID == nil {
-		// notifications/initialized, notifications/cancelled, anything else:
-		// nothing to say and nothing to do.
 		return response{}, false
 	}
 	switch req.Method {
@@ -238,8 +204,6 @@ func (s *Server) handle(ctx context.Context, req request) (response, bool) {
 			if errors.As(err, &unknown) {
 				return errorResponse(req.ID, codeParams, err.Error()), true
 			}
-			// A tool that failed is a result, not a protocol error: the model
-			// needs to read the message and retry differently.
 			return response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
 				"content": []map[string]any{{"type": "text", "text": err.Error()}},
 				"isError": true,
@@ -264,8 +228,6 @@ type tool struct {
 }
 
 func object(props map[string]any, required ...string) map[string]any {
-	// A nil map encodes as "properties": null, which clients that validate the
-	// schema (Claude Code among them) reject, dropping every tool.
 	if props == nil {
 		props = map[string]any{}
 	}
@@ -461,8 +423,6 @@ func knownKind(k string) bool {
 	return false
 }
 
-// whatsRunning answers the one question an agent asks before it writes code:
-// is someone else in this repo, and what is blocked on the human.
 func (s *Server) whatsRunning(ctx context.Context) (string, error) {
 	sessions, err := s.backend.Sessions(ctx)
 	if err != nil {
@@ -490,8 +450,6 @@ func (s *Server) whatsRunning(ctx context.Context) (string, error) {
 	})
 }
 
-// sortByAttention puts what the human (or a reading agent) can act on first,
-// then the most recently updated.
 func sortByAttention(sessions []Session) {
 	rank := func(s string) int {
 		switch s {

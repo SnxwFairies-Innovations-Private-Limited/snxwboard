@@ -20,7 +20,6 @@ interface Client {
   id: string;
   handle: string;
   writer: WritableStreamDefaultWriter<Uint8Array>;
-  /** False until the D1 replay has been queued and the `:ok` marker is behind it. */
   ready: boolean;
   pending: QueuedFrame[];
   backlog: number;
@@ -69,15 +68,6 @@ function cleanOptional(value: unknown, max = 500): string | null {
   return trimmed ? trimmed.slice(0, max) : null;
 }
 
-/**
- * WorkspaceHub owns the live SSE readers and the presence table.
- *
- * D1 is the source of truth for messages. A fresh connection replays unread
- * rows; a reconnect with Last-Event-ID replays newer rows. Live broadcasts are
- * queued per client and written by a bounded, non-blocking pump: a stalled
- * reader is evicted after one write deadline instead of blocking the HTTP
- * request that produced the write.
- */
 export class WorkspaceHub {
   private clients = new Map<string, Client>();
   private heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -167,7 +157,6 @@ export class WorkspaceHub {
       try {
         void writer.close().catch(() => undefined);
       } catch {
-        // The consumer already went away.
       }
       if (this.clients.size === 0) this.stopHeartbeat();
     };
@@ -234,9 +223,6 @@ export class WorkspaceHub {
       if (client.dropped) return;
       this.queueWrite(client, encoder.encode(":ok\n\n"));
 
-      // From here on live frames go to the writer directly. Frames that arrived
-      // while the replay was in flight are flushed in order, skipping message
-      // frames already covered by the replay cursor.
       client.ready = true;
       const pending = client.pending.splice(0);
       for (const frame of pending) {
@@ -248,7 +234,6 @@ export class WorkspaceHub {
     }
   }
 
-  /** Waits for the writer to drain, or evicts a reader that stopped consuming. */
   private async pace(client: Client): Promise<void> {
     if (client.backlog <= 64) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -264,11 +249,6 @@ export class WorkspaceHub {
     }
   }
 
-  /**
-   * Queue a frame without awaiting it. The writer preserves order; the deadline
-   * evicts a client whose socket has stopped draining so one browser tab cannot
-   * block the Durable Object.
-   */
   private queueWrite(client: Client, bytes: Uint8Array<ArrayBuffer>): void {
     if (client.dropped) return;
     if (client.backlog >= MAX_BACKLOG) {
@@ -302,7 +282,6 @@ export class WorkspaceHub {
     try {
       void client.writer.abort(new Error(reason)).catch(() => undefined);
     } catch {
-      // Already closed.
     }
     if (this.clients.size === 0) this.stopHeartbeat();
   }

@@ -1,5 +1,3 @@
-// Package config resolves the daemon's data directory, bind address and
-// per-install auth token.
 package config
 
 import (
@@ -13,20 +11,16 @@ import (
 )
 
 const (
-	// DefaultAddr keeps the daemon on loopback.
 	DefaultAddr = "127.0.0.1:7766"
 	tokenBytes  = 32
 )
 
-// Config is everything the daemon and CLI need to find each other.
 type Config struct {
 	Dir   string
 	Addr  string
 	Token string
 }
 
-// Load resolves the data directory, address and token, creating the directory
-// and the token file on first run.
 func Load() (*Config, error) {
 	dir, err := Dir()
 	if err != nil {
@@ -42,7 +36,6 @@ func Load() (*Config, error) {
 	return &Config{Dir: dir, Addr: Addr(), Token: tok}, nil
 }
 
-// Dir returns $SNXW_HOME, or <user config dir>/snxw.
 func Dir() (string, error) {
 	if d := os.Getenv("SNXW_HOME"); d != "" {
 		return d, nil
@@ -54,7 +47,6 @@ func Dir() (string, error) {
 	return filepath.Join(base, "snxw"), nil
 }
 
-// Addr returns $SNXW_ADDR, or DefaultAddr.
 func Addr() string {
 	if a := os.Getenv("SNXW_ADDR"); a != "" {
 		return a
@@ -62,7 +54,6 @@ func Addr() string {
 	return DefaultAddr
 }
 
-// Token reads dir/token, generating a new 32-byte token (0600) if it is absent.
 func Token(dir string) (string, error) {
 	path := filepath.Join(dir, "token")
 	if b, err := os.ReadFile(path); err == nil {
@@ -79,7 +70,7 @@ func Token(dir string) (string, error) {
 
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) { // another process won the race
+		if errors.Is(err, os.ErrExist) {
 			b, rerr := os.ReadFile(path)
 			if rerr != nil {
 				return "", fmt.Errorf("read token: %w", rerr)

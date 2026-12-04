@@ -73,12 +73,10 @@ func TestConnectOpenCodeMergesAndIsIdempotent(t *testing.T) {
 		t.Fatalf("backup mismatch: err=%v", err)
 	}
 
-	// Idempotent second connect.
 	if changed, err := ConnectOpenCode(path, "127.0.0.1:7766", "tok1"); err != nil || changed {
 		t.Fatalf("second connect: changed=%v err=%v, want no change", changed, err)
 	}
 
-	// Token refresh updates entry without altering backup.
 	if changed, err := ConnectOpenCode(path, "127.0.0.1:7766", "tok2"); err != nil || !changed {
 		t.Fatalf("token refresh: changed=%v err=%v", changed, err)
 	}
@@ -89,7 +87,6 @@ func TestConnectOpenCodeMergesAndIsIdempotent(t *testing.T) {
 		t.Fatal("backup overwritten on second write")
 	}
 
-	// Disconnect removes only snxwboard, keeping other-mcp.
 	if changed, err := DisconnectOpenCode(path); err != nil || !changed {
 		t.Fatalf("disconnect: changed=%v err=%v", changed, err)
 	}

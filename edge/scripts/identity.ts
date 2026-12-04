@@ -1,16 +1,3 @@
-/**
- * Emits SQL to create an identity (and its audit row) without touching a live
- * database from this process.
- *
- *   bun run identity -- --handle @owner --role owner
- *   bun run identity -- --handle @agent --role builder --email agent@example.com --token "$TOKEN"
- *
- * SQL goes to stdout; the generated token, if any, goes to stderr so it is not
- * captured by `> bootstrap.sql`.
- *
- * Apply it with:
- *   npx wrangler d1 execute snxwboard --remote --file=bootstrap.sql
- */
 
 import { randomUUID } from "node:crypto";
 

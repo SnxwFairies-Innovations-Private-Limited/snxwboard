@@ -33,7 +33,6 @@ export type StreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'auth_e
 
 export type AppStreamStatus = StreamStatus | 'demo';
 
-/** Exact shape returned by edge/src/index.ts and WorkspaceHub card broadcasts. */
 export interface EdgeCardRecord {
   id: string;
   title: string;
@@ -49,7 +48,6 @@ export interface EdgeCardRecord {
   updated_at: string;
 }
 
-/** Exact shape returned by GET/POST /v1/presence and presence SSE frames. */
 export interface EdgePresenceRecord {
   handle: string;
   machine_id: string;
@@ -61,7 +59,6 @@ export interface EdgePresenceRecord {
   stale?: boolean;
 }
 
-/** Exact shape returned by GET/POST /v1/standards and decision standard promotion. */
 export interface EdgeStandardRecord {
   id: string;
   title: string;
@@ -73,7 +70,6 @@ export interface EdgeStandardRecord {
   updated_at: string;
 }
 
-/** Exact shape returned by GET/POST /v1/schedules. */
 export interface EdgeScheduleRecord {
   id: string;
   name: string | null;
@@ -90,7 +86,6 @@ export interface EdgeScheduleRecord {
   updated_at: string;
 }
 
-/** Exact shape emitted by WorkspaceHub SSE `event: message` frames. */
 export interface EdgeMessageRecord {
   seq: number;
   id: string;
@@ -105,14 +100,12 @@ export interface EdgeMessageRecord {
   updated_at?: string;
 }
 
-/** Exact shape returned by POST /v1/messages. */
 export interface EdgePostMessageResponse {
   seq: number;
   id: string;
   status: EdgeMessageStatus;
 }
 
-/** Exact shape returned by POST /v1/cards/:id/decision. */
 export interface EdgeDecisionResponse {
   card: EdgeCardRecord;
   message?: EdgePostMessageResponse;
@@ -265,7 +258,6 @@ export interface CreateSchedulePayload {
   body: string;
 }
 
-/** Persisted non-secret connection settings (bearer token is kept out of localStorage and HTML). */
 export interface ConnectionConfig {
   apiUrl: string;
   authMode: AuthMode;

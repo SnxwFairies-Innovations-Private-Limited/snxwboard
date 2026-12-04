@@ -11,21 +11,13 @@ export interface Identity {
 }
 
 export interface Env {
-  /** D1 database binding (see wrangler.jsonc). */
   DB: D1Database;
-  /** Single WorkspaceHub Durable Object used for streams and presence. */
   WORKSPACE_HUB: DurableObjectNamespace;
-  /** HMAC secret for POST /v1/ops/events. Never returned. */
   OPS_INGEST_SECRET?: string;
-  /** Cloudflare Access team domain, e.g. https://team.cloudflareaccess.com */
   CF_ACCESS_TEAM_DOMAIN?: string;
-  /** Cloudflare Access application audience tag. */
   CF_ACCESS_AUD?: string;
-  /** Optional DO name; lets several independent boards share a deployment. */
   WORKSPACE_ID?: string;
-  /** Heartbeat period in ms. Defaults to 25000 (25s). */
   HEARTBEAT_MS?: string;
-  /** Comma-separated explicit CORS origins (no wildcards). Fails closed when unset. */
   CORS_ALLOWED_ORIGINS?: string;
 }
 
@@ -113,7 +105,6 @@ export interface PresenceRow {
   branch: string | null;
   active_card_id: string | null;
   updated_at: string;
-  /** Set by the hub when the last publish is older than the staleness window. */
   stale?: boolean;
 }
 

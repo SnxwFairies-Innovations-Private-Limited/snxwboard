@@ -11,9 +11,6 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/store"
 )
 
-// localMCPBackend serves mcpboard.Backend directly in-process against the
-// daemon's store and ingest queue, so POST /mcp shares the exact same tools
-// and data as `snxw mcp` over stdio without an extra loopback hop.
 type localMCPBackend struct {
 	srv *Server
 }

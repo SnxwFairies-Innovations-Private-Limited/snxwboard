@@ -31,8 +31,6 @@ describe("schedules", () => {
     expect(first.fired).toBe(1);
     expect(db.query("SELECT seq FROM messages WHERE to_handle = ? AND body = 'tick'", "@agent")).toHaveLength(1);
 
-    // Same instant again: the UPDATE reports zero changes and changes() guards
-    // the INSERT, so an overlapping tick cannot double-fire.
     const second = await runDueSchedules(env, new Date("2026-11-25T10:00:30.000Z"));
     expect(second.fired).toBe(0);
     expect(db.query("SELECT seq FROM messages WHERE to_handle = ? AND body = 'tick'", "@agent")).toHaveLength(1);
@@ -142,7 +140,6 @@ describe("schedules", () => {
     expect(first.fired).toBe(20);
     expect(db.query("SELECT seq FROM messages")).toHaveLength(20);
 
-    // Remaining 5 catch up on the next tick via the Worker scheduled() entrypoint.
     await worker.scheduled(
       { cron: "* * * * *", scheduledTime: tick.getTime(), noRetry() {} } as unknown as ScheduledController,
       env,
@@ -150,7 +147,6 @@ describe("schedules", () => {
     );
     expect(db.query("SELECT seq FROM messages")).toHaveLength(25);
 
-    // Scheduled handler never writes cards, standards, ops_events, or extra identities.
     expect(db.query("SELECT id FROM cards")).toHaveLength(0);
     expect(db.query("SELECT id FROM standards")).toHaveLength(0);
     expect(db.query("SELECT seq FROM ops_events")).toHaveLength(0);

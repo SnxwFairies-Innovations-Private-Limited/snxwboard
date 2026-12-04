@@ -32,8 +32,6 @@ interface EdgeHarnessModule {
   ) => Promise<{ handle: string; token: string }>;
 }
 
-// Load real edge modules at runtime so web's tsconfig does not re-typecheck edge's
-// separate tsconfig (edge runs its own `bun run typecheck`).
 async function loadRealEdge(): Promise<{
   edgeApp: EdgeAppModule['app'];
   createTestContext: EdgeHarnessModule['createTestContext'];
@@ -48,11 +46,6 @@ async function loadRealEdge(): Promise<{
   return { edgeApp, createTestContext, seedIdentity };
 }
 
-/**
- * Adapts the real Hono edge app to a browser-compatible fetch() function so
- * SnxwBoardClient exercises real edge routes, real D1 SQLite migrations, and
- * the real WorkspaceHub Durable Object in-process with zero hand-written fixtures.
- */
 function createEdgeFetch(
   edgeApp: EdgeAppModule['app'],
   env: EdgeEnvLike,
@@ -109,11 +102,9 @@ describe('web <-> edge in-process contract', () => {
       fetchImpl: createEdgeFetch(edgeApp, env, 'https://board.example.com'),
     });
 
-    // 1. Health check
     const health = await ownerClient.checkHealth();
     expect(health).toEqual({ ok: true, service: 'snxwboard-edge' });
 
-    // 2. Create cards covering real edge statuses & list them back
     const reviewCard = await ownerClient.createCard({
       title: 'Implement cursor replay',
       summary: 'Replay unread messages from D1',
@@ -137,7 +128,6 @@ describe('web <-> edge in-process contract', () => {
     expect(listedCards.map((c) => c.id)).toContain(reviewCard.id);
     expect(listedCards.map((c) => c.id)).toContain(blockedCard.id);
 
-    // 3. Revise with feedback + promote to standard (atomic D1 batch)
     const reviseRes = await ownerClient.decideCard(
       reviewCard.id,
       buildDecisionPayload(
@@ -154,7 +144,6 @@ describe('web <-> edge in-process contract', () => {
     expect(reviseRes.promoted_standard?.title).toBe('Validate Last-Event-ID cursors');
     expect(reviseRes.promoted_standard?.source_card_id).toBe(reviewCard.id);
 
-    // 4. Approve and Revert decisions
     const approveRes = await ownerClient.decideCard(
       reviewCard.id,
       buildDecisionPayload('approve'),
@@ -169,7 +158,6 @@ describe('web <-> edge in-process contract', () => {
     expect(revertRes.card.status).toBe('ready');
     expect(revertRes.card.edge_status).toBe('ready');
 
-    // 5. Standards create + query (D1 stores tags as JSON text)
     const createdStd = await ownerClient.createStandard({
       title: 'Use explicit CORS allowlists',
       category: 'security',
@@ -181,7 +169,6 @@ describe('web <-> edge in-process contract', () => {
     const standards = await ownerClient.getStandards('CORS');
     expect(standards.some((s) => s.id === createdStd.id)).toBe(true);
 
-    // 6. Schedules create (real edge uses `cron`, not `cron_expr`), list, delete
     const createdSchedule = await ownerClient.createSchedule({
       name: 'Morning test sweep',
       cron: '30 6 * * 1-5',
@@ -200,7 +187,6 @@ describe('web <-> edge in-process contract', () => {
     const schedulesAfterDelete = await ownerClient.getSchedules();
     expect(schedulesAfterDelete.some((s) => s.id === createdSchedule.id)).toBe(false);
 
-    // 7. Presence publish + list
     const publishedPresence = await builderClient.publishPresence({
       machine_id: 'builder-node-01',
       status: 'waiting_for_you',
@@ -216,7 +202,6 @@ describe('web <-> edge in-process contract', () => {
     expect(presenceList[0]?.machine_name).toBe('builder-node-01');
     expect(presenceList[0]?.status).toBe('waiting');
 
-    // 8. Messages post + ack + real SSE replay and live streaming from WorkspaceHub
     const replayMsg = await builderClient.postMessage({
       card_id: reviewCard.id,
       from_handle: '@builder-1',
@@ -241,21 +226,18 @@ describe('web <-> edge in-process contract', () => {
     try {
       await waitForCondition(() => connected && sseEvents.some((e) => e.event === 'message'));
 
-      // Live card broadcast
       const liveCard = await ownerClient.createCard({
         title: 'Live SSE card update',
         status: 'running',
         assignee_handle: '@builder-1',
       });
 
-      // Live presence broadcast
       await builderClient.publishPresence({
         machine_id: 'builder-node-01',
         status: 'running',
         active_card_id: liveCard.id,
       });
 
-      // Live message broadcast to @owner
       const liveMsg = await builderClient.postMessage({
         card_id: liveCard.id,
         from_handle: '@builder-1',

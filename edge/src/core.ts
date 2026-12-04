@@ -2,17 +2,11 @@ import type { D1Database, DurableObjectStub } from "@cloudflare/workers-types";
 import type { Env, MessageRow } from "./types";
 import { newId, nowIso } from "./http";
 
-/** The hub is a single named Durable Object so presence and all streams agree. */
 export function hubStub(env: Env): DurableObjectStub {
   const name = env.WORKSPACE_ID?.trim() || "workspace";
   return env.WORKSPACE_HUB.get(env.WORKSPACE_HUB.idFromName(name));
 }
 
-/**
- * Fire a live delta at the hub. Best-effort: the durable rows in D1 are the
- * source of truth and are replayed on the next SSE connect, so a hub hiccup
- * must never fail the write that already committed.
- */
 export async function broadcast(env: Env, event: string, data: unknown): Promise<void> {
   try {
     await hubStub(env).fetch("https://workspace-hub/broadcast", {
@@ -40,7 +34,6 @@ export interface CreatedMessage {
   status: MessageRow["status"];
 }
 
-/** Writes one unread message to D1 and streams it to the recipient. */
 export async function createMessage(env: Env, input: CreateMessageInput): Promise<CreatedMessage> {
   const now = nowIso();
   const id = newId("msg");
@@ -91,7 +84,6 @@ export interface AuditInput {
   detail?: unknown;
 }
 
-/** A prepared audit row. Callers append it to the same batch as the write it records. */
 export function auditStmt(db: D1Database, input: AuditInput) {
   return db
     .prepare(

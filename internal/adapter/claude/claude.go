@@ -1,8 +1,3 @@
-// Package claude turns Claude Code hook payloads into snxw events.
-//
-// Claude Code POSTs the hook's JSON input to an HTTP hook URL. Only the fields
-// the board shows are kept, and long text is clipped, so an event stays a few
-// hundred bytes even when a tool call carries a whole file.
 package claude
 
 import (
@@ -15,28 +10,20 @@ import (
 	"unicode/utf8"
 )
 
-// ErrUnsafeGitPath is returned when a worktree .git file attempts symlink
-// escape, path traversal, or points outside a valid .git/worktrees/<name> dir.
 var ErrUnsafeGitPath = errors.New("claude: unsafe git worktree path")
 
 const maxGitMetaBytes = 4096
 
-// Source is the event source for Claude Code sessions.
 const Source = "claude"
 
 const clip = 280
 
-// Events lists the hook events snxw subscribes to, in settings order.
-// SessionStart is absent: it accepts only command and mcp_tool hooks, so the
-// first event of a session carries its context instead (see Context).
 var Events = []string{
 	"UserPromptSubmit", "PreToolUse", "PostToolUse",
 	"PostToolUseFailure", "Notification", "PermissionRequest", "Stop",
 	"StopFailure", "SubagentStart", "SubagentStop", "SessionEnd",
 }
 
-// Context adds cwd, repo and branch to ev.Body, for the first event of a
-// session the daemon has not seen start.
 func Context(ev *Event, cwd string) {
 	if cwd == "" {
 		return
@@ -51,10 +38,9 @@ func Context(ev *Event, cwd string) {
 	}
 }
 
-// Event is the adapter's output: the same shape as one POST /v1/events item.
 type Event struct {
 	Session string
-	Cwd     string // the payload's cwd, for Context
+	Cwd     string
 	Kind    string
 	Body    map[string]any
 }
@@ -80,10 +66,8 @@ type hookInput struct {
 	PermissionMode string          `json:"permission_mode"`
 }
 
-// ErrSkip means the payload is valid but carries nothing worth storing.
 var ErrSkip = errors.New("skip")
 
-// Translate maps one hook payload to an event.
 func Translate(raw []byte) (Event, error) {
 	var in hookInput
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -141,16 +125,12 @@ func Translate(raw []byte) (Event, error) {
 			put("arg", toolArg(in.ToolInput))
 		}
 		if in.NotifType == "idle_prompt" {
-			// Claude is simply waiting for the next prompt; Stop already
-			// marked the session idle.
 			return Event{}, ErrSkip
 		}
 	case "Stop":
 		ev.Kind = "turn.end"
 		put("last", in.LastAssistant)
 	case "StopFailure":
-		// The turn ended on an API error (rate limit, overload, auth): the
-		// session is idle again, with one more error.
 		ev.Kind = "turn.end"
 		put("error", in.Error)
 		ev.Body["ok"] = false
@@ -171,7 +151,6 @@ func Translate(raw []byte) (Event, error) {
 	return ev, nil
 }
 
-// toolArg picks the one argument that says what a tool call is doing.
 func toolArg(in map[string]any) string {
 	for _, k := range []string{"command", "file_path", "path", "pattern", "url", "query", "description", "prompt"} {
 		if s, ok := in[k].(string); ok && s != "" {
@@ -181,7 +160,6 @@ func toolArg(in map[string]any) string {
 	return ""
 }
 
-// modelName accepts the model as a plain string or as {"id": ..., "display_name": ...}.
 func modelName(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
@@ -212,10 +190,6 @@ func clipText(s string) string {
 	return string(r[:clip-1]) + "…"
 }
 
-// gitInfo finds the enclosing repository and its branch by reading .git/HEAD,
-// without running git. All filesystem reads are confined via os.OpenRoot so
-// untrusted cwd inputs and worktree gitdir pointers cannot escape outside the
-// repository or read symlink targets.
 func gitInfo(cwd string) (repo, branch string) {
 	if cwd == "" {
 		return "", ""
@@ -381,7 +355,7 @@ func headBranchFromRoot(r *os.Root) string {
 		return ref
 	}
 	if len(head) >= 7 {
-		return head[:7] // detached HEAD: short sha
+		return head[:7]
 	}
 	return ""
 }

@@ -5,10 +5,6 @@ export interface SafeTextProps {
   text: string;
 }
 
-/**
- * Renders user- and agent-supplied text safely as plain text nodes, converting
- * only verified http:// and https:// URLs into external links.
- */
 export function SafeText({ text }: SafeTextProps) {
   const segments = splitTextWithSafeLinks(text);
   return (

@@ -70,10 +70,6 @@ function normalizeEdgeHandle(raw: string | undefined): string | undefined {
   return trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
 }
 
-/**
- * Maps real edge CardStatus values (`triage|todo|ready|running|blocked|review|done`)
- * to the 5 Delivery Board columns (`ready|running|blocked|needs_you|shipped`).
- */
 export function mapEdgeCardStatus(
   status: EdgeCardStatus | BoardColumnStatus | string | undefined,
 ): BoardColumnStatus {
@@ -97,9 +93,6 @@ export function mapEdgeCardStatus(
   }
 }
 
-/**
- * Maps a UI board column status or edge status to a valid edge CardStatus for POST /v1/cards.
- */
 export function mapBoardStatusToEdge(
   status: BoardColumnStatus | EdgeCardStatus | undefined,
 ): EdgeCardStatus {
@@ -157,9 +150,6 @@ export type RawCardInput = Partial<Omit<EdgeCardRecord, 'status'>> &
     created_by?: string | null;
   };
 
-/**
- * Maps a real edge CardRow (or SSE `event: card` frame) into the UI Card view-model.
- */
 export function mapEdgeCard(raw: RawCardInput): Card {
   const now = new Date().toISOString();
   const createdAt = raw.created_at ?? now;
@@ -193,9 +183,6 @@ export function mapEdgeCard(raw: RawCardInput): Card {
   };
 }
 
-/**
- * Maps real edge PresenceStatus (`online|running|waiting_for_you|offline`) to UI status.
- */
 export function mapEdgePresenceStatus(
   status: EdgePresenceStatus | AgentPresenceStatus | string | undefined,
 ): AgentPresenceStatus {
@@ -219,9 +206,6 @@ export type RawPresenceInput = Partial<Omit<EdgePresenceRecord, 'status'>> &
     role?: EdgeRole;
   };
 
-/**
- * Maps a real edge PresenceRow (from GET /v1/presence or SSE `event: presence`) into PresenceNode.
- */
 export function mapEdgePresence(raw: RawPresenceInput): PresenceNode {
   const handle = raw.handle || '@unknown';
   const machineName = raw.machine_name || raw.machine_id || 'unknown';
@@ -253,7 +237,6 @@ export function parseStandardTags(rawTags: string | string[] | null | undefined)
       );
     }
   } catch {
-    // Fall back to comma-separated tags if not JSON.
   }
   return rawTags
     .split(',')
@@ -268,9 +251,6 @@ export type RawStandardInput = Partial<Omit<EdgeStandardRecord, 'tags'>> &
     created_by?: string | null;
   };
 
-/**
- * Maps a real edge StandardRow (where `tags` is JSON-encoded string[] in D1) into Standard.
- */
 export function mapEdgeStandard(raw: RawStandardInput): Standard {
   const id = raw.id ?? `std_${Date.now()}`;
   const tags = parseStandardTags(raw.tags);
@@ -301,9 +281,6 @@ export type RawScheduleInput = Partial<Omit<EdgeScheduleRecord, 'enabled' | 'nam
     enabled?: boolean | number;
   };
 
-/**
- * Maps a real edge ScheduleRow (`cron`, `enabled: 0|1`) into Schedule.
- */
 export function mapEdgeSchedule(raw: RawScheduleInput): Schedule {
   return {
     id: raw.id ?? `sch_${Date.now()}`,
@@ -326,9 +303,6 @@ export type RawMessageInput = Partial<EdgeMessageRecord> &
     command?: string | null;
   };
 
-/**
- * Maps a real edge SSE message frame or POST /v1/messages response merged with request payload.
- */
 export function mapEdgeMessage(
   raw: RawMessageInput,
   fallback?: Partial<CreateMessagePayload>,
@@ -347,10 +321,6 @@ export function mapEdgeMessage(
   };
 }
 
-/**
- * Incremental SSE parser for fetch() ReadableStream chunks,
- * preserving multi-line data fields, event types, and numeric Last-Event-ID.
- */
 export class SSEStreamParser {
   private buffer = '';
   private currentEvent = 'message';
@@ -719,10 +689,6 @@ export class SnxwBoardClient {
     );
   }
 
-  /**
-   * Connects to GET /v1/inbox/stream?handle=@owner via fetch() streaming
-   * (never EventSource, never token in URL) with automatic Last-Event-ID reconnect.
-   */
   subscribeInboxStream(options: StreamSubscriptionOptions): {
     close: () => void;
     getLastEventId: () => string | undefined;
@@ -746,7 +712,6 @@ export class SnxwBoardClient {
             Accept: 'text/event-stream',
             'Cache-Control': 'no-cache',
           });
-          // Edge requires Last-Event-ID to be a non-negative integer.
           if (parser.lastEventId && /^\d+$/.test(parser.lastEventId)) {
             headers['Last-Event-ID'] = parser.lastEventId;
           }

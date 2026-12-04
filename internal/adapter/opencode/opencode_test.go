@@ -185,7 +185,6 @@ func TestSubscriberReconnectsWithBackoffAndFeedsFolder(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
 		if n == 3 {
-			// Stream one event and disconnect to prove reconnect after a live drop.
 			fmt.Fprint(w, "data: {\"type\":\"session.created\",\"properties\":{\"info\":{\"id\":\"oc-rec\",\"title\":\"Build\"}}}\n\n")
 			if flusher != nil {
 				flusher.Flush()
@@ -276,7 +275,6 @@ func TestSessionUpdatedDoesNotResetFoldStateMidTurn(t *testing.T) {
 		t.Fatalf("metadata not updated: %+v", sess)
 	}
 
-	// Also verify session.updated after session.idle does not flip idle back to running.
 	for i, raw := range []string{
 		`{"type":"session.idle","properties":{"sessionID":"oc-mid"}}`,
 		`{"type":"session.updated","properties":{"info":{"id":"oc-mid","title":"Idle title"}}}`,

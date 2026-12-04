@@ -13,8 +13,6 @@ import (
 	"testing"
 )
 
-// newHTTPTestBackend points an HTTPBackend at a test daemon. The host:port is
-// what the production backend builds its URLs from.
 func newHTTPTestBackend(t *testing.T, h http.HandlerFunc) *HTTPBackend {
 	t.Helper()
 	srv := httptest.NewServer(h)
@@ -83,8 +81,6 @@ func TestHTTPBackendHistoryBuildsQuery(t *testing.T) {
 		t.Errorf("query = %v, want session=a b and limit=7", q)
 	}
 
-	// An empty session and a zero limit mean "whole feed, daemon default":
-	// neither key should be sent.
 	if _, err := b.History(context.Background(), "", 0); err != nil {
 		t.Fatalf("history without filters: %v", err)
 	}
@@ -144,7 +140,6 @@ func TestHTTPBackendIngest(t *testing.T) {
 		t.Errorf("body = %v, want the message", got.payload["body"])
 	}
 
-	// An explicit source wins over the mcp default.
 	if err := b.Ingest(context.Background(), IngestEvent{Kind: "tool.start", Session: "calm", Source: "agent"}); err != nil {
 		t.Fatalf("ingest with source: %v", err)
 	}

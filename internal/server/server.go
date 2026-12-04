@@ -1,5 +1,3 @@
-// Package server exposes the daemon HTTP API: token-authed ingest and one SSE
-// stream per client.
 package server
 
 import (
@@ -33,22 +31,15 @@ const (
 	writeTimeout          = 10 * time.Second
 )
 
-// Options configures a Server.
 type Options struct {
-	Store   *store.Store
-	Token   string
-	Version string
-	Logger  *slog.Logger
-	// IngestCapacity is how many events may sit in memory before ingest
-	// answers 503. Defaults to 4096.
+	Store          *store.Store
+	Token          string
+	Version        string
+	Logger         *slog.Logger
 	IngestCapacity int
-	// OnFlush is an optional non-blocking callback invoked after each SQLite
-	// batch commit with the persisted events and touched sessions. Used by
-	// optional bridges such as cloud sync.
-	OnFlush func(events []store.Event, sessions []fold.Session)
+	OnFlush        func(events []store.Event, sessions []fold.Session)
 }
 
-// Server is the ingest + stream daemon.
 type Server struct {
 	st      *store.Store
 	token   string
@@ -61,8 +52,8 @@ type Server struct {
 	startOnce       sync.Once
 	stopOnce        sync.Once
 	stopStreamsOnce sync.Once
-	closing         chan struct{} // closed to end SSE handlers
-	done            chan struct{} // closed to drain the writer and stop it
+	closing         chan struct{}
+	done            chan struct{}
 	wg              sync.WaitGroup
 
 	subMu    sync.Mutex
@@ -70,7 +61,6 @@ type Server struct {
 	subs     map[*subscriber]struct{}
 }
 
-// New builds a Server. The writer goroutine starts on Start or Serve.
 func New(opts Options) *Server {
 	if opts.IngestCapacity <= 0 {
 		opts.IngestCapacity = defaultIngestCapacity
@@ -92,8 +82,6 @@ func New(opts Options) *Server {
 	}
 }
 
-// EnqueueEvent redacts and queues a single event from an in-process adapter or
-// bridge into the daemon fold engine without blocking.
 func (s *Server) EnqueueEvent(ev store.Event) bool {
 	if ev.TS == 0 {
 		ev.TS = time.Now().UnixMilli()
@@ -108,21 +96,15 @@ func (s *Server) EnqueueEvent(ev store.Event) bool {
 	return s.enqueue([]store.Event{ev})
 }
 
-// SessionsSnapshot returns the current folded sessions from SQLite.
 func (s *Server) SessionsSnapshot(ctx context.Context) ([]fold.Session, error) {
 	_, sessions, err := s.snapshotSessions(ctx)
 	return sessions, err
 }
 
-// Handler returns the HTTP routes. /healthz is open; every /v1 route and /mcp
-// need the bearer token. All routes are wrapped in loopback DNS rebinding and
-// cross-origin protection unless SNXW_ALLOW_REMOTE=1.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.Handle("POST /v1/events", s.auth(http.HandlerFunc(s.handleEvents)))
-	// Not wrapped in auth: the hook checks the token itself so that even a
-	// stale token gets the empty 204 Claude Code expects.
 	mux.HandleFunc("POST /v1/hooks/claude", s.handleClaudeHook)
 	mux.Handle("GET /v1/events", s.auth(http.HandlerFunc(s.handleHistory)))
 	mux.Handle("GET /", web.Handler())
@@ -139,7 +121,6 @@ func (s *Server) Handler() http.Handler {
 	}))
 }
 
-// Start loads persisted session state and begins the single writer goroutine.
 func (s *Server) Start() {
 	s.startOnce.Do(func() {
 		s.loadSessions()
@@ -148,8 +129,6 @@ func (s *Server) Start() {
 	})
 }
 
-// loadSessions restores folded state so counts and status survive a restart
-// instead of being rebuilt from the log.
 func (s *Server) loadSessions() {
 	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
 	defer cancel()
@@ -174,8 +153,6 @@ func (s *Server) loadSessions() {
 	s.folder.Load(list)
 }
 
-// Shutdown stops the SSE handlers, drains queued events to disk and exits the
-// writer. It is safe to call more than once.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopStreams()
 	s.stopOnce.Do(func() { close(s.done) })
@@ -184,15 +161,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return err
 }
 
-// stopStreams signals every SSE handler to return. Serve calls it before
-// http.Server.Shutdown so that shutdown does not wait on open streams.
 func (s *Server) stopStreams() {
 	s.stopStreamsOnce.Do(func() { close(s.closing) })
 }
 
-// Serve validates addr, listens, and blocks until ctx is cancelled or the
-// listener fails. On ctx cancel it stops accepting, ends streams, drains the
-// ingest buffer to disk and returns.
 func (s *Server) Serve(ctx context.Context, addr string) error {
 	if err := checkBindAddr(addr); err != nil {
 		return err
@@ -234,10 +206,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version})
 }
 
-// loopbackGuard blocks DNS rebinding and cross-origin browser requests by
-// enforcing a loopback Host header (127.0.0.1, localhost, or [::1]) and, when
-// an Origin header is present, requiring it to point to a loopback host.
-// Opt-in remote mode (SNXW_ALLOW_REMOTE=1) bypasses this check.
 func (s *Server) loopbackGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if os.Getenv("SNXW_ALLOW_REMOTE") != "1" {
@@ -295,14 +263,11 @@ func (s *Server) auth(next http.Handler) http.Handler {
 	})
 }
 
-// authorized reports whether r carries the daemon's bearer token.
 func (s *Server) authorized(r *http.Request) bool {
 	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	return ok && s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
 }
 
-// checkBindAddr refuses to expose the daemon beyond loopback unless the user
-// opted in with SNXW_ALLOW_REMOTE=1.
 func checkBindAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {

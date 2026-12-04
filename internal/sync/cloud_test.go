@@ -57,7 +57,6 @@ func TestCloudSyncDisabledByDefault(t *testing.T) {
 	if nilBridge != nil {
 		t.Fatal("expected New to return nil when disabled")
 	}
-	// Calling lifecycle and Enqueue methods on nil Bridge must be safe no-ops.
 	nilBridge.Start(context.Background())
 	nilBridge.Enqueue([]store.Event{{Kind: "tool.start"}}, nil)
 	if nilBridge.LastEventID() != "" {
@@ -65,7 +64,6 @@ func TestCloudSyncDisabledByDefault(t *testing.T) {
 	}
 	nilBridge.Stop()
 
-	// Missing any single required variable must keep cloud sync disabled.
 	full := map[string]string{
 		"SNXW_CLOUD_URL":   "https://board.example.com",
 		"SNXW_CLOUD_TOKEN": "fake-cloud-token-0001",
@@ -229,7 +227,6 @@ func TestCloudBridgeRedactsBeforeSigning(t *testing.T) {
 		t.Fatalf("POST /v1/ops/events unexpectedly sent Authorization header")
 	}
 
-	// Presence matches edge schema and redacted branch secret.
 	var presence PresencePayload
 	if err := json.Unmarshal(presenceBodies[0], &presence); err != nil {
 		t.Fatalf("unmarshal presence: %v", err)
@@ -241,7 +238,6 @@ func TestCloudBridgeRedactsBeforeSigning(t *testing.T) {
 		t.Fatalf("presence did not redact branch secret: %s", presenceBodies[0])
 	}
 
-	// Decompressed signed ops payload must contain [redacted] and NEVER the raw secrets.
 	plain, err := gunzipBytes(opsRawWire)
 	if err != nil {
 		t.Fatalf("gunzip ops wire bytes: %v", err)
@@ -253,7 +249,6 @@ func TestCloudBridgeRedactsBeforeSigning(t *testing.T) {
 		t.Fatalf("signed ops payload missing [redacted]: %s", plain)
 	}
 
-	// Prove signature was computed over the redacted wire bytes (not unredacted).
 	unredactedPlain := bytes.Replace(plain, []byte("[redacted]"), []byte(rawGH), 1)
 	var unredactedBuf bytes.Buffer
 	gz := gzip.NewWriter(&unredactedBuf)
@@ -399,7 +394,6 @@ func TestCloudBridgeOutboundGzipBatchHMAC(t *testing.T) {
 		t.Fatal("missing x-ops-timestamp header")
 	}
 
-	// Verify HMAC-SHA256 over "<timestamp>." + exact raw compressed wire bytes.
 	mac := hmac.New(sha256.New, []byte(opsSecret))
 	_, _ = mac.Write([]byte(req.timestamp + "."))
 	_, _ = mac.Write(req.rawBody)
@@ -435,7 +429,6 @@ func TestCloudBridgeOutboundGzipBatchHMAC(t *testing.T) {
 }
 
 func TestCloudBridgeNeverBlocksIngestAndBoundedQueue(t *testing.T) {
-	// Stalled upstream server that never responds until test cleanup.
 	release := make(chan struct{})
 	defer close(release)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -465,8 +458,6 @@ func TestCloudBridgeNeverBlocksIngestAndBoundedQueue(t *testing.T) {
 		Logger:       discardLogger(),
 	})
 
-	// Deliberately do not start workers yet so the channel fills completely;
-	// Enqueue must remain non-blocking and strictly bounded at queueCap.
 	start := time.Now()
 	const burst = 5000
 	events := make([]store.Event, burst)
@@ -546,7 +537,6 @@ func TestCloudBridgeOutboundBackoffOnFailure(t *testing.T) {
 	bridge.Start(ctx)
 	defer bridge.Stop()
 
-	// Trigger first failure and wait deterministically for it.
 	bridge.Enqueue([]store.Event{{Seq: 1, Source: "claude", Session: "s1", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)}}, nil)
 	select {
 	case <-firstFailed:
@@ -554,14 +544,12 @@ func TestCloudBridgeOutboundBackoffOnFailure(t *testing.T) {
 		t.Fatal("timed out waiting for first failed ops attempt")
 	}
 
-	// Enqueue immediately during the 250ms backoff window: must NOT fire a second POST yet.
 	bridge.Enqueue([]store.Event{{Seq: 2, Source: "claude", Session: "s1", Kind: fold.KindToolEnd, Body: json.RawMessage(`{}`)}}, nil)
 	time.Sleep(60 * time.Millisecond)
 	if got := attempts.Load(); got != 1 {
 		t.Fatalf("attempts during backoff = %d, want 1", got)
 	}
 
-	// After backoff elapses, next flush succeeds.
 	select {
 	case <-recovered:
 	case <-time.After(3 * time.Second):
@@ -587,7 +575,6 @@ func TestCloudBridgeNoSecretInLogs(t *testing.T) {
 		Level: slog.LevelDebug,
 	}))
 
-	// Return 401 and 500 errors to trigger every error/warning log path.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/presence":
@@ -712,7 +699,6 @@ func TestCloudBridgeInboundSSEIngestsSQLiteAndAcks(t *testing.T) {
 			flusher, _ := w.(http.Flusher)
 
 			if attempt == 1 {
-				// Replicate real edge hub framing: retry, message, :ok, non-message presence/ops frames, then drop.
 				fmt.Fprint(w, "retry: 3000\n\n")
 				fmt.Fprint(w, "id: 41\nevent: message\ndata: {\"seq\":41,\"id\":\"msg_41\",\"thread_id\":\"thr_1\",\"card_id\":\"card_1\",\"from_handle\":\"@owner\",\"to_handle\":\"@builder-1\",\"command\":\"revise\",\"body\":\"Please fix lint\",\"status\":\"unread\",\"created_at\":\"2026-11-30T12:34:56.789Z\"}\n\n")
 				fmt.Fprint(w, ":ok\n\n")
@@ -857,7 +843,6 @@ func TestCloudBridgeInboundIngestFailureReconnectsAndRedelivers(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			flusher, _ := w.(http.Flusher)
 
-			// Deliver frames strictly after Last-Event-ID, mirroring the real hub.
 			frames := []struct {
 				seq int
 				id  string
@@ -881,7 +866,6 @@ func TestCloudBridgeInboundIngestFailureReconnectsAndRedelivers(t *testing.T) {
 					flusher.Flush()
 				}
 			}
-			// Keep stream open until client disconnects or test ends.
 			<-r.Context().Done()
 
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/messages/") && strings.HasSuffix(r.URL.Path, "/ack"):
@@ -947,7 +931,6 @@ func TestCloudBridgeInboundIngestFailureReconnectsAndRedelivers(t *testing.T) {
 			gotIngested, gotAcked, gotLastIDs, bridge.LastEventID())
 	}
 
-	// Give a brief window to ensure no duplicate acks arrive.
 	time.Sleep(50 * time.Millisecond)
 
 	mu.Lock()
@@ -1131,7 +1114,6 @@ func TestCloudBridgeOutboundSplitBatchRetriesFailedHalf(t *testing.T) {
 			mu.Lock()
 			postCount++
 			n := postCount
-			// First half succeeds; second half fails once with 500, then succeeds on retry.
 			if n == 2 && !failedSecond {
 				failedSecond = true
 				mu.Unlock()
@@ -1176,8 +1158,6 @@ func TestCloudBridgeOutboundSplitBatchRetriesFailedHalf(t *testing.T) {
 	bridge.Start(ctx)
 	defer bridge.Stop()
 
-	// 4 events * ~360 KiB = ~1.44 MiB redacted JSON > 1 MiB cap -> splits into [2] + [2].
-	// Use a numeric array of 90-digit integers so redact.Redact skips string regexes cleanly.
 	num := strings.Repeat("9", 90) + ","
 	pad := "[" + strings.Repeat(num, 4000) + "1]"
 	events := make([]store.Event, wantTotal)
@@ -1286,7 +1266,6 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 	defer cancel()
 	bridge.Start(ctx)
 
-	// Trigger initial failure so outboundLoop enters the 120ms backoff window.
 	bridge.Enqueue([]store.Event{{
 		Seq:     1,
 		TS:      1700000002000,
@@ -1301,8 +1280,6 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 		t.Fatal("timed out waiting for initial failed POST")
 	}
 
-	// While backing off, flood 30 events (> queueCap) one by one; queue must stay
-	// bounded to queueCap and drop oldest first.
 	for i := 2; i <= 31; i++ {
 		bridge.Enqueue([]store.Event{{
 			Seq:     int64(i),
@@ -1315,7 +1292,6 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 	}
 	time.Sleep(30 * time.Millisecond)
 
-	// Now recover server: only the newest <= queueCap events should be delivered.
 	failServer.Store(false)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1337,7 +1313,6 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 	if len(gotDelivered) == 0 || len(gotDelivered) > queueCap {
 		t.Fatalf("delivered %d events after recovery, want 1..%d (got=%v)", len(gotDelivered), queueCap, gotDelivered)
 	}
-	// Oldest event (seq 1) must have been dropped; newest event (seq 31) must be present.
 	hasNewest := false
 	for _, id := range gotDelivered {
 		if strings.Contains(id, "_1_") {
@@ -1351,7 +1326,6 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 		t.Fatalf("newest event seq 31 missing from delivered %v (expected oldest-first drop)", gotDelivered)
 	}
 
-	// Check rate-limited drop warning: must be ONE warning line stating dropped count, never one per event.
 	logMu.Lock()
 	logs := logBuf.String()
 	logMu.Unlock()
@@ -1365,7 +1339,6 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 		t.Fatalf("expected 1 rate-limited drop warning line, got %d:\n%s", dropLines, logs)
 	}
 
-	// Second check: under a permanently failing server, retries stop after the bounded attempt count.
 	var permPosts atomic.Int32
 	permServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/ops/events" {
@@ -1483,7 +1456,6 @@ func TestCloudBridgeOutboundPermanent400DoesNotLoop(t *testing.T) {
 			t.Fatalf("expected counted drop warning with dropped=3 in logs:\n%s", logs)
 		}
 
-		// Subsequent valid events still flush cleanly once server accepts them.
 		return400.Store(false)
 		bridge.Enqueue([]store.Event{
 			{Seq: 4, TS: 1700000004003, Source: "claude", Session: "s400", Kind: fold.KindSessionStart, Body: json.RawMessage(`{}`)},
@@ -1560,7 +1532,6 @@ func TestCloudBridgeOutboundPermanent400DoesNotLoop(t *testing.T) {
 		bridge.Start(ctx)
 		defer bridge.Stop()
 
-		// 2-event batch gets 413 -> splits into 1 + 1 -> both succeed.
 		bridge.Enqueue([]store.Event{
 			{Seq: 1, TS: 1700000005000, Source: "claude", Session: "s413", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)},
 			{Seq: 2, TS: 1700000005001, Source: "claude", Session: "s413", Kind: fold.KindToolEnd, Body: json.RawMessage(`{}`)},
@@ -1571,7 +1542,6 @@ func TestCloudBridgeOutboundPermanent400DoesNotLoop(t *testing.T) {
 			t.Fatal("timed out waiting for 413 split batch to deliver both events")
 		}
 
-		// Single event gets 413 -> cannot split -> dropped without retrying forever.
 		rejectAll.Store(true)
 		bridge.Enqueue([]store.Event{
 			{Seq: 3, TS: 1700000005002, Source: "claude", Session: "s413", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)},

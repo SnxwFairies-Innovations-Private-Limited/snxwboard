@@ -52,7 +52,6 @@ function setupMockApi(cards: EdgeCardRecord[]) {
             try {
               controller.close();
             } catch {
-              // Already closed.
             }
           });
         },
@@ -187,7 +186,6 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
     });
     await flushTicks();
 
-    // Include other cards and highlight the Running card.
     const includeBtn = findButtonByText(container, 'Include other cards');
     await act(async () => {
       includeBtn.click();
@@ -198,7 +196,6 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
       runningArticle.click();
     });
 
-    // Press a, u, f while the Running card is highlighted.
     for (const key of ['a', 'u', 'f']) {
       await act(async () => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
@@ -277,7 +274,6 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
       includeBtn.click();
     });
 
-    // Move from card_needs_1 -> card_needs_2 -> card_running_1 via j, then try approving.
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
     });
@@ -291,7 +287,6 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
 
     expect(decisionCalls).toEqual([]);
 
-    // Move back up with k to card_needs_2 and press a.
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
     });

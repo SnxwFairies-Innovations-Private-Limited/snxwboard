@@ -38,7 +38,6 @@ func TestClaudeHookFoldsIntoSession(t *testing.T) {
 		}
 	}
 
-	// idle_prompt, bad JSON and unknown events are dropped: 4 stored.
 	evs := waitForEvents(t, st, 4)
 	if len(evs) != 4 {
 		t.Fatalf("stored %d events, want 4", len(evs))
@@ -61,7 +60,6 @@ func TestClaudeHookFoldsIntoSession(t *testing.T) {
 func TestClaudeHookNeedsToken(t *testing.T) {
 	s, st := newTestServer(t, 0)
 	rec := postHook(s.Handler(), "wrong", `{"session_id":"c1","hook_event_name":"UserPromptSubmit","prompt":"hi"}`)
-	// Still the empty 204 Claude Code expects, but nothing is stored.
 	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
 		t.Fatalf("status %d body %q, want 204 and empty", rec.Code, rec.Body.String())
 	}
@@ -72,8 +70,6 @@ func TestClaudeHookNeedsToken(t *testing.T) {
 	}
 }
 
-// A Write of a large file must not cost the event: the payload is parsed
-// whole and clipped by the adapter.
 func TestClaudeHookLargePayload(t *testing.T) {
 	s, st := newTestServer(t, 0)
 	big := strings.Repeat("x", 3<<20)
@@ -84,12 +80,10 @@ func TestClaudeHookLargePayload(t *testing.T) {
 	}
 }
 
-// Claude Code in -p mode never sends SessionStart: the first event carries the
-// session context instead.
 func TestClaudeHookContextWithoutSessionStart(t *testing.T) {
 	s, st := newTestServer(t, 0)
 	dir := t.TempDir()
-	cwd, _ := json.Marshal(dir) // Windows paths carry backslashes
+	cwd, _ := json.Marshal(dir)
 	postHook(s.Handler(), testToken, `{"session_id":"p1","hook_event_name":"UserPromptSubmit","cwd":`+string(cwd)+`,"prompt":"hi"}`)
 	waitForEvents(t, st, 1)
 

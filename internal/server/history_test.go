@@ -57,16 +57,12 @@ func TestHistoryPaging(t *testing.T) {
 
 func TestHistoryValidation(t *testing.T) {
 	s, _ := newTestServer(t, 0)
-	// No session is no longer a validation error: it means the whole feed
-	// (2026-11-16, the MCP tools search across sessions).
 	for _, q := range []string{"?session=a&after=x", "?session=a&limit=-1"} {
 		var out map[string]any
 		if code := getJSON(t, s.Handler(), "/v1/events"+q, &out); code != http.StatusBadRequest {
 			t.Errorf("%q: status %d, want 400", q, code)
 		}
 	}
-	// Without a session there is no per-session window to page through, so a
-	// cursor is an error rather than a silently ignored parameter.
 	for _, q := range []string{"?after=1", "?before=1", "?after=1&before=2"} {
 		var out map[string]any
 		if code := getJSON(t, s.Handler(), "/v1/events"+q, &out); code != http.StatusBadRequest {
@@ -96,7 +92,6 @@ func TestHistoryAcrossSessions(t *testing.T) {
 	if len(out.Events) != 2 {
 		t.Fatalf("want the 2 newest events, got %d", len(out.Events))
 	}
-	// newest two, returned oldest first so a reader can append them in order
 	if out.Events[0].Session != "b" || out.Events[1].Session != "a" {
 		t.Errorf("order = %s,%s, want b,a", out.Events[0].Session, out.Events[1].Session)
 	}
@@ -120,8 +115,6 @@ func TestUIServedWithCSP(t *testing.T) {
 	}
 }
 
-// `snxw emit` posts without a session: the fold files it under the source, and
-// the history endpoint must find it under the same key.
 func TestHistoryForSessionlessEvents(t *testing.T) {
 	s, st := newTestServer(t, 0)
 	post(s.Handler(), testToken, `{"source":"cli","kind":"tool.start","body":{"tool":"build"}}`)

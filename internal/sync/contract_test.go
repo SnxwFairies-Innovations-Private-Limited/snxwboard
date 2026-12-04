@@ -22,12 +22,6 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/store"
 )
 
-// edgeOpsVerifier is a faithful Go re-implementation of handleOpsEvent from
-// edge/src/ops.ts (hosted control plane). Every check — header names, regexes,
-// 300-second replay window, 1 MiB raw and decompressed body caps, HMAC over
-// "<timestamp>.<rawBody>" (plus legacy raw-body fallback), gzip/identity
-// handling, event normalisation, and idempotent INSERT OR IGNORE deduplication
-// — mirrors edge/src/ops.ts line by line.
 type edgeOpsVerifier struct {
 	secret string
 	now    func() time.Time
@@ -57,8 +51,8 @@ type edgeOpsResponse struct {
 }
 
 const (
-	edgeMaxBodyBytes   = 1024 * 1024 // MAX_BODY_BYTES in edge/src/ops.ts
-	edgeMaxSkewSeconds = 300         // MAX_SKEW_SECONDS in edge/src/ops.ts
+	edgeMaxBodyBytes   = 1024 * 1024
+	edgeMaxSkewSeconds = 300
 )
 
 var (
@@ -78,7 +72,6 @@ func newEdgeOpsVerifier(secret string, now func() time.Time) *edgeOpsVerifier {
 	}
 }
 
-// ServeHTTP mirrors handleOpsEvent in edge/src/ops.ts.
 func (v *edgeOpsVerifier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(v.secret) == "" {
 		http.Error(w, `{"error":{"code":"ops_disabled"}}`, http.StatusServiceUnavailable)
@@ -282,8 +275,6 @@ func edgeNormaliseEvents(parsed any, seed string) ([]edgeNormalisedEvent, bool) 
 	return out, true
 }
 
-// TestContractOpsIngestBridgeToEdge sends real events through Bridge and
-// verifies them with the line-by-line Go mirror of edge/src/ops.ts.
 func TestContractOpsIngestBridgeToEdge(t *testing.T) {
 	const opsSecret = "fake-contract-ops-secret-0123456789"
 	fixedNow := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
@@ -400,7 +391,6 @@ func TestContractOpsIngestBridgeToEdge(t *testing.T) {
 		t.Fatalf("event[0] payload not redacted: %s", payloadJSON)
 	}
 
-	// Capture wire request for contract tamper, stale-timestamp, and replay checks.
 	mu.Lock()
 	wireRaw := append([]byte(nil), capturedRaw...)
 	wireTS := capturedTS
@@ -487,7 +477,6 @@ func TestContractOpsIngestBridgeToEdge(t *testing.T) {
 			t.Fatalf("oversized raw body status = %d, want 413", rec.Code)
 		}
 
-		// Gzipped > 1 MiB decompressed payload also rejected with 413.
 		var gzBuf bytes.Buffer
 		gz := gzip.NewWriter(&gzBuf)
 		_, _ = gz.Write(huge)

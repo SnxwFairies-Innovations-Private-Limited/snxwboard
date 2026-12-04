@@ -21,13 +21,9 @@ const (
 	viewEvents   = "events"
 	viewSessions = "sessions"
 
-	// sessionFlush is how often a session-view client gets its merged patches,
-	// which caps a tool-call burst at 4 messages a second per session.
 	sessionFlush = 250 * time.Millisecond
 )
 
-// notification is one live push to a subscriber: either a raw event or a folded
-// session patch.
 type notification struct {
 	ev    store.Event
 	id    string
@@ -41,7 +37,6 @@ type subscriber struct {
 	closed bool
 }
 
-// close must be called with subMu held.
 func (s *subscriber) close() {
 	if !s.closed {
 		s.closed = true
@@ -49,8 +44,6 @@ func (s *subscriber) close() {
 	}
 }
 
-// handleStream serves the raw event log (the default) or the coalesced session
-// view. Every message carries the seq it reflects.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	view := r.URL.Query().Get("view")
 	switch view {
@@ -96,9 +89,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	s.streamEvents(w, r, sub, flusher, since)
 }
 
-// streamEvents replays everything after the client's cursor, then forwards live
-// events. Subscribing happens before the replay query so nothing falls in the
-// gap; live events already covered by the replay are dropped by seq.
 func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, sub *subscriber, flusher http.Flusher, since int64) {
 	for {
 		evs, err := s.st.QueryAfter(r.Context(), since, replayPage)
@@ -133,8 +123,6 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, sub *subsc
 			return
 		case n, ok := <-sub.ch:
 			if !ok {
-				// Slow client: the stream is closed so it can resume from its
-				// last seen seq.
 				return
 			}
 			if n.ev.Seq <= since {
@@ -153,8 +141,6 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, sub *subsc
 	}
 }
 
-// streamSessions sends a snapshot first, then one merged patch per session at
-// most every sessionFlush. Patches the snapshot already covers are dropped.
 func (s *Server) streamSessions(w http.ResponseWriter, r *http.Request, sub *subscriber, flusher http.Flusher) {
 	snapSeq, sessions, err := s.snapshotSessions(r.Context())
 	if err != nil {
@@ -172,8 +158,6 @@ func (s *Server) streamSessions(w http.ResponseWriter, r *http.Request, sub *sub
 	merged := make(map[string]*pending, 8)
 	lastSent := make(map[string]time.Time, 8)
 
-	// flush writes every session whose last message is at least sessionFlush
-	// old, and keeps the rest for a later tick.
 	flush := func() error {
 		now := time.Now()
 		for id, p := range merged {
@@ -229,8 +213,6 @@ func (s *Server) streamSessions(w http.ResponseWriter, r *http.Request, sub *sub
 	}
 }
 
-// handleSessions returns the folded snapshot: every session plus the seq it is
-// current as of.
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	seq, sessions, err := s.snapshotSessions(r.Context())
 	if err != nil {
@@ -261,7 +243,6 @@ func (s *Server) snapshotSessions(ctx context.Context) (int64, []fold.Session, e
 	return seq, sessions, nil
 }
 
-// cursor reads the resume point from Last-Event-ID, or ?since= as a fallback.
 func cursor(r *http.Request) (int64, error) {
 	raw := r.Header.Get("Last-Event-ID")
 	if raw == "" {
@@ -354,7 +335,6 @@ func (s *Server) broadcast(view string, n notification) {
 		select {
 		case sub.ch <- n:
 		default:
-			// Slow client: drop the stream; it resumes from Last-Event-ID.
 			sub.close()
 			delete(s.subs, sub)
 		}

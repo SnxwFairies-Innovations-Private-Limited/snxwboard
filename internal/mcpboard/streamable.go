@@ -13,12 +13,6 @@ const (
 	maxStreamableBatchSize = 100
 )
 
-// ServeHTTP serves the Model Context Protocol over Streamable HTTP (POST /mcp).
-// It shares the exact same JSON-RPC dispatch and tool handlers as Serve (stdio).
-//
-// Single JSON-RPC requests return 200 OK with application/json; notifications
-// return 202 Accepted with an empty body. Batch arrays are handled element by
-// element, returning 202 Accepted when every item is a notification.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)

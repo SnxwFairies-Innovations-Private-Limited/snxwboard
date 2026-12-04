@@ -1,12 +1,3 @@
-/**
- * Altitude palette and WCAG AA-verified theme tokens for snxwboard.
- *
- * Four 180-degree altitude gradients (owner palette):
- * - Sunrise:      #FEE2CE -> #FDD2C7 -> #FCA3A4 -> #E78DA5
- * - Cloud Line:   #B7E3FB -> #ABE0FD -> #B7CAFA -> #E4C3EA
- * - Cruising:     #64C5FC -> #59B6FD -> #4B9EF4 -> #3A86EB
- * - Stratosphere: #6F96F0 -> #628DEC -> #626ACE -> #4854B7
- */
 export const ALTITUDE_GRADIENTS = {
   sunrise: ['#FEE2CE', '#FDD2C7', '#FCA3A4', '#E78DA5'] as const,
   cloudLine: ['#B7E3FB', '#ABE0FD', '#B7CAFA', '#E4C3EA'] as const,

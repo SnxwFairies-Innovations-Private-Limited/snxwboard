@@ -113,7 +113,6 @@ describe("authorization hardening", () => {
     const read = await call(app, env, "/v1/cards", { token: observer.token });
     expect(read.status).toBe(200);
 
-    // Sanity: the owner can still write.
     const ownerCard = await createCard(env, owner.token, { title: "allowed" });
     expect(ownerCard.id).toMatch(/^card_/);
   });
@@ -459,12 +458,10 @@ describe("authorization hardening", () => {
     expect(stdRes.status).toBe(200);
     expect(((await stdRes.json()) as { standards: unknown[] }).standards).toEqual([]);
 
-    // Cards table must remain intact.
     const cardsRes = await call(app, env, "/v1/cards", { token: owner.token });
     expect(cardsRes.status).toBe(200);
     expect(((await cardsRes.json()) as { cards: unknown[] }).cards).toHaveLength(1);
 
-    // Literal '%' search matches only the standard containing '%' and not every row.
     const pctRes = await call(app, env, `/v1/standards?q=${encodeURIComponent("100%")}`, { token: owner.token });
     expect(pctRes.status).toBe(200);
     const pctStandards = ((await pctRes.json()) as { standards: Array<{ title: string }> }).standards;
@@ -527,8 +524,8 @@ describe("authorization hardening", () => {
       await (await call(app, env, "/v1/presence", { token: owner.token })).text(),
       await (await call(app, env, "/v1/standards", { token: owner.token })).text(),
       await (await call(app, env, "/v1/schedules", { token: owner.token })).text(),
-      await (await call(app, env, "/v1/cards")).text(), // 401
-      await (await call(app, env, "/v1/nonexistent", { token: owner.token })).text(), // 404
+      await (await call(app, env, "/v1/cards")).text(),
+      await (await call(app, env, "/v1/nonexistent", { token: owner.token })).text(),
       JSON.stringify((await mcpTool(env, owner.token, "whats_running")).body),
     ];
 

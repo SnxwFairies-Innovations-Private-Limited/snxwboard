@@ -126,7 +126,6 @@ export interface CallOptions {
 }
 
 export async function call(
-  // Hono's app object; kept loose so tests do not depend on its generic type.
   app: { request: (...args: never[]) => Response | Promise<Response> },
   env: Env,
   path: string,
@@ -182,6 +181,5 @@ export async function closeSse(reader: ReadableStreamDefaultReader<Uint8Array>):
   try {
     await reader.cancel();
   } catch {
-    // Already closed.
   }
 }

@@ -11,9 +11,6 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/mcpboard"
 )
 
-// runMCP serves the board to an MCP client over stdio. The client is the parent
-// process (Claude Code, Codex, any MCP host), so stdout carries protocol
-// messages only: every human-readable line goes to stderr.
 func runMCP() error {
 	cfg, err := config.Load()
 	if err != nil {

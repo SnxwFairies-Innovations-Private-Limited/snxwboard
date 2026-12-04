@@ -26,10 +26,6 @@ function returnsRows(sql: string): boolean {
   return /^\s*(select|with|pragma)\b/i.test(sql) || /\breturning\b/i.test(sql);
 }
 
-/**
- * A D1-compatible adapter over node:sqlite. It executes the real migration and
- * real SQL, including RETURNING and transactional batch(), in both Node and Bun.
- */
 export class FakeStatement {
   constructor(
     private readonly db: DatabaseSync,
@@ -55,7 +51,6 @@ export class FakeStatement {
     return this.execute();
   }
 
-  /** Used by FakeD1.batch so a returning statement yields its rows, not just meta. */
   execute(): { results: unknown[]; success: true; meta: ReturnType<typeof meta> } {
     const statement = this.db.prepare(this.sql);
     if (returnsRows(this.sql)) {
@@ -106,7 +101,6 @@ export class TestD1 {
     this.db.close();
   }
 
-  /** Test convenience, not part of the D1 surface. */
   query<T>(sql: string, ...params: unknown[]): T[] {
     return this.db.prepare(sql).all(...params.map(normalise)) as T[];
   }

@@ -12,18 +12,12 @@ import (
 	"time"
 )
 
-// HTTPBackend reads the board from a running daemon over loopback, using the
-// same endpoints the CLI and the web UI use. Keeping the MCP server on the
-// public surface means it cannot drift from what the board shows, and it adds
-// no second path into SQLite.
 type HTTPBackend struct {
 	addr   string
 	token  string
 	client *http.Client
 }
 
-// NewHTTPBackend points a backend at a daemon address ("127.0.0.1:7766") and
-// the per-install token.
 func NewHTTPBackend(addr, token string) *HTTPBackend {
 	return &HTTPBackend{
 		addr:   addr,
@@ -32,7 +26,6 @@ func NewHTTPBackend(addr, token string) *HTTPBackend {
 	}
 }
 
-// Sessions returns every folded session.
 func (b *HTTPBackend) Sessions(ctx context.Context) ([]Session, error) {
 	var out struct {
 		Sessions []Session `json:"sessions"`
@@ -46,8 +39,6 @@ func (b *HTTPBackend) Sessions(ctx context.Context) ([]Session, error) {
 	return out.Sessions, nil
 }
 
-// History returns up to limit recent events, for one session when session is
-// set and across every session when it is empty.
 func (b *HTTPBackend) History(ctx context.Context, session string, limit int) ([]Event, error) {
 	q := url.Values{}
 	if session != "" {
@@ -68,8 +59,6 @@ func (b *HTTPBackend) History(ctx context.Context, session string, limit int) ([
 	return out.Events, nil
 }
 
-// Ingest records one event. The daemon answers 202 after an in-memory append,
-// so this never waits on disk.
 func (b *HTTPBackend) Ingest(ctx context.Context, ev IngestEvent) error {
 	source := ev.Source
 	if source == "" {

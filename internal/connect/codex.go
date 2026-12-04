@@ -15,8 +15,6 @@ const (
 	mcpEndpointPath  = "/mcp"
 )
 
-// CodexConfigPath returns <configDir>/config.toml when configDir is set,
-// $CODEX_HOME/config.toml when CODEX_HOME is set, or ~/.codex/config.toml.
 func CodexConfigPath(configDir string) (string, error) {
 	if configDir == "" {
 		configDir = os.Getenv("CODEX_HOME")
@@ -31,17 +29,11 @@ func CodexConfigPath(configDir string) (string, error) {
 	return filepath.Join(home, ".codex", "config.toml"), nil
 }
 
-// ConnectCodex merges [mcp_servers.snxwboard] pointing to the local daemon's
-// Streamable HTTP POST /mcp endpoint with its bearer token into the Codex
-// config.toml at path, preserving all other TOML sections and comments.
-// It returns true when the file changed.
 func ConnectCodex(path, addr, token string) (bool, error) {
 	block := renderCodexSection(addr, token)
 	return editCodex(path, &block)
 }
 
-// DisconnectCodex removes [mcp_servers.snxwboard] (and any sub-tables under
-// it) from the Codex config.toml at path without touching other sections.
 func DisconnectCodex(path string) (bool, error) {
 	return editCodex(path, nil)
 }
@@ -92,13 +84,6 @@ func editCodex(path string, block *string) (bool, error) {
 	return true, nil
 }
 
-// mergeTOMLSection replaces or removes [mcp_servers.snxwboard] (including
-// [mcp_servers.snxwboard.*] sub-tables, dotted keys, and single-line inline
-// tables targeting mcp_servers.snxwboard) while preserving all other TOML
-// lines, comments, and whitespace verbatim. If mcp_servers itself is defined
-// as an inline table or a snxwboard entry spans multiple lines in an inline
-// construct, mergeTOMLSection refuses cleanly with an error instead of writing
-// a duplicate or corrupt TOML.
 func mergeTOMLSection(before []byte, block *string) ([]byte, error) {
 	src := string(before)
 	if len(bytes.TrimSpace(before)) == 0 {
@@ -174,8 +159,6 @@ func mergeTOMLSection(before []byte, block *string) ([]byte, error) {
 					return nil, errors.New("cannot update snxwboard in config.toml: existing snxwboard entry spans multiple lines; remove it manually first")
 				}
 				foundAny = true
-				// Remove the dotted/inline key without emitting a [table]
-				// header mid-section, so sibling keys in curTable stay intact.
 				continue
 			}
 		}
@@ -209,8 +192,6 @@ func mergeTOMLSection(before []byte, block *string) ([]byte, error) {
 	return []byte(res), nil
 }
 
-// parseTOMLTableHeader parses a TOML [table] or [[array]] header line,
-// ignoring trailing comments and respecting quoted key segments.
 func parseTOMLTableHeader(line string) ([]string, bool) {
 	s := strings.TrimSpace(line)
 	if !strings.HasPrefix(s, "[") {
@@ -275,9 +256,6 @@ func parseTOMLTableHeader(line string) ([]string, bool) {
 	return parseTOMLKeyPath(s[startIdx:closeIdx])
 }
 
-// parseTOMLKeyValue extracts the dotted key path and raw value from a TOML
-// assignment line (`key = value`). Returns ok=false for comments, blanks, or
-// non-assignment lines.
 func parseTOMLKeyValue(line string) ([]string, string, bool) {
 	s := strings.TrimSpace(line)
 	if s == "" || strings.HasPrefix(s, "#") || strings.HasPrefix(s, "[") {
@@ -329,7 +307,6 @@ func parseTOMLKeyValue(line string) ([]string, string, bool) {
 	return keys, strings.TrimSpace(s[eqIdx+1:]), true
 }
 
-// parseTOMLKeyPath splits a TOML key or dotted key path into unquoted segments.
 func parseTOMLKeyPath(raw string) ([]string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -409,9 +386,6 @@ func isTOMLBareKeyChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
 
-// isSingleLineTOMLValue reports whether rhs is a complete, balanced value on a
-// single line (no unclosed quotes, braces, brackets, or multi-line string
-// delimiters).
 func isSingleLineTOMLValue(rhs string) bool {
 	if rhs == "" {
 		return false

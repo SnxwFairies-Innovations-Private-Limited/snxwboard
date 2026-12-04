@@ -1,10 +1,3 @@
-// snxw board. Plain JS, no dependencies, no build step.
-//
-// Data flow: one fetch-streamed SSE connection to /v1/stream?view=sessions
-// (a snapshot, then small per-session patches at most 4/s each), plus the
-// selected session's history from /v1/events. fetch rather than EventSource
-// so the token travels in the Authorization header and never in a URL or a
-// cookie. Everything an agent wrote is inserted as text, never as HTML.
 "use strict";
 
 const TOKEN_KEY = "snxw.token";
@@ -20,13 +13,11 @@ const state = {
   hideDone: localStorage.getItem("snxw.hideDone") === "1",
   notify: false,
   live: false,
-  hist: null, // { id, events: [], last: 0, first: 0, more: false, busy: false }
+  hist: null,
 };
 
 const $ = (id) => document.getElementById(id);
 
-// el builds an element; text children become text nodes, so agent output
-// can never become markup.
 function el(tag, cls, ...kids) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -37,13 +28,11 @@ function el(tag, cls, ...kids) {
   return n;
 }
 
-// ---- token -------------------------------------------------------------
-
 function loadToken() {
   const m = /[#&]t=([0-9a-fA-F]+)/.exec(location.hash);
   if (m) {
     localStorage.setItem(TOKEN_KEY, m[1]);
-    history.replaceState(null, "", location.pathname); // drop it from the URL bar
+    history.replaceState(null, "", location.pathname);
   }
   state.token = localStorage.getItem(TOKEN_KEY) || "";
 }
@@ -57,8 +46,6 @@ function showGate(msg) {
 function api(path) {
   return fetch(path, { headers: { Authorization: "Bearer " + state.token }, cache: "no-store" });
 }
-
-// ---- stream ------------------------------------------------------------
 
 let backoff = 1000;
 
@@ -96,7 +83,6 @@ async function connect() {
       }
     }
   } catch {
-    // dropped: fall through to retry
   }
   retry();
 }
@@ -118,7 +104,7 @@ function handleMessage(block) {
   let event = "message";
   const data = [];
   for (const line of block.split("\n")) {
-    if (line.startsWith(":")) continue; // heartbeat
+    if (line.startsWith(":")) continue;
     if (line.startsWith("event: ")) event = line.slice(7);
     else if (line.startsWith("data: ")) data.push(line.slice(6));
   }
@@ -152,8 +138,6 @@ function applyPatch(id, p) {
   else if (id === state.selected) refreshHistory();
   render();
 }
-
-// ---- derived -----------------------------------------------------------
 
 function base(p) {
   if (!p) return "";
@@ -190,8 +174,6 @@ function visible() {
   out.sort((a, b) => rank(a) - rank(b) || (b.updatedAt || 0) - (a.updatedAt || 0));
   return out;
 }
-
-// ---- render ------------------------------------------------------------
 
 let frame = 0;
 function render() {
@@ -319,7 +301,7 @@ function eventRow(ev) {
     case "prompt.submit": cls = "prompt"; k = "prompt"; text = b.prompt || ""; break;
     case "tool.start": k = b.tool || "tool"; text = b.arg || ""; break;
     case "tool.end":
-      if (b.ok !== false) return null; // success is the default; only failures earn a line
+      if (b.ok !== false) return null;
       cls = "fail"; k = "✗ " + (b.tool || "tool"); text = b.error || "failed"; break;
     case "attention": cls = "attention"; k = "needs you"; text = [b.title, b.message, b.tool && b.tool + " " + (b.arg || "")].filter(Boolean).join(" — "); break;
     case "turn.end": cls = "turn"; k = "turn end"; text = b.last || ""; break;
@@ -332,14 +314,6 @@ function eventRow(ev) {
   }
   return el("li", "ev " + cls, el("span", "t", hhmmss(ev.ts)), el("span", "k", k), el("span", "b", text));
 }
-
-// ---- history -----------------------------------------------------------
-//
-// One hist object per selected session. Newer events (refresh) and older
-// pages (loadOlder) have separate in-flight flags because they never overlap
-// in range; a refresh asked for while one is running is remembered in
-// h.again and run when it finishes, so no patch is ever lost. A failed
-// request just leaves the flags clear: the next patch or snapshot retries.
 
 function newHist(id) {
   return { id, events: [], last: 0, first: 0, more: false, busy: false, again: false, olderBusy: false };
@@ -367,7 +341,6 @@ async function refreshHistory() {
   h.busy = true;
   try {
     const first = !h.last;
-    // First load: the newest page, newest first. Afterwards: everything newer.
     const evs = await getEvents(h, first ? "&limit=" + PAGE : "&after=" + h.last + "&limit=1000");
     if (!evs || state.hist !== h) return;
     if (first) {
@@ -402,13 +375,11 @@ async function loadOlder() {
     if (evs.length) h.first = evs[0].seq;
     h.more = evs.length === PAGE;
     draw();
-    d.scrollTop = d.scrollHeight - fromBottom; // keep the reader's place
+    d.scrollTop = d.scrollHeight - fromBottom;
   } finally {
     h.olderBusy = false;
   }
 }
-
-// ---- selection & keys --------------------------------------------------
 
 function select(id) {
   if (!id || id === state.selected) return;
@@ -520,7 +491,7 @@ $("gateform").addEventListener("submit", (e) => {
   connect();
 });
 
-setInterval(render, 5000); // keep the "3s / 4m" ages honest
+setInterval(render, 5000);
 loadToken();
 setLive(false);
 render();

@@ -36,7 +36,6 @@ export { WorkspaceHub };
 
 const app = new Hono<AppEnv>();
 
-/** Copies a Durable Object response without buffering its body. */
 function copyResponse(response: Response): Response {
   const headers: Record<string, string> = {};
   response.headers.forEach((value, key) => {
@@ -54,7 +53,6 @@ app.use("*", async (c, next) => {
 
 app.use("*", corsMiddleware);
 
-// Machine ingest is authenticated by its HMAC, not by a bearer token.
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
   return requireAuth(c, next);
@@ -65,8 +63,6 @@ app.use("/mcp/*", requireAuth);
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
 
 app.post("/v1/ops/events", handleOpsEvent);
-
-/* ── Messages ─────────────────────────────────────────────────────── */
 
 app.post("/v1/messages", async (c) => {
   const parsed = await readJsonObject(c);
@@ -143,8 +139,6 @@ app.post("/v1/messages/:id/ack", async (c) => {
   return c.json({ id, status });
 });
 
-/* ── Presence ─────────────────────────────────────────────────────── */
-
 app.post("/v1/presence", async (c) => {
   const parsed = await readJsonObject(c);
   if (!parsed.ok) return parsed.response;
@@ -190,8 +184,6 @@ app.get("/v1/presence", async (c) => {
   const response = await hubStub(c.env).fetch(url.toString());
   return copyResponse(response as unknown as Response);
 });
-
-/* ── Cards ────────────────────────────────────────────────────────── */
 
 function isCardStatus(value: string): value is CardStatus {
   return (CARD_STATUSES as readonly string[]).includes(value);
@@ -330,13 +322,9 @@ app.post("/v1/cards/:id/decision", async (c) => {
     .first<CardRow>();
   if (!card) return jsonError(c, 404, "not_found", "Card not found");
 
-  // Fail closed: the agent holding the lease may never approve its own work
-  // unless it is an owner or admin.
   if (card.lease_agent !== null && card.lease_agent === identity.handle && !isPrivileged(identity)) {
     return jsonError(c, 403, "self_approval_forbidden", "A builder cannot decide its own leased card");
   }
-  // Decisions and standard promotion are review authority, not worker actions.
-  // Builders execute; owners/admins decide.
   if (!isPrivileged(identity)) {
     return jsonError(c, 403, "forbidden", "Only owner or admin may decide a card");
   }
@@ -483,8 +471,6 @@ app.post("/v1/cards/:id/decision", async (c) => {
   });
 });
 
-/* ── Standards ────────────────────────────────────────────────────── */
-
 app.get("/v1/standards", async (c) => {
   const query = c.req.query("q");
   const limit = parsePositiveInt(c.req.query("limit"), 100, 1, 200);
@@ -558,8 +544,6 @@ app.post("/v1/standards", async (c) => {
   const standard = (results[0]?.results?.[0] ?? null) as StandardRow | null;
   return c.json({ standard });
 });
-
-/* ── Schedules ────────────────────────────────────────────────────── */
 
 app.get("/v1/schedules", async (c) => {
   const rows = await c.env.DB.prepare(
@@ -678,8 +662,6 @@ app.delete("/v1/schedules/:id", async (c) => {
   }
   return c.json({ id, deleted: true });
 });
-
-/* ── Identity administration (owner/admin only) ──────────────────── */
 
 function isRole(value: string): value is Role {
   return (ROLES as readonly string[]).includes(value);
@@ -849,8 +831,6 @@ app.patch("/v1/identities/:handle", async (c) => {
     return jsonError(c, 409, "conflict", "email or token is already in use");
   }
 });
-
-/* ── Streams and MCP ──────────────────────────────────────────────── */
 
 app.get("/v1/inbox/stream", async (c) => {
   const identity = c.get("identity");

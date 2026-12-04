@@ -29,8 +29,6 @@ type wireEvent struct {
 	Body    json.RawMessage `json:"body"`
 }
 
-// handleEvents accepts one event object or an array of them. It never touches
-// the disk: validation and an in-memory append, then 202.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	data, err := io.ReadAll(r.Body)
@@ -57,9 +55,6 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]int{"accepted": len(evs)})
 }
 
-// enqueue appends evs to the ingest buffer, all or nothing, so a client
-// retrying a 503 never duplicates events that were half-accepted. ingestMu keeps
-// the room check and the sends atomic against other handlers.
 func (s *Server) enqueue(evs []store.Event) bool {
 	s.ingestMu.Lock()
 	defer s.ingestMu.Unlock()
@@ -68,12 +63,11 @@ func (s *Server) enqueue(evs []store.Event) bool {
 		return false
 	}
 	for _, ev := range evs {
-		s.ingest <- ev // cannot block: room was checked above and only enqueue sends
+		s.ingest <- ev
 	}
 	return true
 }
 
-// sessionKey is the id an event folds under: its session, else its source.
 func sessionKey(ev store.Event) string {
 	if ev.Session != "" {
 		return ev.Session
@@ -81,7 +75,6 @@ func sessionKey(ev store.Event) string {
 	return ev.Source
 }
 
-// parseEvents decodes and validates one event or a batch of at most maxBatch.
 func parseEvents(data []byte) ([]store.Event, error) {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
@@ -117,8 +110,6 @@ func parseEvents(data []byte) ([]store.Event, error) {
 		if len(body) == 0 {
 			body = json.RawMessage("null")
 		}
-		// An event without a session belongs to its source's session: the fold
-		// keys it that way, so the log must too, or its history is unreachable.
 		session := it.Session
 		if session == "" {
 			session = it.Source
@@ -154,8 +145,6 @@ func checkField(name, v string) error {
 	return nil
 }
 
-// writeLoop is the only goroutine that writes to SQLite. It batches for at most
-// flushInterval or flushSize events and drains everything on shutdown.
 func (s *Server) writeLoop() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(flushInterval)
@@ -195,8 +184,6 @@ func (s *Server) writeLoop() {
 	}
 }
 
-// flush persists a batch in one transaction, folds it into session state, then
-// publishes the raw events and the per-session patches that changed.
 func (s *Server) flush(batch []store.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
 	defer cancel()
@@ -208,8 +195,6 @@ func (s *Server) flush(batch []store.Event) {
 	}
 	changes := make([]change, 0, 4)
 	index := make(map[string]int, 4)
-	// prev holds each touched session as it was before this batch (nil if
-	// new), to undo the fold if the transaction fails.
 	prev := make(map[string]*fold.Session, 4)
 
 	err := s.st.WriteBatch(ctx, batch, func(evs []store.Event) []store.SessionRow {
@@ -255,8 +240,6 @@ func (s *Server) flush(batch []store.Event) {
 		return rows
 	})
 	if err != nil {
-		// The batch is lost (its events were already acknowledged); at least
-		// keep the folded state consistent with what is on disk.
 		s.folder.Restore(prev)
 		s.log.Error("persist events: batch dropped", "count", len(batch), "err", err)
 		return

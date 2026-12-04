@@ -19,13 +19,6 @@ export const KNOWN_COMMANDS: readonly SlashCommand[] = [
 
 const COMMAND_SET = new Set<string>(KNOWN_COMMANDS);
 
-/**
- * Parses a Quick Capture input string like:
- * - "@builder-1 /build add rate limiter middleware"
- * - "/review @reviewer check SQL migrations"
- * - "@opencode investigate flaky websocket test"
- * - "fix pagination offset on /v1/cards" (defaults to @builder-1 and card creation)
- */
 export function parseQuickCapture(
   input: string,
   defaultHandle = '@builder-1',
@@ -69,9 +62,6 @@ export function parseQuickCapture(
   };
 }
 
-/**
- * Finds autocomplete suggestions for the word currently under the caret.
- */
 export function getComposerSuggestions(
   text: string,
   cursorPos: number,

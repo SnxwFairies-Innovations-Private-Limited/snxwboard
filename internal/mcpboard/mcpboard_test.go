@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-// fakeBackend serves fixed state and records what the tools wrote.
 type fakeBackend struct {
 	sessions []Session
 	events   []Event
@@ -45,8 +44,6 @@ func seeded() (*fakeBackend, []Session) {
 	return &fakeBackend{sessions: sessions}, sessions
 }
 
-// serve runs one conversation through the server and returns the decoded
-// responses, keyed by the order they were written.
 func serve(t *testing.T, b Backend, lines ...string) []map[string]any {
 	t.Helper()
 	var out bytes.Buffer
@@ -120,8 +117,6 @@ func TestNotificationsGetNoReply(t *testing.T) {
 	}
 }
 
-// An idle MCP client must not pin the process: a cancelled context (Ctrl-C,
-// SIGTERM) has to return Serve even though no line has arrived.
 func TestServeReturnsWhenContextCancelled(t *testing.T) {
 	b, _ := seeded()
 	in, write := io.Pipe()
@@ -193,7 +188,6 @@ func TestWhatsRunningPutsTheHumanFirst(t *testing.T) {
 	if len(waiting) != 1 || waiting[0].(map[string]any)["id"] != "blocked" {
 		t.Errorf("waitingOnHuman = %v", waiting)
 	}
-	// running is newest-first, so the agent reads the freshest work first
 	running := got["running"].([]any)
 	if len(running) != 2 || running[0].(map[string]any)["id"] != "fresh" {
 		t.Errorf("running = %v", running)
@@ -207,7 +201,6 @@ func TestListSessionsFiltersAndOrders(t *testing.T) {
 	for _, raw := range all["sessions"].([]any) {
 		ids = append(ids, raw.(map[string]any)["id"].(string))
 	}
-	// waiting first, then failed, then running newest-first
 	want := []string{"blocked", "broke", "fresh", "calm"}
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Errorf("order = %v, want %v", ids, want)
@@ -285,9 +278,6 @@ func TestNotifyMeRecordsAttention(t *testing.T) {
 		t.Errorf("a missing message must be an error result")
 	}
 
-	// The schema no longer promises a client-named default, so an agent that
-	// omits the session must get a readable tool error instead of an attention
-	// event on an unnamed session.
 	noSession := serve(t, b, call("14", "notify_me", `{"message":"who am i"}`))[0]
 	if noSession["result"].(map[string]any)["isError"] != true {
 		t.Errorf("a missing session must be an error result, got %v", noSession)

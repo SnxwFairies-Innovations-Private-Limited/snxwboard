@@ -73,7 +73,6 @@ describe('browser security controls', () => {
     ];
 
     try {
-      // Base URL with accidental query/hash must have query/hash stripped.
       const client = new SnxwBoardClient({
         baseUrl: `https://api.example.com/?token=${fakeToken}#frag`,
         token: fakeToken,

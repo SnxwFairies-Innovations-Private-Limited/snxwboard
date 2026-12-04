@@ -85,7 +85,6 @@ export function FleetAndSchedules({
 
   return (
     <section aria-label="Live Fleet and Schedules" className="space-y-8">
-      {/* Live Fleet */}
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -166,7 +165,6 @@ export function FleetAndSchedules({
         )}
       </div>
 
-      {/* Cron-as-Message Schedules */}
       <div className="space-y-4">
         <div className="flex items-center gap-2">
           <CalendarClock className="text-ink-muted h-5 w-5" />

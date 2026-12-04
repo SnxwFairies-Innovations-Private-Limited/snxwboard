@@ -112,7 +112,7 @@ describe("inbox stream", () => {
 
     const stream = await call(app, env, "/v1/inbox/stream?handle=@agent", { token: agent.token });
     expect(stream.status).toBe(200);
-    const stalled = stream.body!.getReader(); // Deliberately never read.
+    const stalled = stream.body!.getReader();
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -210,15 +210,12 @@ describe("inbox stream", () => {
     const bob = await seedIdentity(db, "@bob", "builder");
     const observer = await seedIdentity(db, "@observer", "observer");
 
-    // Observer cannot open another handle's stream.
     const spyStream = await call(app, env, "/v1/inbox/stream?handle=@bob", { token: observer.token });
     expect(spyStream.status).toBe(403);
 
-    // Seed pre-existing messages for both handles before connecting.
     await send(env, owner.token, { from_handle: "@owner", to_handle: "@bob", body: "bob-secret-pre" });
     await send(env, owner.token, { from_handle: "@owner", to_handle: "@alice", body: "alice-pre" });
 
-    // Open concurrent streams for @alice and @bob.
     const aliceRes = await call(app, env, "/v1/inbox/stream?handle=@alice", { token: alice.token });
     const bobRes = await call(app, env, "/v1/inbox/stream?handle=@bob", { token: bob.token });
     expect(aliceRes.status).toBe(200);
@@ -231,8 +228,6 @@ describe("inbox stream", () => {
     expect(bobInit.text).toContain("bob-secret-pre");
     expect(bobInit.text).not.toContain("alice-pre");
 
-    // Send a live message to @bob, then a live sentinel message to @alice.
-    // Once @alice receives its sentinel, @bob's earlier live message must NOT have appeared on @alice's stream.
     await send(env, owner.token, { from_handle: "@owner", to_handle: "@bob", body: "bob-secret-live" });
     await send(env, owner.token, {
       from_handle: "@owner",
@@ -259,13 +254,11 @@ describe("inbox stream", () => {
     expect(bobLive).not.toContain("alice-live");
     expect(aliceLive).toContain("alice-live");
     expect(aliceLive).not.toContain("bob-secret-live");
-    // Newlines in body must stay JSON-escaped, not inject a raw SSE event line.
     expect(aliceLive).not.toContain("\nevent: fake\n");
 
     await closeSse(aliceInit.reader);
     await closeSse(bobInit.reader);
 
-    // Reconnect with Last-Event-ID: 0 must also never include @bob's messages.
     const reconnect = await call(app, env, "/v1/inbox/stream?handle=@alice", {
       token: alice.token,
       headers: { "last-event-id": "0" },
