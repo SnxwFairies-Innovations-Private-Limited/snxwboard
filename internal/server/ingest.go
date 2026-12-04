@@ -267,4 +267,15 @@ func (s *Server) flush(batch []store.Event) {
 	for _, c := range changes {
 		s.publishSession(c.id, c.patch, c.seq)
 	}
+	if s.onFlush != nil {
+		evsCopy := make([]store.Event, len(batch))
+		copy(evsCopy, batch)
+		touched := make([]fold.Session, 0, len(changes))
+		for _, c := range changes {
+			if sess, ok := s.folder.Get(c.id); ok {
+				touched = append(touched, sess)
+			}
+		}
+		s.onFlush(evsCopy, touched)
+	}
 }

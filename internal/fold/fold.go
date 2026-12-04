@@ -19,14 +19,15 @@ const (
 
 // Generic event kinds. Adapters map vendor hooks onto these.
 const (
-	KindSessionStart = "session.start"
-	KindToolStart    = "tool.start"
-	KindToolEnd      = "tool.end"
-	KindPromptSubmit = "prompt.submit"
-	KindAttention    = "attention"
-	KindTurnEnd      = "turn.end"
-	KindSessionEnd   = "session.end"
-	KindError        = "error"
+	KindSessionStart  = "session.start"
+	KindSessionUpdate = "session.update"
+	KindToolStart     = "tool.start"
+	KindToolEnd       = "tool.end"
+	KindPromptSubmit  = "prompt.submit"
+	KindAttention     = "attention"
+	KindTurnEnd       = "turn.end"
+	KindSessionEnd    = "session.end"
+	KindError         = "error"
 )
 
 // Session is the folded state of one agent session.
@@ -138,12 +139,14 @@ func (f *Folder) Apply(ev store.Event) (map[string]any, bool) {
 	setField(p, "cwd", &s.Cwd, field(b, "cwd"))
 	setField(p, "branch", &s.Branch, field(b, "branch"))
 	setField(p, "model", &s.Model, field(b, "model"))
-	if ev.Kind == KindSessionStart {
+	if ev.Kind == KindSessionStart || ev.Kind == KindSessionUpdate {
 		setField(p, "title", &s.Title, field(b, "title"))
 	}
 	switch ev.Kind {
 	case KindSessionStart:
 		setStatus(p, s, StatusRunning)
+	case KindSessionUpdate:
+		// Metadata update only: preserve current status and active tool.
 	case KindToolStart:
 		setField(p, "tool", &s.Tool, field(b, "tool"))
 		s.ToolCalls++
@@ -202,7 +205,7 @@ func (f *Folder) Apply(ev store.Event) (map[string]any, bool) {
 
 func known(kind string) bool {
 	switch kind {
-	case KindSessionStart, KindToolStart, KindToolEnd, KindPromptSubmit,
+	case KindSessionStart, KindSessionUpdate, KindToolStart, KindToolEnd, KindPromptSubmit,
 		KindAttention, KindTurnEnd, KindSessionEnd, KindError:
 		return true
 	}
