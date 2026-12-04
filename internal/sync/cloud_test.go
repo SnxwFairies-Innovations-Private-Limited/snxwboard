@@ -1552,3 +1552,219 @@ func TestCloudBridgeOutboundPermanent400DoesNotLoop(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudBridgeOutbound401RetriesThenSucceeds(t *testing.T) {
+	var (
+		posts     atomic.Int32
+		delivered atomic.Int32
+		return401 atomic.Bool
+		done      = make(chan struct{}, 4)
+	)
+	return401.Store(true)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ops/events":
+			posts.Add(1)
+			if return401.Load() {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			if delivered.Add(1) == 1 {
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+			}
+		case "/v1/inbox/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer ts.Close()
+
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             "fake-cloud-token-401",
+		OpsSecret:         "fake-ops-secret-401",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     15 * time.Millisecond,
+		MaxBatchSize:      10,
+		QueueSize:         16,
+		MaxRetryAttempts:  10,
+		ReconnectInitial:  30 * time.Millisecond,
+		ReconnectMax:      60 * time.Millisecond,
+	}, Options{Logger: discardLogger()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+	defer bridge.Stop()
+
+	bridge.Enqueue([]store.Event{
+		{Seq: 1, TS: 1700000005000, Source: "claude", Session: "s401", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)},
+	}, nil)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if posts.Load() >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := posts.Load(); got < 2 {
+		t.Fatalf("POST /v1/ops/events count for 401 = %d, want >=2 (must retry, not treat as permanent)", got)
+	}
+	if delivered.Load() != 0 {
+		t.Fatalf("event delivered before auth recovered, want retrying state")
+	}
+
+	return401.Store(false)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("event not delivered after 401 recovered (posts=%d)", posts.Load())
+	}
+}
+
+func TestCloudBridgeInboundTruncatedEventDoesNotAdvanceCursor(t *testing.T) {
+	big := strings.Repeat("a", 4<<20+128)
+	sse := "id: 42\n" +
+		"event: message\n" +
+		"data: {\"type\":\"message\",\"text\":\"" + big + "\"}\n\n"
+
+	var (
+		mu      sync.Mutex
+		lastIDs []string
+		conns   atomic.Int32
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/inbox/stream" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		conns.Add(1)
+		mu.Lock()
+		lastIDs = append(lastIDs, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, sse)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             "fake-cloud-token-trunc",
+		OpsSecret:         "fake-ops-secret-trunc",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     time.Hour,
+		ReconnectInitial:  10 * time.Millisecond,
+		ReconnectMax:      20 * time.Millisecond,
+	}, Options{Logger: discardLogger()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if conns.Load() >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bridge.Stop()
+
+	if got := bridge.LastEventID(); got != "" {
+		t.Fatalf("LastEventID = %q, want empty (truncated event must not advance cursor)", got)
+	}
+
+	mu.Lock()
+	ids := append([]string(nil), lastIDs...)
+	mu.Unlock()
+	if len(ids) < 2 {
+		t.Fatalf("expected reconnect after truncated stream, got %d connections", len(ids))
+	}
+	if ids[1] != "" {
+		t.Fatalf("reconnect sent Last-Event-ID=%q, want empty", ids[1])
+	}
+}
+
+func TestCloudBridgeInboundEOFTruncatedEventDoesNotAdvanceCursor(t *testing.T) {
+	// No trailing blank line: connection closes mid-frame.
+	sse := "id: 99\nevent: message\ndata: {\"type\":\"message\",\"text\":\"hel"
+
+	var (
+		mu      sync.Mutex
+		lastIDs []string
+		conns   atomic.Int32
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/inbox/stream" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		conns.Add(1)
+		mu.Lock()
+		lastIDs = append(lastIDs, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, sse)
+	}))
+	defer ts.Close()
+
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             "fake-cloud-token-trunc-eof",
+		OpsSecret:         "fake-ops-secret-trunc-eof",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     time.Hour,
+		ReconnectInitial:  10 * time.Millisecond,
+		ReconnectMax:      20 * time.Millisecond,
+	}, Options{Logger: discardLogger()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if conns.Load() >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bridge.Stop()
+
+	if got := bridge.LastEventID(); got != "" {
+		t.Fatalf("LastEventID = %q, want empty (truncated EOF event must not advance cursor)", got)
+	}
+
+	mu.Lock()
+	ids := append([]string(nil), lastIDs...)
+	mu.Unlock()
+	if len(ids) < 2 {
+		t.Fatalf("expected reconnect after truncated stream, got %d connections", len(ids))
+	}
+	if ids[1] != "" {
+		t.Fatalf("reconnect sent Last-Event-ID=%q, want empty", ids[1])
+	}
+}
