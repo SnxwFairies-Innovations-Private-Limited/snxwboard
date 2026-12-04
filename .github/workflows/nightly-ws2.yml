@@ -12,7 +12,7 @@ concurrency:
 jobs:
   ws2-go-full:
     name: WS2 · Go Race, Cross-Compile, Govulncheck & GoReleaser
-    runs-on: [self-hosted, linux, ws2]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,7 +35,7 @@ jobs:
 
   ws2-web-edge-full:
     name: WS2 · Web, Edge & Contract Full Suite
-    runs-on: [self-hosted, linux, ws2]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
