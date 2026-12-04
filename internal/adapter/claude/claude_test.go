@@ -106,6 +106,67 @@ func TestGitInfo(t *testing.T) {
 	if repo, branch := gitInfo(t.TempDir()); repo != "" || branch != "" {
 		t.Fatalf("no repo got %q %q", repo, branch)
 	}
+
+	// Adversarial paths: traversal, non-worktree gitdir, symlinks, NUL/oversized must fail closed.
+	evilDir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(evilDir, "HEAD"), []byte("ref: refs/heads/pwned\n"), 0o644))
+
+	t.Run("rejects traversal and modules escape", func(t *testing.T) {
+		wtEscape := filepath.Join(t.TempDir(), "wt-escape")
+		must(t, os.MkdirAll(wtEscape, 0o755))
+		rel, err := filepath.Rel(wtEscape, evilDir)
+		must(t, err)
+		for _, target := range []string{
+			"gitdir: " + rel + "\n",
+			"gitdir: " + filepath.Join(root, ".git", "modules", "sub") + "\n",
+			"gitdir: " + filepath.Join(root, ".git", "worktrees", "wt", "..", "..", "other") + "\n",
+			"notgitdir: " + gd + "\n",
+			"gitdir: " + gd + "\nline2\n",
+		} {
+			must(t, os.WriteFile(filepath.Join(wtEscape, ".git"), []byte(target), 0o644))
+			if _, err := resolveWorktreeGitDir([]byte(target), wtEscape); !errors.Is(err, ErrUnsafeGitPath) {
+				t.Fatalf("%q: expected ErrUnsafeGitPath, got %v", target, err)
+			}
+			if _, branch := gitInfo(wtEscape); branch != "" {
+				t.Fatalf("%q: expected empty branch on unsafe gitdir, got %q", target, branch)
+			}
+		}
+	})
+
+	t.Run("rejects oversized .git file", func(t *testing.T) {
+		big := "gitdir: " + gd + "/" + strings.Repeat("a", maxGitMetaBytes+10)
+		wtBig := filepath.Join(t.TempDir(), "wt-big")
+		must(t, os.MkdirAll(wtBig, 0o755))
+		must(t, os.WriteFile(filepath.Join(wtBig, ".git"), []byte(big), 0o644))
+		if _, branch := gitInfo(wtBig); branch != "" {
+			t.Fatalf("expected empty branch on oversized .git, got %q", branch)
+		}
+	})
+
+	t.Run("rejects symlinks on .git, worktrees, target gitdir, and HEAD", func(t *testing.T) {
+		symGit := filepath.Join(t.TempDir(), "sym-git")
+		must(t, os.MkdirAll(symGit, 0o755))
+		must(t, os.Symlink(filepath.Join(root, ".git"), filepath.Join(symGit, ".git")))
+		if _, branch := gitInfo(symGit); branch != "" {
+			t.Fatalf("symlink .git should fail closed, got %q", branch)
+		}
+
+		symWtDir := filepath.Join(root, ".git", "worktrees", "symwt")
+		must(t, os.Symlink(evilDir, symWtDir))
+		wtSym := filepath.Join(t.TempDir(), "wt-sym")
+		must(t, os.MkdirAll(wtSym, 0o755))
+		must(t, os.WriteFile(filepath.Join(wtSym, ".git"), []byte("gitdir: "+symWtDir+"\n"), 0o644))
+		if _, branch := gitInfo(wtSym); branch != "" {
+			t.Fatalf("symlink worktree gitdir should fail closed, got %q", branch)
+		}
+
+		symHeadRepo := filepath.Join(t.TempDir(), "sym-head")
+		must(t, os.MkdirAll(filepath.Join(symHeadRepo, ".git"), 0o755))
+		must(t, os.Symlink(filepath.Join(evilDir, "HEAD"), filepath.Join(symHeadRepo, ".git", "HEAD")))
+		if _, branch := gitInfo(symHeadRepo); branch != "" {
+			t.Fatalf("symlink HEAD should fail closed, got %q", branch)
+		}
+	})
 }
 
 func must(t *testing.T, err error) {

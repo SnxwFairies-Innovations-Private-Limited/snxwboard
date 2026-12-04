@@ -8,11 +8,18 @@ package claude
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
+
+// ErrUnsafeGitPath is returned when a worktree .git file attempts symlink
+// escape, path traversal, or points outside a valid .git/worktrees/<name> dir.
+var ErrUnsafeGitPath = errors.New("claude: unsafe git worktree path")
+
+const maxGitMetaBytes = 4096
 
 // Source is the event source for Claude Code sessions.
 const Source = "claude"
@@ -206,20 +213,54 @@ func clipText(s string) string {
 }
 
 // gitInfo finds the enclosing repository and its branch by reading .git/HEAD,
-// without running git. Worktrees (a .git file) are followed to their gitdir.
+// without running git. All filesystem reads are confined via os.OpenRoot so
+// untrusted cwd inputs and worktree gitdir pointers cannot escape outside the
+// repository or read symlink targets.
 func gitInfo(cwd string) (repo, branch string) {
 	if cwd == "" {
 		return "", ""
 	}
 	dir := filepath.Clean(cwd)
+	if !filepath.IsAbs(dir) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return "", ""
+		}
+		dir = filepath.Clean(abs)
+	}
 	for i := 0; i < 64; i++ {
-		gitPath := filepath.Join(dir, ".git")
-		if fi, err := os.Stat(gitPath); err == nil {
-			gitDir := gitPath
-			if !fi.IsDir() {
-				gitDir = worktreeGitDir(gitPath, dir)
+		dirRoot, err := os.OpenRoot(dir)
+		if err == nil {
+			fi, statErr := dirRoot.Lstat(".git")
+			if statErr == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					_ = dirRoot.Close()
+					return filepath.Base(dir), ""
+				}
+				if fi.IsDir() {
+					gitRoot, openErr := dirRoot.OpenRoot(".git")
+					_ = dirRoot.Close()
+					if openErr != nil {
+						return filepath.Base(dir), ""
+					}
+					b := headBranchFromRoot(gitRoot)
+					_ = gitRoot.Close()
+					return filepath.Base(dir), b
+				}
+				if fi.Mode().IsRegular() {
+					raw, readErr := readLimitedFromRoot(dirRoot, ".git", maxGitMetaBytes)
+					_ = dirRoot.Close()
+					if readErr != nil {
+						return filepath.Base(dir), ""
+					}
+					gitDir, wtErr := resolveWorktreeGitDir(raw, dir)
+					if wtErr != nil {
+						return filepath.Base(dir), ""
+					}
+					return filepath.Base(dir), headBranch(gitDir)
+				}
 			}
-			return filepath.Base(dir), headBranch(gitDir)
+			_ = dirRoot.Close()
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -230,23 +271,108 @@ func gitInfo(cwd string) (repo, branch string) {
 	return "", ""
 }
 
-func worktreeGitDir(gitFile, dir string) string {
-	b, err := os.ReadFile(gitFile)
+func readLimitedFromRoot(root *os.Root, name string, limit int64) ([]byte, error) {
+	f, err := root.Open(name)
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	p := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(b)), "gitdir:"))
-	if p != "" && !filepath.IsAbs(p) {
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, ErrUnsafeGitPath
+	}
+	return b, nil
+}
+
+func resolveWorktreeGitDir(raw []byte, dir string) (string, error) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || strings.ContainsAny(text, "\x00\r\n") {
+		return "", ErrUnsafeGitPath
+	}
+	p, hasPrefix := strings.CutPrefix(text, "gitdir:")
+	if !hasPrefix {
+		return "", ErrUnsafeGitPath
+	}
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", ErrUnsafeGitPath
+	}
+	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)
 	}
-	return p
+	p = filepath.Clean(p)
+
+	wtName := filepath.Base(p)
+	worktreesDir := filepath.Dir(p)
+	dotGitDir := filepath.Dir(worktreesDir)
+	repoRoot := filepath.Dir(dotGitDir)
+	if filepath.Base(worktreesDir) != "worktrees" || filepath.Base(dotGitDir) != ".git" ||
+		wtName == "" || wtName == "." || wtName == ".." ||
+		strings.ContainsAny(wtName, `/\`) || !filepath.IsLocal(wtName) {
+		return "", ErrUnsafeGitPath
+	}
+
+	evalWorktrees, err := filepath.EvalSymlinks(filepath.Join(repoRoot, ".git", "worktrees"))
+	if err != nil {
+		return "", ErrUnsafeGitPath
+	}
+	evalTarget, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", ErrUnsafeGitPath
+	}
+	rel, err := filepath.Rel(evalWorktrees, evalTarget)
+	if err != nil || rel != wtName {
+		return "", ErrUnsafeGitPath
+	}
+
+	rRoot, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return "", ErrUnsafeGitPath
+	}
+	defer func() { _ = rRoot.Close() }()
+	if fi, err := rRoot.Lstat(".git"); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", ErrUnsafeGitPath
+	}
+	gRoot, err := rRoot.OpenRoot(".git")
+	if err != nil {
+		return "", ErrUnsafeGitPath
+	}
+	defer func() { _ = gRoot.Close() }()
+	if fi, err := gRoot.Lstat("worktrees"); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", ErrUnsafeGitPath
+	}
+	wRoot, err := gRoot.OpenRoot("worktrees")
+	if err != nil {
+		return "", ErrUnsafeGitPath
+	}
+	defer func() { _ = wRoot.Close() }()
+	if fi, err := wRoot.Lstat(wtName); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", ErrUnsafeGitPath
+	}
+	return filepath.Join(repoRoot, ".git", "worktrees", wtName), nil
 }
 
 func headBranch(gitDir string) string {
 	if gitDir == "" {
 		return ""
 	}
-	b, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	r, err := os.OpenRoot(gitDir)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = r.Close() }()
+	return headBranchFromRoot(r)
+}
+
+func headBranchFromRoot(r *os.Root) string {
+	fi, err := r.Lstat("HEAD")
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return ""
+	}
+	b, err := readLimitedFromRoot(r, "HEAD", maxGitMetaBytes)
 	if err != nil {
 		return ""
 	}
