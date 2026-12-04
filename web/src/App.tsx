@@ -80,7 +80,6 @@ function loadInitialConfig(): ConnectionConfig {
       };
     }
   } catch {
-    // Ignore storage read errors in restricted environments.
   }
 
   const envApi = (import.meta.env?.VITE_SNXWBOARD_API_URL as string | undefined)?.trim();
@@ -108,7 +107,6 @@ function loadInitialTheme(): ThemeMode {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'light' || saved === 'dark') return saved;
   } catch {
-    // Ignore.
   }
   return 'dark';
 }
@@ -176,7 +174,6 @@ export function App(props: AppProps) {
     }, 3200);
   }, []);
 
-  // Apply theme class to <html>
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -187,11 +184,9 @@ export function App(props: AppProps) {
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
-      // Ignore.
     }
   }, [theme]);
 
-  // Fetch initial data & subscribe to SSE when connected to a live edge backend
   useEffect(() => {
     if (!client) {
       setStreamStatus('demo');
@@ -293,9 +288,7 @@ export function App(props: AppProps) {
               });
             }
           }
-          // Unknown SSE events such as `event: ops` are safely ignored.
         } catch {
-          // Ignore malformed SSE frame payloads.
         }
       },
     });
@@ -337,8 +330,6 @@ export function App(props: AppProps) {
             );
           }
         } else {
-          // Demo mode state update mirroring real edge transitions:
-          // approve -> done (shipped), revise -> todo (ready), revert -> ready.
           setCards((prev) =>
             prev.map((c) => {
               if (c.id !== cardId) return c;
@@ -418,7 +409,6 @@ export function App(props: AppProps) {
     [cards, client, config.ownerHandle, showToast],
   );
 
-  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -646,14 +636,12 @@ export function App(props: AppProps) {
     try {
       localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
     } catch {
-      // Ignore.
     }
     if (newToken !== undefined) {
       setSessionToken(newToken);
       try {
         sessionStorage.setItem(TOKEN_SESSION_KEY, newToken);
       } catch {
-        // Ignore.
       }
     }
     showToast(next.demoMode || !next.apiUrl ? 'Demo Mode active.' : 'Connected to edge API.');
@@ -664,7 +652,6 @@ export function App(props: AppProps) {
     try {
       sessionStorage.removeItem(TOKEN_SESSION_KEY);
     } catch {
-      // Ignore.
     }
     showToast('Session token cleared.');
   };
@@ -693,7 +680,6 @@ export function App(props: AppProps) {
     <div className="altitude-canvas text-ink min-h-screen pb-20 md:pb-10">
       <div className="altitude-horizon w-full" aria-hidden="true" />
 
-      {/* Top instrument header */}
       <header className="surface-header sticky top-0 z-30 border-b backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
@@ -740,7 +726,6 @@ export function App(props: AppProps) {
             </span>
           </div>
 
-          {/* Desktop surface navigation */}
           <nav aria-label="Primary" className="hidden items-center gap-1.5 md:flex">
             {tabs.map((tab) => {
               const Icon = tab.icon;
@@ -776,7 +761,6 @@ export function App(props: AppProps) {
             })}
           </nav>
 
-          {/* Actions */}
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -813,7 +797,6 @@ export function App(props: AppProps) {
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 py-7 sm:px-6">
         {streamStatus === 'auth_error' && (
           <div
@@ -884,7 +867,6 @@ export function App(props: AppProps) {
         )}
       </main>
 
-      {/* Mobile bottom navigation bar */}
       <nav
         aria-label="Mobile Navigation"
         className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t backdrop-blur-md md:hidden"
@@ -915,7 +897,6 @@ export function App(props: AppProps) {
         })}
       </nav>
 
-      {/* Toast */}
       {toast && (
         <div
           role="status"
@@ -925,7 +906,6 @@ export function App(props: AppProps) {
         </div>
       )}
 
-      {/* Modals */}
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}

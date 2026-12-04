@@ -92,7 +92,6 @@ func TestGitInfo(t *testing.T) {
 		t.Fatalf("got %q %q", repo, branch)
 	}
 
-	// A worktree: .git is a file pointing at the real gitdir.
 	wt := filepath.Join(t.TempDir(), "wt")
 	gd := filepath.Join(root, ".git", "worktrees", "wt")
 	must(t, os.MkdirAll(wt, 0o755))
@@ -107,7 +106,6 @@ func TestGitInfo(t *testing.T) {
 		t.Fatalf("no repo got %q %q", repo, branch)
 	}
 
-	// Adversarial paths: traversal, non-worktree gitdir, symlinks, NUL/oversized must fail closed.
 	evilDir := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(evilDir, "HEAD"), []byte("ref: refs/heads/pwned\n"), 0o644))
 

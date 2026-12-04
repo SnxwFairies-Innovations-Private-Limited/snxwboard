@@ -11,7 +11,6 @@ import (
 func TestCodexConfigPath(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 
-	// Explicit --config-dir wins over everything.
 	explicit := filepath.Join(t.TempDir(), "custom-codex")
 	got, err := CodexConfigPath(explicit)
 	if err != nil {
@@ -21,7 +20,6 @@ func TestCodexConfigPath(t *testing.T) {
 		t.Fatalf("CodexConfigPath(explicit) = %q, want %q", got, want)
 	}
 
-	// CODEX_HOME env var is respected when configDir is empty.
 	envDir := filepath.Join(t.TempDir(), "env-codex")
 	t.Setenv("CODEX_HOME", envDir)
 	got, err = CodexConfigPath("")
@@ -79,12 +77,10 @@ approval_policy = "never"
 		t.Fatalf("backup mismatch: err=%v bak=%q", err, string(bak))
 	}
 
-	// Second connect with identical addr/token is a no-op.
 	if changed, err := ConnectCodex(path, "127.0.0.1:7766", "tok1"); err != nil || changed {
 		t.Fatalf("second connect: changed=%v err=%v, want no change", changed, err)
 	}
 
-	// Updating token replaces the section in place without duplicating it.
 	if changed, err := ConnectCodex(path, "127.0.0.1:7766", "tok2"); err != nil || !changed {
 		t.Fatalf("token update: changed=%v err=%v", changed, err)
 	}
@@ -93,12 +89,10 @@ approval_policy = "never"
 	if strings.Contains(got, "tok1") || strings.Count(got, "[mcp_servers.snxwboard]") != 1 {
 		t.Fatalf("stale or duplicate section:\n%s", got)
 	}
-	// Backup still holds original file before snxw ever touched it.
 	if bak, _ := os.ReadFile(path + ".snxw.bak"); string(bak) != existing {
 		t.Fatalf("backup overwritten: %q", string(bak))
 	}
 
-	// Disconnect removes only [mcp_servers.snxwboard].
 	if changed, err := DisconnectCodex(path); err != nil || !changed {
 		t.Fatalf("disconnect: changed=%v err=%v", changed, err)
 	}
@@ -161,14 +155,12 @@ reasoning_effort = "high"
 		if strings.Count(got, "snxwboard") != 1 {
 			t.Fatalf("expected single snxwboard definition, got:\n%s", got)
 		}
-		// Sibling root key must remain before [mcp_servers.snxwboard].
 		idxSibling := strings.Index(got, `reasoning_effort = "high"`)
 		idxSection := strings.Index(got, `[mcp_servers.snxwboard]`)
 		if idxSibling < 0 || idxSection < 0 || idxSibling > idxSection {
 			t.Fatalf("sibling root key misplaced relative to section:\n%s", got)
 		}
 
-		// Idempotent on second connect.
 		if changed, err := ConnectCodex(path, "127.0.0.1:7766", "newtok"); err != nil || changed {
 			t.Fatalf("second connect: changed=%v err=%v, want no-op", changed, err)
 		}
@@ -250,7 +242,6 @@ mcp_servers.snxwboard = { url = "http://127.0.0.1:9999/old" }
 			t.Fatalf("duplicate or stale root inline table:\n%s", got)
 		}
 
-		// Disconnect also removes an existing inline-table entry cleanly.
 		if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
 			t.Fatal(err)
 		}

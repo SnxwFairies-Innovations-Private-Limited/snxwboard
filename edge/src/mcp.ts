@@ -491,7 +491,6 @@ async function dispatch(request: RpcRequest, identity: Identity, env: Env): Prom
   const method = request.method;
 
   if (!hasId(request)) {
-    // JSON-RPC notifications (including notifications/initialized) never reply.
     return { response: null, httpStatus: 202 };
   }
 
@@ -515,8 +514,6 @@ async function dispatch(request: RpcRequest, identity: Identity, env: Env): Prom
     const params = isRecord(request.params) ? request.params : {};
     const name = asString(params.name);
     const args = isRecord(params.arguments) ? params.arguments : {};
-    // Own-property lookup only: `HANDLERS["constructor"]` must not resolve to
-    // Object and hand the whole env (including OPS_INGEST_SECRET) back to the caller.
     const handler = Object.prototype.hasOwnProperty.call(HANDLERS, name)
       ? HANDLERS[name]
       : undefined;
@@ -558,7 +555,6 @@ async function dispatch(request: RpcRequest, identity: Identity, env: Env): Prom
   return rpcError(id, -32601, `Method not found: ${method}`);
 }
 
-/** `POST /mcp` — Streamable HTTP JSON-RPC 2.0. */
 export async function handleMcp(c: Context<AppEnv>, identity: Identity): Promise<Response> {
   if (c.req.method !== "POST") {
     return c.json({ error: { code: "method_not_allowed", message: "POST only" } }, 405);

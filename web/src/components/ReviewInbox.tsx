@@ -40,10 +40,6 @@ export function getVisibleInboxCards(cards: Card[], showOtherStatuses: boolean):
   return [...needsYou, ...other];
 }
 
-/**
- * Pure helper to build a strictly-typed DecisionPayload for POST /v1/cards/:id/decision.
- * Edge requires `standard_title` whenever `promote_to_standard` is true.
- */
 export function buildDecisionPayload(
   action: DecisionAction,
   feedback?: string,
@@ -430,7 +426,6 @@ export function ReviewInbox({
                   )}
                 </div>
 
-                {/* Mobile-first one-tap decision bar */}
                 {awaitingDecision ? (
                   <div
                     className="surface-muted grid grid-cols-3 gap-2.5 border-t p-3 sm:flex sm:items-center sm:justify-end sm:px-6"

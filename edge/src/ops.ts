@@ -64,9 +64,6 @@ function normaliseEvents(parsed: unknown, seed: string): NormalisedEvent[] | nul
         : typeof raw.kind === "string" && raw.kind.trim()
           ? raw.kind.trim().slice(0, 100)
           : "event";
-    // A sender that omits an id gets a deterministic one derived from the
-    // decompressed payload and the event's position, so a replayed request is
-    // idempotent even when it is re-signed with a fresh timestamp.
     const id =
       typeof raw.id === "string" && raw.id.trim()
         ? raw.id.trim().slice(0, 200)
@@ -83,13 +80,6 @@ function normaliseEvents(parsed: unknown, seed: string): NormalisedEvent[] | nul
   return events;
 }
 
-/**
- * `POST /v1/ops/events`
- *
- * Machine-to-machine ingest. Authenticated by an HMAC over
- * `${timestamp}.${rawBody}` so a captured payload cannot be replayed under a
- * fresh timestamp, and a captured request expires after 300 seconds.
- */
 export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
   const secret = c.env.OPS_INGEST_SECRET;
   if (!secret || !secret.trim()) {
@@ -128,9 +118,6 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
     false,
     ["verify"],
   );
-  // Prefer HMAC over `${timestamp}.${rawBody}` so the timestamp is cryptographically
-  // bound to the payload; also accept raw-body HMAC for wire-contract compatibility
-  // while enforcing the 300-second window above and idempotent event ids below.
   const prefixedValid = await crypto.subtle.verify(
     "HMAC",
     key,
@@ -183,8 +170,6 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
     ).bind(event.id, event.type, event.source, JSON.stringify(event.payload), event.receivedAt),
   );
 
-  // Keep each D1 batch modest; a 1 MB body can legitimately contain many small
-  // events, and D1 has a per-batch statement ceiling.
   const results: Array<{
     results?: unknown[];
     meta?: { changes?: number };
@@ -204,8 +189,6 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
     }
   });
 
-  // One hub subrequest for the whole request, not one per event: a 500-event
-  // body would otherwise exhaust the Free plan's subrequest budget.
   if (inserted.length > 0) {
     await broadcast(c.env, "ops", {
       events: inserted.map((event) => ({

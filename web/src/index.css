@@ -8,13 +8,11 @@
 }
 
 :root {
-  /* Owner altitude gradients (180-degree, 4 stops each) */
   --gradient-sunrise: linear-gradient(180deg, #FEE2CE 0%, #FDD2C7 35%, #FCA3A4 70%, #E78DA5 100%);
   --gradient-cloud-line: linear-gradient(180deg, #B7E3FB 0%, #ABE0FD 35%, #B7CAFA 70%, #E4C3EA 100%);
   --gradient-cruising: linear-gradient(180deg, #64C5FC 0%, #59B6FD 35%, #4B9EF4 70%, #3A86EB 100%);
   --gradient-stratosphere: linear-gradient(180deg, #6F96F0 0%, #628DEC 35%, #626ACE 70%, #4854B7 100%);
 
-  /* Light theme — built on Cloud Line and Sunrise */
   --bg-canvas: #F4F8FD;
   --bg-surface: #FFFFFF;
   --bg-surface-muted: #EDF3FC;
@@ -32,7 +30,6 @@
   --btn-revise-fg: #FFFFFF;
   --link-fg: #124DA3;
 
-  /* Four clear signal states */
   --sig-running-fg: #124DA3;
   --sig-running-bg: #E3F2FD;
   --sig-running-dot: #2563EB;
@@ -55,7 +52,6 @@
 }
 
 .dark {
-  /* Dark theme — Stratosphere deepened toward navy */
   --bg-canvas: #0B1026;
   --bg-surface: #121936;
   --bg-surface-muted: #182247;
@@ -115,7 +111,6 @@
   }
 }
 
-/* Altitude atmospheric canvas backdrop */
 .altitude-canvas {
   background-color: var(--bg-canvas);
   background-image:
@@ -130,7 +125,6 @@
     radial-gradient(ellipse 70% 38% at 86% 6%, rgba(72, 84, 183, 0.24), transparent 70%);
 }
 
-/* Signature 3px altitude horizon bar */
 .altitude-horizon {
   height: 3px;
   background-image: linear-gradient(
@@ -154,7 +148,6 @@
   color: #091326;
 }
 
-/* Semantic surfaces */
 .surface-panel {
   background-color: var(--bg-surface);
   border-color: var(--border-subtle);
@@ -192,7 +185,6 @@
   border-color: var(--border-subtle);
 }
 
-/* Text tokens */
 .text-ink {
   color: var(--text-primary);
 }
@@ -211,7 +203,6 @@
   text-underline-offset: 2px;
 }
 
-/* Primary action built on Cruising 180-deg altitude gradient */
 .btn-cruising {
   background-image: var(--gradient-cruising);
   color: var(--btn-primary-fg);
@@ -237,7 +228,6 @@
   color: var(--btn-revise-fg);
 }
 
-/* Signal badges & dots */
 .signal-running {
   color: var(--sig-running-fg);
   background-color: var(--sig-running-bg);
@@ -274,7 +264,6 @@
   background-color: var(--sig-failed-dot);
 }
 
-/* Precision form controls */
 .field-input {
   background-color: var(--bg-surface-muted);
   border-color: var(--border-subtle);
@@ -291,7 +280,6 @@
   outline-offset: 0;
 }
 
-/* Subtle scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -310,7 +298,6 @@
   background: rgba(98, 141, 236, 0.55);
 }
 
-/* Diff line highlighting */
 .diff-add {
   background-color: var(--sig-shipped-bg);
   color: var(--sig-shipped-fg);

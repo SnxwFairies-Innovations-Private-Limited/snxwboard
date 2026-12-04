@@ -11,7 +11,6 @@ function compile(cron: string): Cron {
   return new Cron(trimmed, { timezone: "UTC", paused: true });
 }
 
-/** Parses a five-field cron expression and returns the next UTC instant. */
 export function nextRun(cron: string, from: Date): string {
   const job = compile(cron);
   try {
@@ -34,12 +33,6 @@ export function isValidCron(cron: string): boolean {
 
 export const MAX_DUE_PER_TICK = 20;
 
-/**
- * Cloudflare Cron entrypoint. Every enabled schedule whose `next_run_at` has
- * passed becomes one `unread` message, exactly once: the UPDATE is guarded on
- * the same `next_run_at` that was selected, and the INSERT is guarded on the
- * row that UPDATE just wrote.
- */
 export async function runDueSchedules(env: Env, now = new Date()): Promise<{ fired: number }> {
   const nowStr = now.toISOString();
   const due = await env.DB.prepare(
@@ -55,8 +48,6 @@ export async function runDueSchedules(env: Env, now = new Date()): Promise<{ fir
   for (const schedule of due.results ?? []) {
     let next: string;
     try {
-      // +1s keeps the next occurrence strictly after this tick even when the
-      // cron fires on the exact minute boundary.
       next = nextRun(schedule.cron, new Date(now.getTime() + 1000));
     } catch {
       await env.DB.batch([

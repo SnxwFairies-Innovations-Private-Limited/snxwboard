@@ -12,14 +12,8 @@ const (
 	historyMax     = 1000
 )
 
-// handleHistory serves one session's events for the detail view:
-// ?session=ID&after=SEQ (newer, oldest first) or &before=SEQ (older, newest
-// first), at most limit.
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	// No session means the whole feed: the newest `limit` events across every
-	// session, returned oldest first (QueryRecent reverses the rows). This is
-	// what the MCP search_feed tool reads (2026-11-16).
 	session := q.Get("session")
 	after, err1 := optInt(q.Get("after"))
 	before, err2 := optInt(q.Get("before"))
@@ -43,8 +37,6 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		err error
 	)
 	if session == "" {
-		// No session: the newest events across every session, which is what a
-		// feed search wants (MCP search_feed, 2026-11-16).
 		evs, err = s.st.QueryRecent(r.Context(), limit)
 	} else {
 		evs, err = s.st.QuerySession(r.Context(), session, after, before, limit)

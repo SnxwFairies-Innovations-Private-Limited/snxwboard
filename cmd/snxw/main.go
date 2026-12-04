@@ -1,4 +1,3 @@
-// Command snxw is the snxwboard daemon and CLI.
 package main
 
 import (
@@ -26,8 +25,6 @@ import (
 	cloudsync "github.com/snxwfairies/snxwboard/internal/sync"
 )
 
-// version is set at release time with -ldflags "-X main.version=v1.2.3".
-// `go install ...@v1.2.3` leaves it empty, so the module version is used.
 var version = ""
 
 func init() {
@@ -207,7 +204,6 @@ func runStatus() error {
 	return nil
 }
 
-// runEmit posts one event; the optional argument is the event body.
 func runEmit(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: snxw emit <kind> [json]")

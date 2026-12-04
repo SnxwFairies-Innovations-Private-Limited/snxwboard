@@ -21,10 +21,6 @@ function normalizeOrigin(raw: string): string | null {
   }
 }
 
-/**
- * Parses a comma-separated list of explicit origins.
- * Wildcards, credentials, paths, queries, and non-http(s) schemes are rejected.
- */
 export function parseAllowedOrigins(raw: string | undefined): Set<string> {
   const allowed = new Set<string>();
   if (!raw) return allowed;
@@ -53,14 +49,6 @@ function nextVaryValue(current: string | null): string | null {
   return `${current}, Origin`;
 }
 
-/**
- * Strict allowlist CORS middleware:
- * - Only emits CORS headers when Origin matches an explicit entry in CORS_ALLOWED_ORIGINS.
- * - Never emits wildcard `*` with credentials.
- * - Handles OPTIONS preflight before authentication.
- * - Adds Vary: Origin when CORS headers are emitted.
- * - Emits no CORS headers at all for origins not on the allowlist.
- */
 export const corsMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   const origin = c.req.header("origin");
   const allowedOrigin = matchAllowedOrigin(origin, c.env.CORS_ALLOWED_ORIGINS);
@@ -85,9 +73,6 @@ export const corsMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
 
   if (allowedOrigin) {
-    // Use Hono's c.header() instead of mutating c.res.headers directly.
-    // In Cloudflare Workers, responses from Durable Objects or fetch() have
-    // immutable headers; c.header() rebuilds c.res without buffering its body.
     c.header("access-control-allow-origin", allowedOrigin);
     c.header("access-control-allow-credentials", "true");
     const vary = nextVaryValue(c.res.headers.get("vary"));

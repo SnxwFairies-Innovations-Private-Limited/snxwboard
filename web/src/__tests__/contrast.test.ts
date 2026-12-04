@@ -55,7 +55,6 @@ function assertThemeContrast(name: string, tokens: ThemeTokens) {
     }
   }
 
-  // Primary Cruising gradient buttons must pass AA on every gradient stop.
   for (const stop of ALTITUDE_GRADIENTS.cruising) {
     const ratio = contrastRatio(tokens.primaryButtonFg, stop);
     expect(
@@ -64,7 +63,6 @@ function assertThemeContrast(name: string, tokens: ThemeTokens) {
     ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL_TEXT);
   }
 
-  // Secondary, Approve, and Revise solid action controls.
   expect(contrastRatio(tokens.secondaryButtonFg, tokens.secondaryButtonBg)).toBeGreaterThanOrEqual(
     WCAG_AA_NORMAL_TEXT,
   );
@@ -75,7 +73,6 @@ function assertThemeContrast(name: string, tokens: ThemeTokens) {
     WCAG_AA_NORMAL_TEXT,
   );
 
-  // All four state signal tokens must pass AA on both their own badge background and main surface.
   for (const [signalName, sig] of Object.entries(tokens.signals)) {
     const onOwnBg = contrastRatio(sig.fg, sig.bg);
     expect(
@@ -102,7 +99,6 @@ describe('altitude palette and WCAG AA contrast tokens', () => {
   it('passes WCAG AA (>= 4.5:1) for all text, controls, and signals in light theme', () => {
     assertThemeContrast('light', THEME_TOKENS.light);
 
-    // Cloud Line brand mark text contrast across all four stops.
     for (const stop of ALTITUDE_GRADIENTS.cloudLine) {
       expect(contrastRatio(THEME_TOKENS.light.primaryButtonFg, stop)).toBeGreaterThanOrEqual(
         WCAG_AA_NORMAL_TEXT,

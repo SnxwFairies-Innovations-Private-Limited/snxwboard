@@ -120,7 +120,6 @@ describe("auth", () => {
     expect(constantTimeEqual(hash, hash.slice(0, 32))).toBe(false);
     expect(constantTimeEqual("", "")).toBe(true);
 
-    // Stored record holds only the SHA-256 hash, never the plaintext token.
     const stored = db.one<{ token_hash: string }>(
       "SELECT token_hash FROM identities WHERE handle = ?",
       "@agent",
@@ -195,14 +194,12 @@ describe("auth", () => {
       email: "Owner@Example.com",
     };
 
-    // Valid RS256 JWT authenticates and maps email case-insensitively.
     const validJwt = await signJwt({ alg: "RS256", kid: "kid-primary" }, validClaims, primary.privateKey);
     const ok = await call(app, configuredEnv, "/v1/cards", {
       headers: { "cf-access-jwt-assertion": validJwt },
     });
     expect(ok.status).toBe(200);
 
-    // Fails closed when partially configured or plaintext HTTP or URL with credentials.
     for (const badEnv of [
       { ...env, CF_ACCESS_TEAM_DOMAIN: "https://team.example.com", CF_ACCESS_AUD: undefined },
       { ...env, CF_ACCESS_TEAM_DOMAIN: undefined, CF_ACCESS_AUD: "aud-tag-example" },
@@ -215,19 +212,16 @@ describe("auth", () => {
       expect(res.status).toBe(401);
     }
 
-    // Wrong signature (signed by another key with matching kid).
     const badSig = await signJwt({ alg: "RS256", kid: "kid-primary" }, validClaims, wrongKey.privateKey);
     expect(
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": badSig } })).status,
     ).toBe(401);
 
-    // Wrong alg.
     const badAlg = await signJwt({ alg: "HS256", kid: "kid-primary" }, validClaims, primary.privateKey);
     expect(
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": badAlg } })).status,
     ).toBe(401);
 
-    // Wrong iss.
     const badIss = await signJwt(
       { alg: "RS256", kid: "kid-primary" },
       { ...validClaims, iss: "https://evil.example.com" },
@@ -237,7 +231,6 @@ describe("auth", () => {
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": badIss } })).status,
     ).toBe(401);
 
-    // Wrong aud.
     const badAud = await signJwt(
       { alg: "RS256", kid: "kid-primary" },
       { ...validClaims, aud: ["other-aud"] },
@@ -247,7 +240,6 @@ describe("auth", () => {
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": badAud } })).status,
     ).toBe(401);
 
-    // Expired exp (beyond clock skew).
     const expired = await signJwt(
       { alg: "RS256", kid: "kid-primary" },
       { ...validClaims, exp: now - 60 },
@@ -257,7 +249,6 @@ describe("auth", () => {
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": expired } })).status,
     ).toBe(401);
 
-    // Future nbf (beyond clock skew).
     const futureNbf = await signJwt(
       { alg: "RS256", kid: "kid-primary" },
       { ...validClaims, nbf: now + 120 },
@@ -267,7 +258,6 @@ describe("auth", () => {
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": futureNbf } })).status,
     ).toBe(401);
 
-    // Non-number nbf must fail closed (401), never bypass nbf check.
     const stringNbf = await signJwt(
       { alg: "RS256", kid: "kid-primary" },
       { ...validClaims, nbf: String(now + 9999) },
@@ -277,7 +267,6 @@ describe("auth", () => {
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": stringNbf } })).status,
     ).toBe(401);
 
-    // Malformed JSON null header/payload and non-string iss must return 401, NOT 500.
     const nullJwt = `${base64UrlEncode("null")}.${base64UrlEncode("null")}.${base64UrlEncode("sig")}`;
     expect(
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": nullJwt } })).status,
@@ -292,7 +281,6 @@ describe("auth", () => {
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": numericIss } })).status,
     ).toBe(401);
 
-    // Valid JWT for an email not registered in identities returns 401.
     const unknownEmail = await signJwt(
       { alg: "RS256", kid: "kid-primary" },
       { ...validClaims, email: "stranger@example.com" },
@@ -302,7 +290,6 @@ describe("auth", () => {
       (await call(app, configuredEnv, "/v1/cards", { headers: { "cf-access-jwt-assertion": unknownEmail } })).status,
     ).toBe(401);
 
-    // Key rotation: when JWKS rotates to a new kid, verification refreshes and succeeds.
     activeKeys = [rotated.publicJwk];
     const rotatedJwt = await signJwt({ alg: "RS256", kid: "kid-rotated" }, validClaims, rotated.privateKey);
     const rotatedRes = await call(app, configuredEnv, "/v1/cards", {

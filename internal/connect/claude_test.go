@@ -54,7 +54,6 @@ func TestConnectClaudeMergesAndIsIdempotent(t *testing.T) {
 	if len(pre) != 2 {
 		t.Fatalf("PreToolUse groups = %d, want user's guard + snxw", len(pre))
 	}
-	// Windows has no Unix permission bits.
 	if fi, _ := os.Stat(path); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %o, want 600 (file holds the token)", fi.Mode().Perm())
 	}
@@ -66,7 +65,6 @@ func TestConnectClaudeMergesAndIsIdempotent(t *testing.T) {
 		t.Fatalf("second connect: changed=%v err=%v, want no change", changed, err)
 	}
 
-	// A new token replaces the old hook instead of adding a second one.
 	if _, err := ConnectClaude(path, "127.0.0.1:7766", "tok2"); err != nil {
 		t.Fatal(err)
 	}
@@ -133,8 +131,6 @@ func must(b []byte, err error) []byte {
 	return b
 }
 
-// A file that never had snxw hooks must come out of disconnect byte-for-byte
-// unchanged, with no backup and its mode kept.
 func TestDisconnectLeavesUnrelatedFileAlone(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	orig := "{\n    \"zeta\": 1,\n    \"alpha\": {\"n\": 12345678901234567890},\n    \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"x\"}]}]}\n}\n"
@@ -184,7 +180,6 @@ func TestNullSettingsFile(t *testing.T) {
 	}
 }
 
-// The backup is the file before snxw ever touched it, not the previous run.
 func TestBackupKeepsTheOriginal(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	orig := `{"model":"x"}`
@@ -199,7 +194,6 @@ func TestBackupKeepsTheOriginal(t *testing.T) {
 func TestClaudeSettingsPathMultiProfile(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 
-	// Default with no overrides must remain ~/.claude/settings.json.
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +206,6 @@ func TestClaudeSettingsPathMultiProfile(t *testing.T) {
 		t.Fatalf("default path = %q, want %q", gotDefault, want)
 	}
 
-	// CLAUDE_CONFIG_DIR overrides default.
 	envDir := filepath.Join(t.TempDir(), "claude-work")
 	t.Setenv("CLAUDE_CONFIG_DIR", envDir)
 	gotEnv, err := ClaudeSettingsPath("")
@@ -223,7 +216,6 @@ func TestClaudeSettingsPathMultiProfile(t *testing.T) {
 		t.Fatalf("env path = %q, want %q", gotEnv, want)
 	}
 
-	// Explicit --config-dir overrides CLAUDE_CONFIG_DIR.
 	flagDir := filepath.Join(t.TempDir(), "claude-personal")
 	gotFlag, err := ClaudeSettingsPathWithConfigDir("", flagDir)
 	if err != nil {
@@ -233,7 +225,6 @@ func TestClaudeSettingsPathMultiProfile(t *testing.T) {
 		t.Fatalf("flag path = %q, want %q", gotFlag, want)
 	}
 
-	// --project still takes precedence over --config-dir and CLAUDE_CONFIG_DIR.
 	projDir := filepath.Join(t.TempDir(), "my-project")
 	gotProj, err := ClaudeSettingsPathWithConfigDir(projDir, flagDir)
 	if err != nil {
@@ -243,7 +234,6 @@ func TestClaudeSettingsPathMultiProfile(t *testing.T) {
 		t.Fatalf("project path = %q, want %q", gotProj, want)
 	}
 
-	// Three independent Claude Code profiles connect and disconnect without clobbering each other.
 	base := t.TempDir()
 	profiles := []string{
 		filepath.Join(base, "profile-a"),
@@ -266,7 +256,6 @@ func TestClaudeSettingsPathMultiProfile(t *testing.T) {
 			t.Fatalf("profile %d connect: changed=%v err=%v", i+1, changed, err)
 		}
 	}
-	// Disconnect profile 2; profiles 1 and 3 keep their hooks intact.
 	p2, _ := ClaudeSettingsPathWithConfigDir("", profiles[1])
 	if changed, err := DisconnectClaude(p2); err != nil || !changed {
 		t.Fatalf("disconnect profile 2: changed=%v err=%v", changed, err)

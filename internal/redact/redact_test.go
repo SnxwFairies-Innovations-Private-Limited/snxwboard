@@ -89,8 +89,6 @@ func TestRedactReviewCases(t *testing.T) {
 	}
 }
 
-// Cases from the pre-merge review: real secrets that slipped through, and
-// ordinary text that was wrongly redacted.
 func TestRedactReviewProbes(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{"path with -sk- inside", `{"cwd":"/home/u/projects/task-management-service-api"}`, ``},
@@ -112,7 +110,7 @@ func TestRedactReviewProbes(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			want := c.want
 			if want == "" {
-				want = c.in // unchanged
+				want = c.in
 			}
 			if got := string(Redact(json.RawMessage(c.in))); got != want {
 				t.Fatalf("\n got  %s\n want %s", got, want)

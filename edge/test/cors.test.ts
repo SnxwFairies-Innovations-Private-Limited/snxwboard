@@ -30,7 +30,6 @@ describe("cors", () => {
     expect(res.headers.get("access-control-allow-credentials")).toBe("true");
     expect(res.headers.get("vary")).toContain("Origin");
 
-    // Also applies to Durable Object responses (presence + SSE stream) and 401 responses.
     const presenceRes = await call(app, env, "/v1/presence", {
       token: owner.token,
       headers: { origin: "http://localhost:5173" },
@@ -76,7 +75,6 @@ describe("cors", () => {
     expect(health.status).toBe(200);
     expect(corsHeaderNames(health)).toEqual([]);
 
-    // Prefix / subdomain tricks must not match.
     const subdomainTrick = await call(app, env, "/v1/cards", {
       token: owner.token,
       headers: { origin: "https://board.example.com.evil.example" },
@@ -126,7 +124,6 @@ describe("cors", () => {
     const { env, db } = createTestContext();
     const owner = await seedIdentity(db, "@owner", "owner");
 
-    // Wildcard in config must never produce Access-Control-Allow-Origin: *
     env.CORS_ALLOWED_ORIGINS = "*";
     const wildcardRes = await call(app, env, "/v1/cards", {
       token: owner.token,
@@ -135,7 +132,6 @@ describe("cors", () => {
     expect(wildcardRes.status).toBe(200);
     expect(corsHeaderNames(wildcardRes)).toEqual([]);
 
-    // Unset allowlist emits no CORS headers
     env.CORS_ALLOWED_ORIGINS = undefined;
     const unsetRes = await call(app, env, "/v1/cards", {
       token: owner.token,
@@ -196,7 +192,6 @@ describe("cors", () => {
     expect(jsonRes.headers.get("vary")).toContain("Origin");
     expect(await jsonRes.json()).toEqual({ ok: true });
 
-    // Streaming response with immutable headers must pass through without buffering.
     const streamRes = await call(isolated, env, "/immutable-stream", {
       headers: { origin: "https://board.example.com" },
     });
@@ -227,7 +222,6 @@ describe("cors", () => {
     expect(allowedStream.headers.get("access-control-allow-credentials")).toBe("true");
     expect(allowedStream.headers.get("vary")).toContain("Origin");
 
-    // Verify stream delivers initial keepalive and subsequent live message without buffering.
     const initial = await readSse(allowedStream, (text) => text.includes(":ok\n\n"));
     const postRes = await call(app, env, "/v1/messages", {
       method: "POST",

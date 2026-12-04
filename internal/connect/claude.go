@@ -1,5 +1,3 @@
-// Package connect wires coding agents to the local snxw daemon by editing their
-// own config files. Every edit is idempotent and reversible.
 package connect
 
 import (
@@ -15,22 +13,12 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/adapter/claude"
 )
 
-// hookPath marks a hook as ours: any http hook whose URL ends with it.
 const hookPath = "/v1/hooks/claude"
 
-// ClaudeSettingsPath returns ~/.claude/settings.json (or
-// $CLAUDE_CONFIG_DIR/settings.json when CLAUDE_CONFIG_DIR is set), or
-// <dir>/.claude/settings.local.json for a single project.
 func ClaudeSettingsPath(projectDir string) (string, error) {
 	return ClaudeSettingsPathWithConfigDir(projectDir, "")
 }
 
-// ClaudeSettingsPathWithConfigDir resolves the Claude Code settings path,
-// respecting precedence:
-//  1. projectDir -> <projectDir>/.claude/settings.local.json
-//  2. configDir (--config-dir flag) -> <configDir>/settings.json
-//  3. CLAUDE_CONFIG_DIR env var -> <CLAUDE_CONFIG_DIR>/settings.json
-//  4. default -> ~/.claude/settings.json (byte-identical when no override is set)
 func ClaudeSettingsPathWithConfigDir(projectDir, configDir string) (string, error) {
 	if projectDir != "" {
 		return filepath.Join(projectDir, ".claude", "settings.local.json"), nil
@@ -48,9 +36,6 @@ func ClaudeSettingsPathWithConfigDir(projectDir, configDir string) (string, erro
 	return filepath.Join(home, ".claude", "settings.json"), nil
 }
 
-// ConnectClaude adds one http hook per event to the settings file at path,
-// replacing any earlier snxw hook so a re-run refreshes the address and token.
-// It returns true when the file changed.
 func ConnectClaude(path, addr, token string) (bool, error) {
 	return editClaude(path, func(hooks map[string]any) {
 		for _, event := range claude.Events {
@@ -68,7 +53,6 @@ func ConnectClaude(path, addr, token string) (bool, error) {
 	})
 }
 
-// DisconnectClaude removes every snxw hook from the settings file at path.
 func DisconnectClaude(path string) (bool, error) {
 	return editClaude(path, func(hooks map[string]any) {
 		for event, v := range hooks {
@@ -83,7 +67,6 @@ func DisconnectClaude(path string) (bool, error) {
 }
 
 func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
-	// Settings are often a symlink into a dotfiles repo: edit the target.
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
 	}
@@ -95,7 +78,7 @@ func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	original, _ := decodeSettings(path, before) // untouched copy to compare against
+	original, _ := decodeSettings(path, before)
 	hooks, _ := settings["hooks"].(map[string]any)
 	if hooks == nil {
 		hooks = map[string]any{}
@@ -107,8 +90,6 @@ func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
 		settings["hooks"] = hooks
 	}
 
-	// Compare meaning, not bytes: re-encoding reorders keys, so a byte compare
-	// would rewrite a file that needs no change.
 	if reflect.DeepEqual(original, settings) {
 		return false, nil
 	}
@@ -123,15 +104,11 @@ func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
-	// Keep the file as it was before snxw ever touched it: write the backup
-	// once, never over an earlier one.
 	if _, err := os.Stat(path + ".snxw.bak"); len(before) > 0 && errors.Is(err, os.ErrNotExist) {
 		if err := os.WriteFile(path+".snxw.bak", before, 0o600); err != nil {
 			return false, fmt.Errorf("write backup: %w", err)
 		}
 	}
-	// The file now holds the daemon token: keep it private, and replace it
-	// atomically so Claude Code never reads a half-written file.
 	tmp := path + ".snxw.tmp"
 	if err := os.WriteFile(tmp, after, 0o600); err != nil {
 		return false, fmt.Errorf("write %s: %w", tmp, err)
@@ -143,7 +120,6 @@ func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
 	return true, nil
 }
 
-// decodeSettings parses a settings file, keeping numbers exact.
 func decodeSettings(path string, data []byte) (map[string]any, error) {
 	settings := map[string]any{}
 	if len(bytes.TrimSpace(data)) == 0 {
@@ -154,14 +130,12 @@ func decodeSettings(path string, data []byte) (map[string]any, error) {
 	if err := dec.Decode(&settings); err != nil {
 		return nil, fmt.Errorf("%s is not valid JSON, not touching it: %w", path, err)
 	}
-	if settings == nil { // the file holds `null`
+	if settings == nil {
 		settings = map[string]any{}
 	}
 	return settings, nil
 }
 
-// withoutOurs returns the matcher groups of one event with snxw hooks removed;
-// groups left with no hooks are dropped.
 func withoutOurs(v any) []any {
 	groups, _ := v.([]any)
 	out := make([]any, 0, len(groups)+1)

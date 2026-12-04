@@ -11,7 +11,6 @@ export function newId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
 }
 
-/** Normalises a handle to the canonical `@name` form. Returns null when invalid. */
 export function normalizeHandle(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -56,7 +55,6 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
-/** Reads a stream with a hard byte cap, so a chunked or lying body cannot over-allocate. */
 export async function readStreamCapped(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
@@ -79,7 +77,6 @@ export async function readStreamCapped(
     try {
       reader.releaseLock();
     } catch {
-      // Already released by cancel().
     }
   }
   const out = new Uint8Array(new ArrayBuffer(total));
@@ -91,7 +88,6 @@ export async function readStreamCapped(
   return out;
 }
 
-/** Reads a request body with a Content-Length pre-check and a streaming cap. */
 export async function readCappedBody(
   request: Request,
   maxBytes: number,
@@ -102,7 +98,6 @@ export async function readCappedBody(
   return readStreamCapped(request.body, maxBytes);
 }
 
-/** Reads a JSON object body, rejecting anything that is not an object or is oversized. */
 export async function readJsonObject(
   c: Context<AppEnv>,
   maxBytes = 256 * 1024,
@@ -146,7 +141,6 @@ export function normalizeTags(value: unknown): string[] {
     .slice(0, 32);
 }
 
-/** Escapes SQLite LIKE wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'`. */
 export function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }

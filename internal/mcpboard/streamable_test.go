@@ -36,7 +36,6 @@ func TestStreamableHTTPInitializeAndTools(t *testing.T) {
 	ts := httptest.NewServer(New(b))
 	defer ts.Close()
 
-	// initialize
 	resp := postMCP(t, ts.URL, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -51,7 +50,6 @@ func TestStreamableHTTPInitializeAndTools(t *testing.T) {
 		t.Errorf("protocolVersion = %v", result["protocolVersion"])
 	}
 
-	// notification returns 202 Accepted with empty body and protocol header
 	nResp := postMCP(t, ts.URL, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	defer nResp.Body.Close()
 	if nResp.StatusCode != http.StatusAccepted {
@@ -64,7 +62,6 @@ func TestStreamableHTTPInitializeAndTools(t *testing.T) {
 		t.Fatalf("notification body = %q, want empty", raw)
 	}
 
-	// tools/list returns all 6 tools
 	lResp := postMCP(t, ts.URL, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	defer lResp.Body.Close()
 	if lResp.StatusCode != http.StatusOK {
@@ -76,7 +73,6 @@ func TestStreamableHTTPInitializeAndTools(t *testing.T) {
 		t.Fatalf("tools count = %d, want 6", len(toolsList))
 	}
 
-	// tools/call whats_running
 	wResp := postMCP(t, ts.URL, call("3", "whats_running", `{}`))
 	defer wResp.Body.Close()
 	got := toolJSON(t, decodeBodyMap(t, wResp.Body))
@@ -84,7 +80,6 @@ func TestStreamableHTTPInitializeAndTools(t *testing.T) {
 		t.Errorf("whats_running total = %v, want 4", got["total"])
 	}
 
-	// tools/call search_feed
 	sResp := postMCP(t, ts.URL, call("4", "search_feed", `{"query":"go test"}`))
 	defer sResp.Body.Close()
 	found := toolJSON(t, decodeBodyMap(t, sResp.Body))
@@ -92,7 +87,6 @@ func TestStreamableHTTPInitializeAndTools(t *testing.T) {
 		t.Errorf("search_feed count = %v, want 1", found["count"])
 	}
 
-	// tools/call snxw_ingest
 	iResp := postMCP(t, ts.URL, call("5", "snxw_ingest", `{"kind":"tool.start","session":"calm","body":{"tool":"Read"}}`))
 	defer iResp.Body.Close()
 	ing := toolJSON(t, decodeBodyMap(t, iResp.Body))
@@ -109,7 +103,6 @@ func TestStreamableHTTPBatchAndErrors(t *testing.T) {
 	ts := httptest.NewServer(New(b))
 	defer ts.Close()
 
-	// Non-POST rejected with 405
 	gResp, err := http.Get(ts.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -122,21 +115,18 @@ func TestStreamableHTTPBatchAndErrors(t *testing.T) {
 		t.Fatalf("Allow = %q, want POST", allow)
 	}
 
-	// Empty body returns 400
 	emptyResp := postMCP(t, ts.URL, "   ")
 	defer emptyResp.Body.Close()
 	if emptyResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("empty body status = %d, want 400", emptyResp.StatusCode)
 	}
 
-	// Empty batch returns 400
 	emptyBatchResp := postMCP(t, ts.URL, `[]`)
 	defer emptyBatchResp.Body.Close()
 	if emptyBatchResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("empty batch status = %d, want 400", emptyBatchResp.StatusCode)
 	}
 
-	// Invalid JSON returns 400 with JSON-RPC parse error
 	badResp := postMCP(t, ts.URL, `{not json`)
 	defer badResp.Body.Close()
 	if badResp.StatusCode != http.StatusBadRequest {
@@ -147,7 +137,6 @@ func TestStreamableHTTPBatchAndErrors(t *testing.T) {
 		t.Errorf("error code = %v, want %d", badMap["error"], codeParse)
 	}
 
-	// Batch with 1 request + 1 notification returns array of length 1
 	batchPayload := `[{"jsonrpc":"2.0","id":10,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"}]`
 	bResp := postMCP(t, ts.URL, batchPayload)
 	defer bResp.Body.Close()
@@ -165,7 +154,6 @@ func TestStreamableHTTPBatchAndErrors(t *testing.T) {
 		t.Fatalf("batchOut = %v, want 1 response for id 10", batchOut)
 	}
 
-	// Batch containing only notifications returns 202 Accepted with empty body
 	notifBatch := postMCP(t, ts.URL, `[{"jsonrpc":"2.0","method":"notifications/initialized"}]`)
 	defer notifBatch.Body.Close()
 	if notifBatch.StatusCode != http.StatusAccepted {

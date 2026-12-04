@@ -24,7 +24,6 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// newTestServer starts a server with its writer running.
 func newTestServer(t *testing.T, capacity int) (*Server, *store.Store) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "events.db"))
@@ -184,7 +183,6 @@ func TestLoopbackDNSRebindingProtection(t *testing.T) {
 		})
 	}
 
-	// Agent hook route still works on loopback and still rejects rebinding hosts.
 	t.Run("claude hook allowed on loopback", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7766/v1/hooks/claude", strings.NewReader(`{"session_id":"lb-1","hook_event_name":"Stop"}`))
 		req.Header.Set("Authorization", "Bearer "+testToken)
@@ -207,7 +205,6 @@ func TestLoopbackDNSRebindingProtection(t *testing.T) {
 		}
 	})
 
-	// Opt-in remote mode allows non-loopback Host and Origin headers.
 	t.Run("allow remote mode permits non-loopback host and origin", func(t *testing.T) {
 		t.Setenv("SNXW_ALLOW_REMOTE", "1")
 		req := httptest.NewRequest(http.MethodGet, "http://board.example.com:7766/healthz", nil)
@@ -312,8 +309,6 @@ func TestIngestValidation(t *testing.T) {
 }
 
 func TestIngestBufferFull(t *testing.T) {
-	// No writer is started, so with a capacity of 1 the second event cannot be
-	// accepted and the handler must answer 503 instead of blocking.
 	st, err := store.Open(filepath.Join(t.TempDir(), "events.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -330,8 +325,6 @@ func TestIngestBufferFull(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
-	// All-or-nothing: a rejected batch must leave nothing queued, so a retry
-	// cannot duplicate events.
 	if n := len(s.ingest); n != 0 {
 		t.Fatalf("queued after 503 = %d, want 0", n)
 	}
@@ -356,8 +349,6 @@ func TestShutdownDrainsQueuedEvents(t *testing.T) {
 		t.Fatalf("post status = %d", rec.Code)
 	}
 
-	// Shutdown must persist everything already accepted, not just what the
-	// writer happened to batch.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := s.Shutdown(ctx); err != nil {
@@ -402,7 +393,6 @@ func TestShutdownEndsStream(t *testing.T) {
 	}
 }
 
-// sseMsg is one parsed SSE message.
 type sseMsg struct {
 	id    string
 	event string
@@ -466,8 +456,6 @@ func (m sseMsg) asEvent(t *testing.T) store.Event {
 	return ev
 }
 
-// openStream connects to /v1/stream and returns the response; the caller must
-// close the body and cancel the request.
 func openStream(t *testing.T, url, token string, header http.Header) *http.Response {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -501,7 +489,6 @@ func openStream(t *testing.T, url, token string, header http.Header) *http.Respo
 func TestStreamLive(t *testing.T) {
 	s, _ := newTestServer(t, 0)
 	ts := httptest.NewServer(s.Handler())
-	// Cleanups run LIFO: openStream closes the body before ts.Close waits.
 	t.Cleanup(ts.Close)
 
 	resp := openStream(t, ts.URL+"/v1/stream", testToken, nil)
@@ -566,8 +553,6 @@ func TestStreamResume(t *testing.T) {
 				}
 			}
 
-			// Across the replay/live boundary the client must see each seq
-			// once, in order.
 			post(s.Handler(), testToken, `{"source":"cli","kind":"e6"}`)
 			msg := reader.next(t)
 			if msg.id != "6" {

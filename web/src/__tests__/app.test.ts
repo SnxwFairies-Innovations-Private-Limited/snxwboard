@@ -458,7 +458,6 @@ describe('Review Inbox decision & promote_to_standard payload', () => {
       standard_title: 'Checkpoint SQLite WAL prior to backups',
     });
 
-    // Auto-derives standard_title from feedback when user promotes without explicit title
     const autoTitled = buildDecisionPayload('revise', 'Keep migrations idempotent.', true, '');
     expect(autoTitled.promote_to_standard).toBe(true);
     expect(autoTitled.standard_title).toBe('Keep migrations idempotent.');

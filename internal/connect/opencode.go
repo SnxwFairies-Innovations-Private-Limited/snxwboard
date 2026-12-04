@@ -12,9 +12,6 @@ import (
 
 const openCodeServerKey = "snxwboard"
 
-// OpenCodeConfigPath returns <configDir>/opencode.json when configDir is set,
-// $XDG_CONFIG_HOME/opencode/opencode.json when XDG_CONFIG_HOME is set, or
-// ~/.config/opencode/opencode.json.
 func OpenCodeConfigPath(configDir string) (string, error) {
 	if configDir != "" {
 		return filepath.Join(configDir, "opencode.json"), nil
@@ -29,9 +26,6 @@ func OpenCodeConfigPath(configDir string) (string, error) {
 	return filepath.Join(home, ".config", "opencode", "opencode.json"), nil
 }
 
-// ConnectOpenCode merges the "snxwboard" remote MCP server entry into the
-// OpenCode config file at path, preserving all other settings and MCP servers.
-// It returns true when the file changed.
 func ConnectOpenCode(path, addr, token string) (bool, error) {
 	return editOpenCode(path, func(mcp map[string]any) {
 		mcp[openCodeServerKey] = map[string]any{
@@ -45,7 +39,6 @@ func ConnectOpenCode(path, addr, token string) (bool, error) {
 	})
 }
 
-// DisconnectOpenCode removes the "snxwboard" remote MCP entry from path.
 func DisconnectOpenCode(path string) (bool, error) {
 	return editOpenCode(path, func(mcp map[string]any) {
 		delete(mcp, openCodeServerKey)

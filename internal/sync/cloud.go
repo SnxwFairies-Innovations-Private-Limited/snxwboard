@@ -1,13 +1,3 @@
-// Package cloudsync implements the optional Cloud Sync Bridge for the local
-// snxw daemon. It is completely disabled by default (100% local-first) and
-// activates only when SNXW_CLOUD_URL, SNXW_CLOUD_TOKEN, SNXW_OPS_SECRET,
-// SNXW_HANDLE, and SNXW_MACHINE_ID are all configured.
-//
-// Outbound traffic is always asynchronous, non-blocking, bounded in memory,
-// redacted via internal/redact before compression and signing, gzip-compressed
-// for ops batches, and signed with HMAC-SHA256 over "<timestamp>.<rawBody>"
-// (x-ops-timestamp, x-ops-signature: sha256=<hex>). Network or cloud failures
-// back off and never block local agents.
 package cloudsync
 
 import (
@@ -36,11 +26,7 @@ import (
 )
 
 const (
-	// HeaderOpsTimestamp carries the Unix epoch seconds used in replay checks
-	// and bound into the HMAC-SHA256 signature input.
 	HeaderOpsTimestamp = "x-ops-timestamp"
-	// HeaderOpsSignature carries "sha256=<hex>" HMAC-SHA256 over
-	// "<timestamp>." + exact raw wire bytes.
 	HeaderOpsSignature = "x-ops-signature"
 
 	maxOpsBatchEvents = 500
@@ -57,7 +43,6 @@ const (
 	defaultHTTPTimeout       = 10 * time.Second
 )
 
-// Config holds the environment configuration for the Cloud Sync Bridge.
 type Config struct {
 	CloudURL  string
 	Token     string
@@ -75,7 +60,6 @@ type Config struct {
 	ReconnectMax      time.Duration
 }
 
-// ConfigFromEnv loads cloud sync settings from environment variables.
 func ConfigFromEnv() Config {
 	return Config{
 		CloudURL:  strings.TrimSpace(os.Getenv("SNXW_CLOUD_URL")),
@@ -86,8 +70,6 @@ func ConfigFromEnv() Config {
 	}
 }
 
-// Enabled reports whether all five required cloud sync variables are set.
-// When false, the daemon runs 100% local-first with zero cloud traffic.
 func (c Config) Enabled() bool {
 	return strings.TrimSpace(c.CloudURL) != "" &&
 		strings.TrimSpace(c.Token) != "" &&
@@ -96,34 +78,24 @@ func (c Config) Enabled() bool {
 		strings.TrimSpace(c.MachineID) != ""
 }
 
-// Options wires the Bridge to local daemon state and HTTP clients.
 type Options struct {
-	// Sessions returns the current folded sessions for presence heartbeats.
-	Sessions func(ctx context.Context) ([]fold.Session, error)
-	// Ingest persists an inbound cloud message into local SQLite / fold engine.
-	Ingest func(ctx context.Context, ev store.Event) error
-	// HTTPClient is used for short-lived POST requests (presence, ops events, ack).
-	HTTPClient *http.Client
-	// StreamClient is used for long-lived GET /v1/inbox/stream SSE connections.
+	Sessions     func(ctx context.Context) ([]fold.Session, error)
+	Ingest       func(ctx context.Context, ev store.Event) error
+	HTTPClient   *http.Client
 	StreamClient *http.Client
 	Logger       *slog.Logger
 	Now          func() time.Time
 }
 
-// OutboundItem is one folded event + optional session snapshot queued for sync.
 type OutboundItem struct {
 	Event   store.Event   `json:"event"`
 	Session *fold.Session `json:"session,omitempty"`
 }
 
-// OpsEventEnvelope is the gzip-compressed JSON batch envelope posted to
-// POST /v1/ops/events, matching the hosted control plane contract.
 type OpsEventEnvelope struct {
 	Events []OpsEvent `json:"events"`
 }
 
-// OpsEvent is one redacted ops event inside an outbound batch envelope.
-// Field names match edge/src/ops.ts normaliseEvents (id, type, source, payload).
 type OpsEvent struct {
 	ID      string          `json:"id,omitempty"`
 	Type    string          `json:"type"`
@@ -131,8 +103,6 @@ type OpsEvent struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
-// PresencePayload is the JSON body posted to POST /v1/presence, matching
-// edge/src/index.ts and edge/src/hub.ts.
 type PresencePayload struct {
 	Handle       string `json:"handle"`
 	MachineID    string `json:"machine_id"`
@@ -142,9 +112,6 @@ type PresencePayload struct {
 	ActiveCardID string `json:"active_card_id,omitempty"`
 }
 
-// InboxMessage is the JSON payload delivered on GET /v1/inbox/stream.
-// It matches edge/src/hub.ts messageData frames (seq, id, thread_id, card_id,
-// from_handle, to_handle, command, body, status, created_at).
 type InboxMessage struct {
 	ID         string          `json:"id"`
 	Seq        int64           `json:"seq,omitempty"`
@@ -158,7 +125,6 @@ type InboxMessage struct {
 	UpdatedAt  string          `json:"updated_at,omitempty"`
 	Body       json.RawMessage `json:"body,omitempty"`
 
-	// Optional fields for custom frames.
 	Type    string `json:"type,omitempty"`
 	From    string `json:"from,omitempty"`
 	To      string `json:"to,omitempty"`
@@ -166,8 +132,6 @@ type InboxMessage struct {
 	Text    string `json:"text,omitempty"`
 }
 
-// Bridge runs the optional asynchronous outbound publisher and inbound SSE
-// inbox drainer for the local daemon.
 type Bridge struct {
 	cfg          Config
 	baseURL      string
@@ -193,8 +157,6 @@ type Bridge struct {
 	lastDropLog     time.Time
 }
 
-// New constructs a Bridge when cfg.Enabled() is true. If cfg is not enabled,
-// New returns nil so callers can safely skip cloud sync.
 func New(cfg Config, opts Options) *Bridge {
 	if !cfg.Enabled() {
 		return nil
@@ -254,8 +216,6 @@ func New(cfg Config, opts Options) *Bridge {
 	}
 }
 
-// SignPayload computes the hex-encoded HMAC-SHA256 signature over
-// "<timestamp>." + body using secret, matching edge/src/ops.ts.
 func SignPayload(secret, timestamp string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(timestamp))
@@ -264,8 +224,6 @@ func SignPayload(secret, timestamp string, body []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// Start launches the heartbeat, outbound batcher, and inbound SSE drainer
-// goroutines in the background. Safe to call on a nil Bridge (no-op).
 func (b *Bridge) Start(ctx context.Context) {
 	if b == nil {
 		return
@@ -289,8 +247,6 @@ func (b *Bridge) Start(ctx context.Context) {
 	})
 }
 
-// Stop cancels all background goroutines and waits for them to exit.
-// Safe to call on a nil Bridge.
 func (b *Bridge) Stop() {
 	if b == nil {
 		return
@@ -301,10 +257,6 @@ func (b *Bridge) Stop() {
 	b.wg.Wait()
 }
 
-// Enqueue queues a flushed batch of events and their folded sessions for
-// asynchronous cloud delivery. It never blocks; if the outbox is full, the
-// oldest queued items are dropped first with a rate-limited counted warning
-// so local agents are never slowed down.
 func (b *Bridge) Enqueue(events []store.Event, sessions []fold.Session) {
 	if b == nil || len(events) == 0 {
 		return
@@ -363,8 +315,6 @@ func (b *Bridge) recordDropped(n int, reason string) {
 	}
 }
 
-// LastEventID returns the most recently observed numeric SSE event ID from the
-// cloud inbox stream.
 func (b *Bridge) LastEventID() string {
 	if b == nil {
 		return ""
@@ -625,14 +575,6 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 	}
 }
 
-// sendPendingOpsEvents splits items as needed to satisfy the edge's 500-event
-// and 1 MiB decompressed/compressed body limits (as well as HTTP 413), redacts
-// before signing, gzips, signs "<timestamp>.<rawWireBytes>", and POSTs to
-// /v1/ops/events. On transient errors (network/timeout, 5xx, 408, 429) it
-// returns the unsent tail (with attempts incremented on items actually posted)
-// so outboundLoop can retry the exact same event IDs after backoff. Permanent
-// 4xx rejections (400, single-event 413, etc.) are dropped with a rate-limited
-// counted warning and are not retried.
 func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEvent) ([]pendingOpsEvent, error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -650,8 +592,6 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 		b.recordDropped(len(items), "marshal_error")
 		return nil, nil
 	}
-	// Always pass the complete outbound JSON through internal/redact BEFORE
-	// compressing and BEFORE signing.
 	redacted := []byte(redact.Redact(json.RawMessage(raw)))
 	if len(redacted) > maxOpsBodyBytes {
 		if len(items) == 1 {
@@ -741,8 +681,6 @@ func bumpAttempts(items []pendingOpsEvent) []pendingOpsEvent {
 	return out
 }
 
-// sendOpsEvents is a convenience wrapper used by contract tests and callers
-// sending a slice of OpsEvent directly.
 func (b *Bridge) sendOpsEvents(ctx context.Context, events []OpsEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -755,8 +693,6 @@ func (b *Bridge) sendOpsEvents(ctx context.Context, events []OpsEvent) error {
 	return err
 }
 
-// postBearerJSON marshals v, redacts it via internal/redact, and POSTs it to
-// baseURL + path with Authorization: Bearer <token>.
 func (b *Bridge) postBearerJSON(ctx context.Context, path string, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -895,10 +831,6 @@ func (b *Bridge) drainInboxOnce(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// handleInboxFrame returns nil when the frame was processed (or intentionally
-// ignored) and the SSE cursor may advance. It returns a non-nil error when
-// local ingest fails so the caller stops reading the stream and reconnects
-// from the last good Last-Event-ID.
 func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent string, data []byte) error {
 	var msg InboxMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
@@ -1040,7 +972,6 @@ func (b *Bridge) ackMessage(ctx context.Context, id string) error {
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	// 409 means the message was already marked done on the control plane.
 	if resp.StatusCode == http.StatusConflict || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 		return nil
 	}

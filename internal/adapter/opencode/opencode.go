@@ -1,6 +1,3 @@
-// Package opencode turns OpenCode SSE events (from `opencode serve` GET /event)
-// into snxw events and runs a non-blocking background SSE subscriber feeding
-// the daemon fold engine.
 package opencode
 
 import (
@@ -21,7 +18,6 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/store"
 )
 
-// Source is the event source for OpenCode sessions.
 const Source = "opencode"
 
 const (
@@ -30,10 +26,8 @@ const (
 	defaultMaxBackoff     = 30 * time.Second
 )
 
-// ErrSkip means the SSE payload is valid but carries nothing worth storing.
 var ErrSkip = errors.New("skip")
 
-// Event is the translated adapter output before redaction and storage.
 type Event struct {
 	Session string
 	Cwd     string
@@ -47,8 +41,6 @@ type sseEnvelope struct {
 	Properties json.RawMessage `json:"properties"`
 }
 
-// Translate maps one OpenCode `GET /event` JSON payload into a generic snxw
-// event suitable for the daemon fold engine.
 func Translate(raw []byte) (Event, error) {
 	var env sseEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -172,25 +164,16 @@ func Translate(raw []byte) (Event, error) {
 	return ev, nil
 }
 
-// Options configures a non-blocking OpenCode SSE subscriber.
 type Options struct {
-	// URL is the base URL of `opencode serve`, e.g. "http://127.0.0.1:4096".
-	// The subscriber connects to URL + "/event".
-	URL string
-	// Password is an optional bearer token if opencode serve requires auth.
-	Password string
-	// OnEvent receives redacted store.Events ready for the daemon fold engine.
-	OnEvent func(store.Event)
-	// Client is optional; defaults to an http.Client without a global timeout
-	// so long-lived SSE streams are not cut short.
+	URL            string
+	Password       string
+	OnEvent        func(store.Event)
 	Client         *http.Client
 	Logger         *slog.Logger
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
 }
 
-// Subscriber streams events from `opencode serve` (GET /event) in the
-// background and forwards translated, redacted events to the daemon.
 type Subscriber struct {
 	opts   Options
 	cancel context.CancelFunc
@@ -198,7 +181,6 @@ type Subscriber struct {
 	once   sync.Once
 }
 
-// NewSubscriber returns a Subscriber for opts.
 func NewSubscriber(opts Options) *Subscriber {
 	if opts.Client == nil {
 		opts.Client = &http.Client{}
@@ -215,8 +197,6 @@ func NewSubscriber(opts Options) *Subscriber {
 	return &Subscriber{opts: opts}
 }
 
-// Start launches the SSE subscriber in a background goroutine and returns
-// immediately without blocking the caller or any agent.
 func (s *Subscriber) Start(ctx context.Context) {
 	s.once.Do(func() {
 		subCtx, cancel := context.WithCancel(ctx)
@@ -229,7 +209,6 @@ func (s *Subscriber) Start(ctx context.Context) {
 	})
 }
 
-// Stop cancels the subscriber and waits for its goroutine to exit.
 func (s *Subscriber) Stop() {
 	if s.cancel != nil {
 		s.cancel()
@@ -237,8 +216,6 @@ func (s *Subscriber) Stop() {
 	s.wg.Wait()
 }
 
-// Run connects to GET <URL>/event and reconnects with exponential backoff until
-// ctx is cancelled. Network failures are logged and never block callers.
 func (s *Subscriber) Run(ctx context.Context) {
 	endpoint := strings.TrimRight(s.opts.URL, "/") + "/event"
 	backoff := s.opts.InitialBackoff
@@ -312,7 +289,7 @@ func (s *Subscriber) consumeOnce(ctx context.Context, endpoint string) (bool, er
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
-			continue // SSE comment / heartbeat
+			continue
 		}
 		if val, ok := strings.CutPrefix(line, "data:"); ok {
 			val = strings.TrimPrefix(val, " ")

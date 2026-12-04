@@ -10,16 +10,11 @@ const JWKS_TTL_MS = 60 * 60 * 1000;
 const JWKS_REFRESH_COOLDOWN_MS = 60 * 1000;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
-/** SHA-256 of a bearer token, hex encoded. Tokens themselves are never stored. */
 export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/**
- * Constant-time string comparison over UTF-8 bytes. Iterates over the full
- * length of the expected value without early exit.
- */
 export function constantTimeEqual(a: string, b: string): boolean {
   const aBytes = encoder.encode(a);
   const bBytes = encoder.encode(b);
@@ -67,7 +62,6 @@ async function identityForToken(db: D1Database, token: string): Promise<Identity
     .bind(hash)
     .first<IdentityRow>();
   const storedHash = typeof row?.token_hash === "string" ? row.token_hash : "";
-  // Always run constant-time comparison over equal-length hash candidates; never expose token_hash.
   const matched = constantTimeEqual(storedHash || "0".repeat(64), hash) && storedHash.length === 64;
   if (!matched) return null;
   return toIdentity(row);
@@ -81,11 +75,6 @@ async function identityForEmail(db: D1Database, email: string): Promise<Identity
   return toIdentity(row);
 }
 
-/**
- * Authenticates a request by bearer token (machine identities) or by a
- * Cloudflare Access JWT (human web sessions). Returns null for anything that is
- * missing, malformed, expired or unknown. Never returns or logs the credential.
- */
 export async function authenticate(request: Request, env: Env): Promise<Identity | null> {
   const authorization = request.headers.get("authorization");
   const bearer = parseBearer(authorization);
@@ -112,12 +101,9 @@ export function isPrivileged(identity: Identity): boolean {
   return identity.role === "owner" || identity.role === "admin";
 }
 
-/** A caller may act for its own handle; owner/admin may act for anyone. */
 export function canActFor(identity: Identity, handle: string): boolean {
   return isPrivileged(identity) || identity.handle === handle;
 }
-
-/* ── Cloudflare Access ───────────────────────────────────────────── */
 
 interface JwtPayload {
   exp?: number;
@@ -171,8 +157,6 @@ function teamOrigin(raw: string): string | null {
   const withScheme = /^https?:\/\//i.test(value) ? value : `https://${value}`;
   try {
     const url = new URL(withScheme);
-    // Fail closed on plaintext or embedded credentials: the JWKS response decides
-    // which RS256 keys are trusted, so it must be fetched over clean TLS.
     if (url.protocol !== "https:" || url.username || url.password) return null;
     return url.origin;
   } catch {
@@ -245,7 +229,6 @@ async function verifyWithKeys(
       const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signingInput);
       if (valid) return true;
     } catch {
-      // Try the next key; a malformed key is not a reason to accept the JWT.
     }
   }
   return false;
@@ -257,8 +240,6 @@ async function verifyAccessJwt(
 ): Promise<{ email: string } | null> {
   const origin = env.CF_ACCESS_TEAM_DOMAIN ? teamOrigin(env.CF_ACCESS_TEAM_DOMAIN) : null;
   const audience = env.CF_ACCESS_AUD?.trim();
-  // Fail closed: without a configured team and audience there is no way to
-  // prove the assertion was issued by our Access application.
   if (!origin || !audience) return null;
 
   const decoded = decodeJwt(token);
@@ -300,8 +281,6 @@ async function verifyAccessJwt(
     return null;
   }
 
-  // If the token carries a kid that is not in the cached key set (key rotation),
-  // refresh once (subject to cooldown) before rejecting.
   if (header.kid && !keys.some((key) => (key as { kid?: string }).kid === header.kid)) {
     try {
       keys = await fetchJwks(origin, true);
@@ -314,5 +293,4 @@ async function verifyAccessJwt(
   return valid ? { email } : null;
 }
 
-/** Exposed for tests: validates the shape a caller must present. */
 export { decodeJwt, parseBearer, teamOrigin };

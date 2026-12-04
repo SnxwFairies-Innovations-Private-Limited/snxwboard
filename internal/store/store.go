@@ -1,4 +1,3 @@
-// Package store is the durable append-only event log.
 package store
 
 import (
@@ -10,7 +9,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Event is one row of the log. Seq is assigned by SQLite on insert.
 type Event struct {
 	Seq     int64           `json:"seq"`
 	TS      int64           `json:"ts"`
@@ -20,8 +18,6 @@ type Event struct {
 	Body    json.RawMessage `json:"body"`
 }
 
-// Store owns the SQLite handle. A single connection keeps writers and replayers
-// from fighting over the lock; batches are small so serialization is cheap.
 type Store struct {
 	db *sql.DB
 }
@@ -44,24 +40,18 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 `
 
-// SessionRow is one folded session as persisted: its JSON state and the seq of
-// the last event folded into it.
 type SessionRow struct {
 	ID         string
 	Data       json.RawMessage
 	UpdatedSeq int64
 }
 
-// FoldFunc runs inside the write transaction after Seq assignment and returns
-// the folded sessions to upsert next to the events.
 type FoldFunc func(evs []Event) []SessionRow
 
-// queryer is the subset of *sql.DB and *sql.Tx used by the read helpers.
 type queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// Open opens or creates the event log at path and enables WAL.
 func Open(path string) (*Store, error) {
 	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
@@ -76,16 +66,12 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// InsertBatch appends events in one transaction and fills in their Seq fields.
 func (s *Store) InsertBatch(ctx context.Context, evs []Event) error {
 	return s.WriteBatch(ctx, evs, nil)
 }
 
-// WriteBatch appends events and upserts the sessions returned by fold in the
-// same transaction, so folded state never runs ahead of the log.
 func (s *Store) WriteBatch(ctx context.Context, evs []Event, fold FoldFunc) error {
 	if len(evs) == 0 && fold == nil {
 		return nil
@@ -135,13 +121,10 @@ func (s *Store) WriteBatch(ctx context.Context, evs []Event, fold FoldFunc) erro
 	return nil
 }
 
-// LoadSessions returns every persisted session, ordered by id.
 func (s *Store) LoadSessions(ctx context.Context) ([]SessionRow, error) {
 	return querySessions(ctx, s.db)
 }
 
-// SnapshotSessions returns the highest event seq and the folded sessions in one
-// read transaction, so a client can resume from that seq without a gap.
 func (s *Store) SnapshotSessions(ctx context.Context) (int64, []SessionRow, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -188,9 +171,6 @@ func querySessions(ctx context.Context, q queryer) ([]SessionRow, error) {
 	return out, nil
 }
 
-// QuerySession returns up to limit events of one session. With after > 0 it
-// returns the events after that seq, oldest first; otherwise the newest events
-// before the seq before (0 = no bound), newest first.
 func (s *Store) QuerySession(ctx context.Context, session string, after, before, limit int64) ([]Event, error) {
 	var (
 		rows *sql.Rows
@@ -216,7 +196,6 @@ func (s *Store) QuerySession(ctx context.Context, session string, after, before,
 	return scanEvents(rows)
 }
 
-// QueryAfter returns up to limit events with Seq > after, oldest first.
 func (s *Store) QueryAfter(ctx context.Context, after int64, limit int) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT seq, ts, source, session, kind, body FROM events WHERE seq > ? ORDER BY seq LIMIT ?`,
@@ -227,9 +206,6 @@ func (s *Store) QueryAfter(ctx context.Context, after int64, limit int) ([]Event
 	return scanEvents(rows)
 }
 
-// QueryRecent returns the most recent events across every session, oldest
-// first, at most limit. The session detail view reads one session at a time;
-// this is for searching the whole feed, which the MCP tools do.
 func (s *Store) QueryRecent(ctx context.Context, limit int64) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT seq, ts, source, session, kind, body FROM events ORDER BY seq DESC LIMIT ?`, limit)

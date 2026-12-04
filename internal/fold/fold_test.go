@@ -7,7 +7,6 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/store"
 )
 
-// apply folds one event into a fresh-seq session and fails when nothing changed.
 func apply(t *testing.T, f *Folder, seq int64, kind, body string) map[string]any {
 	t.Helper()
 	p, changed := f.Apply(store.Event{
@@ -55,7 +54,6 @@ func TestSessionStart(t *testing.T) {
 	want(t, p, "source", "claude")
 	want(t, p, "startedAt", int64(1001))
 
-	// Same values again: only the bookkeeping fields move.
 	p = apply(t, f, 2, KindSessionStart,
 		`{"cwd":"/w","repo":"r","branch":"main","model":"m","title":"fix it"}`)
 	absent(t, p, "status", "cwd", "repo", "branch", "model", "title", "source", "startedAt")
@@ -70,7 +68,6 @@ func TestToolTransitions(t *testing.T) {
 	want(t, p, "toolCalls", 1)
 	absent(t, p, "status", "errors")
 
-	// A second tool start while running changes only the tool and count.
 	p = apply(t, f, 3, KindToolStart, `{"tool":"Edit"}`)
 	want(t, p, "tool", "Edit")
 	want(t, p, "toolCalls", 2)
@@ -132,14 +129,12 @@ func TestErrorAndUnknownKind(t *testing.T) {
 	p := apply(t, f, 2, KindError, `{"message":"boom"}`)
 	want(t, p, "errors", 1)
 
-	// Unknown kinds only move the bookkeeping fields.
 	p = apply(t, f, 3, "vendor.whatever", `{"anything":true}`)
 	if len(p) != 2 {
 		t.Fatalf("patch = %v, want only updatedAt and updatedSeq", p)
 	}
 	absent(t, p, "status", "tool", "errors", "toolCalls")
 
-	// An unknown kind for a session we never saw creates nothing.
 	if _, changed := f.Apply(store.Event{Seq: 4, TS: 1004, Source: "claude", Session: "other", Kind: "vendor.whatever"}); changed {
 		t.Fatal("unknown kind created a session")
 	}

@@ -179,7 +179,6 @@ export function DeliveryBoard({
         </form>
       )}
 
-      {/* 5-column Kanban */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-5">
         {COLUMNS.map((col) => {
           const colCards = cards.filter((c) => c.status === col.key);
@@ -240,7 +239,6 @@ export function DeliveryBoard({
         })}
       </div>
 
-      {/* Unified @mention & /command Thread */}
       <div className="surface-panel rounded-2xl border">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex items-center gap-2">

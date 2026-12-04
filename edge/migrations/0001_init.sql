@@ -1,5 +1,3 @@
--- snxwboard edge control plane — initial schema.
--- All timestamps are ISO-8601 UTC strings supplied by the Worker.
 
 CREATE TABLE identities (
   id           TEXT PRIMARY KEY,
