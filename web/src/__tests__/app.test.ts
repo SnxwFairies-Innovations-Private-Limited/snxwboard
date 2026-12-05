@@ -53,6 +53,8 @@ function makeEdgeCard(overrides: Partial<EdgeCardRecord> = {}): EdgeCardRecord {
     assignee: '@builder-1',
     lease_agent: '@builder-1',
     lease_expires_at: null,
+    snoozed_until: null,
+    blocked_by: [],
     revision_token: 'rev_1',
     version: 1,
     created_by: '@owner',
@@ -499,5 +501,53 @@ describe('Review Inbox decision & promote_to_standard payload', () => {
     expect(res.promoted_standard?.id).toBe('std_99');
     expect(res.promoted_standard?.source_card_id).toBe('card_102');
     expect(res.promoted_standard?.uri).toBe('snxw://standards/std_99');
+  });
+
+  it('maps snoozed_until and blocked_by and posts POST /v1/cards/:id/snooze', async () => {
+    const mapped = mapEdgeCard(
+      makeEdgeCard({
+        id: 'card_snoozed',
+        status: 'review',
+        snoozed_until: '2026-12-05T18:00:00Z',
+        blocked_by: ['card_prereq'],
+      }),
+    );
+    expect(mapped.snoozed_until).toBe('2026-12-05T18:00:00Z');
+    expect(mapped.blocked_by).toEqual(['card_prereq']);
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/snooze')) {
+        return makeJsonResponse({
+          card: makeEdgeCard({
+            id: 'card_snoozed',
+            status: 'review',
+            snoozed_until: '2026-12-05T20:00:00Z',
+            version: 2,
+          }),
+        });
+      }
+      return makeJsonResponse({
+        cards: [makeEdgeCard({ id: 'card_ready', blocked_by: ['card_prereq'] })],
+        wip_cap: { active_needs_you: 2, max_needs_you: 5, paused: false },
+      });
+    });
+
+    const client = new SnxwBoardClient({
+      baseUrl: 'https://api.example.com',
+      token: 'placeholder-token-snooze',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const withMeta = await client.getCardsWithMeta({ ready: true });
+    expect(withMeta.wip_cap).toEqual({ active_needs_you: 2, max_needs_you: 5, paused: false });
+    expect(withMeta.cards[0]?.blocked_by).toEqual(['card_prereq']);
+
+    const snoozed = await client.snoozeCard('card_snoozed', 120);
+    expect(snoozed.snoozed_until).toBe('2026-12-05T20:00:00Z');
+    const [snoozeUrl, snoozeInit] = fetchMock.mock.calls[1]!;
+    expect(snoozeUrl).toBe('https://api.example.com/v1/cards/card_snoozed/snooze');
+    expect(snoozeInit?.method).toBe('POST');
+    expect(JSON.parse(String(snoozeInit?.body))).toEqual({ duration_minutes: 120 });
   });
 });

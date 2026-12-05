@@ -535,4 +535,27 @@ describe("authorization hardening", () => {
       }
     }
   });
+
+  it("restricts POST /v1/standards to owner and admin identities", async () => {
+    const { env, db } = createTestContext();
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const admin = await seedIdentity(db, "@admin", "admin");
+    const builder = await seedIdentity(db, "@builder", "builder");
+
+    const denied = await call(app, env, "/v1/standards", {
+      method: "POST",
+      token: builder.token,
+      body: { title: "Agent rule", body: "Self-written rule" },
+    });
+    expect(denied.status).toBe(403);
+
+    for (const token of [owner.token, admin.token]) {
+      const allowed = await call(app, env, "/v1/standards", {
+        method: "POST",
+        token,
+        body: { title: `Human rule ${token.slice(0, 6)}`, body: "Explicitly approved" },
+      });
+      expect(allowed.status).toBe(200);
+    }
+  });
 });

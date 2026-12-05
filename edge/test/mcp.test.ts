@@ -254,11 +254,13 @@ describe("MCP", () => {
         presence: Array<{ handle: string }>;
         cards: Array<{ title: string }>;
         unread: Array<{ to_handle: string; unread: number }>;
+        wip_cap: { active_needs_you: number; max_needs_you: number; paused: boolean };
       };
     }).structuredContent;
     expect(data.presence[0].handle).toBe("@builder");
     expect(data.cards.map((c) => c.title)).toContain("Running card");
     expect(data.unread).toEqual([{ to_handle: "@builder", unread: 1 }]);
+    expect(data.wip_cap).toEqual({ active_needs_you: 0, max_needs_you: 5, paused: false });
   });
 
   it("reads standards through the tool", async () => {
@@ -327,5 +329,107 @@ describe("MCP", () => {
     expect(malformed.status).toBe(400);
     const malformedBody = (await malformed.json()) as RpcEnvelope;
     expect(malformedBody.error?.code).toBe(-32700);
+  });
+
+  it("blocks claim_lease when dependencies are unfinished and unblocks once blocker is done", async () => {
+    const { env, db } = createTestContext();
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const builder = await seedIdentity(db, "@builder", "builder");
+
+    const prereqRes = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Prereq", status: "ready" },
+    });
+    const prereq = ((await prereqRes.json()) as { card: { id: string } }).card;
+
+    const childRes = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Blocked child", status: "ready", blocked_by: [prereq.id] },
+    });
+    const child = ((await childRes.json()) as { card: { id: string; version: number } }).card;
+
+    const blockedClaim = await callTool(env, builder.token, "claim_lease", {
+      card_id: child.id,
+      version: child.version,
+    });
+    expect(blockedClaim.status).toBe(409);
+    expect(blockedClaim.body.error?.code).toBe(-32011);
+    expect(blockedClaim.body.error?.data?.reason).toBe("blocked_by_dependencies");
+
+    const doneRes = await call(app, env, `/v1/cards/${prereq.id}/decision`, {
+      method: "POST",
+      token: owner.token,
+      body: { action: "approve" },
+    });
+    expect(doneRes.status).toBe(200);
+
+    const unblockedClaim = await callTool(env, builder.token, "claim_lease", {
+      card_id: child.id,
+      version: child.version,
+    });
+    expect(unblockedClaim.status).toBe(200);
+  });
+
+  it("enforces MAX_NEEDS_YOU WIP cap on new builder claims while allowing renewals and unpausing on snooze/approve", async () => {
+    const { env, db } = createTestContext();
+    env.MAX_NEEDS_YOU = "2";
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const builder = await seedIdentity(db, "@builder", "builder");
+
+    const rev1Res = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Needs you 1", status: "review", lease_agent: "@builder" },
+    });
+    const rev1 = ((await rev1Res.json()) as { card: { id: string } }).card;
+
+    await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Needs you 2", status: "review", lease_agent: "@builder" },
+    });
+
+    const runningRes = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Already running", status: "running", lease_agent: "@builder" },
+    });
+    const runningCard = ((await runningRes.json()) as { card: { id: string; version: number } }).card;
+
+    const readyRes = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Queued work", status: "ready" },
+    });
+    const readyCard = ((await readyRes.json()) as { card: { id: string; version: number } }).card;
+
+    const capped = await callTool(env, builder.token, "claim_lease", {
+      card_id: readyCard.id,
+      version: readyCard.version,
+    });
+    expect(capped.status).toBe(409);
+    expect(capped.body.error?.code).toBe(-32010);
+    expect(capped.body.error?.data?.reason).toBe("needs_you_wip_cap");
+
+    const renewed = await callTool(env, builder.token, "claim_lease", {
+      card_id: runningCard.id,
+      version: runningCard.version,
+    });
+    expect(renewed.status).toBe(200);
+
+    const snoozed = await call(app, env, `/v1/cards/${rev1.id}/snooze`, {
+      method: "POST",
+      token: owner.token,
+      body: { duration_minutes: 120 },
+    });
+    expect(snoozed.status).toBe(200);
+
+    const afterSnooze = await callTool(env, builder.token, "claim_lease", {
+      card_id: readyCard.id,
+      version: readyCard.version,
+    });
+    expect(afterSnooze.status).toBe(200);
   });
 });

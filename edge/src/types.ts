@@ -19,6 +19,7 @@ export interface Env {
   WORKSPACE_ID?: string;
   HEARTBEAT_MS?: string;
   CORS_ALLOWED_ORIGINS?: string;
+  MAX_NEEDS_YOU?: string;
 }
 
 export interface AppVars {
@@ -52,11 +53,13 @@ export interface CardRow {
   assignee: string | null;
   lease_agent: string | null;
   lease_expires_at: string | null;
+  snoozed_until: string | null;
   revision_token: string;
   version: number;
   created_by: string | null;
   created_at: string;
   updated_at: string;
+  blocked_by?: string[];
 }
 
 export type CardStatus =

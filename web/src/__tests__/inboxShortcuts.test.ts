@@ -21,6 +21,8 @@ function makeEdgeCard(overrides: Partial<EdgeCardRecord>): EdgeCardRecord {
     assignee: '@builder-1',
     lease_agent: '@builder-1',
     lease_expires_at: null,
+    snoozed_until: null,
+    blocked_by: [],
     revision_token: 'rev_1',
     version: 1,
     created_by: '@owner',
@@ -80,6 +82,30 @@ function setupMockApi(cards: EdgeCardRecord[]) {
             ...existing,
             status: nextStatus,
             lease_agent: null,
+            snoozed_until: null,
+            version: existing.version + 1,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    const snoozeMatch = url.match(/\/v1\/cards\/([^/]+)\/snooze$/);
+    if (method === 'POST' && snoozeMatch) {
+      const cardId = decodeURIComponent(snoozeMatch[1]!);
+      const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { duration_minutes?: number | null };
+      decisionCalls.push({ cardId, body: { action: 'snooze', ...parsedBody } });
+      const existing = cards.find((c) => c.id === cardId) ?? makeEdgeCard({ id: cardId });
+      const duration = parsedBody.duration_minutes;
+      const snoozedUntil =
+        duration === null || duration === 0
+          ? null
+          : new Date(Date.now() + (duration ?? 120) * 60_000).toISOString();
+      return new Response(
+        JSON.stringify({
+          card: {
+            ...existing,
+            snoozed_until: snoozedUntil,
             version: existing.version + 1,
           },
         }),
@@ -342,5 +368,38 @@ describe('Review Inbox keyboard shortcuts and card-id selection', () => {
       });
       root = createRoot(container);
     }
+  });
+
+  it('snoozes the selected needs-you card when pressing z and moves it out of active Needs You', async () => {
+    const cards: EdgeCardRecord[] = [
+      makeEdgeCard({ id: 'card_needs_1', title: 'First needs-you card', status: 'review' }),
+      makeEdgeCard({ id: 'card_needs_2', title: 'Second needs-you card', status: 'review' }),
+    ];
+    const { decisionCalls } = setupMockApi(cards);
+
+    await act(async () => {
+      root.render(
+        createElement(App, {
+          initialConfig: LIVE_CONFIG,
+          initialToken: 'placeholder-token-snooze',
+          initialTab: 'inbox',
+        }),
+      );
+    });
+    await flushTicks();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', bubbles: true }));
+    });
+    await flushTicks();
+
+    expect(decisionCalls).toEqual([
+      {
+        cardId: 'card_needs_1',
+        body: { action: 'snooze', duration_minutes: 120 },
+      },
+    ]);
+    expect(container.textContent).toContain('1 Needs You');
+    expect(container.textContent).toContain('1 snoozed');
   });
 });

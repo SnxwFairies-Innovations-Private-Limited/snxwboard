@@ -100,6 +100,82 @@ export function auditStmt(db: D1Database, input: AuditInput) {
     );
 }
 
+export interface WipCapState {
+  active_needs_you: number;
+  max_needs_you: number;
+  paused: boolean;
+}
+
+export function resolveMaxNeedsYou(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 5;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "0" || trimmed === "off") return 0;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1000) return 5;
+  return parsed;
+}
+
+export async function countActiveNeedsYou(db: D1Database, now = nowIso()): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS c
+         FROM cards
+        WHERE status = 'review' AND (snoozed_until IS NULL OR snoozed_until <= ?)`,
+    )
+    .bind(now)
+    .first<{ c: number }>();
+  return Number(row?.c ?? 0);
+}
+
+export async function getWipCapState(env: Env, now = nowIso()): Promise<WipCapState> {
+  const maxNeedsYou = resolveMaxNeedsYou(env.MAX_NEEDS_YOU);
+  const activeNeedsYou = await countActiveNeedsYou(env.DB, now);
+  return {
+    active_needs_you: activeNeedsYou,
+    max_needs_you: maxNeedsYou,
+    paused: maxNeedsYou > 0 && activeNeedsYou >= maxNeedsYou,
+  };
+}
+
+export async function getOpenBlockersByCard(
+  db: D1Database,
+  cardIds?: string[],
+): Promise<Map<string, string[]>> {
+  const map = new Map<string, string[]>();
+  if (cardIds && cardIds.length === 0) return map;
+  const rows = await db
+    .prepare(
+      `SELECT d.blocked_id, d.blocker_id
+         FROM card_dependencies d
+         JOIN cards b ON b.id = d.blocker_id
+        WHERE b.status <> 'done'
+        ORDER BY d.created_at ASC, d.blocker_id ASC`,
+    )
+    .all<{ blocked_id: string; blocker_id: string }>();
+  const filter = cardIds ? new Set(cardIds) : null;
+  for (const row of rows.results ?? []) {
+    if (filter && !filter.has(row.blocked_id)) continue;
+    const list = map.get(row.blocked_id);
+    if (list) list.push(row.blocker_id);
+    else map.set(row.blocked_id, [row.blocker_id]);
+  }
+  return map;
+}
+
+export async function getOpenBlockersForCard(db: D1Database, cardId: string): Promise<string[]> {
+  const rows = await db
+    .prepare(
+      `SELECT d.blocker_id
+         FROM card_dependencies d
+         JOIN cards b ON b.id = d.blocker_id
+        WHERE d.blocked_id = ? AND b.status <> 'done'
+        ORDER BY d.created_at ASC, d.blocker_id ASC`,
+    )
+    .bind(cardId)
+    .all<{ blocker_id: string }>();
+  return (rows.results ?? []).map((row) => row.blocker_id);
+}
+
 export async function audit(db: D1Database, input: AuditInput): Promise<void> {
   await auditStmt(db, input).run();
 }

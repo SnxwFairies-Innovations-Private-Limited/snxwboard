@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { GitBranch, MessageSquare, Plus, Send } from 'lucide-react';
+import { GitBranch, Link2, MessageSquare, Plus, Send } from 'lucide-react';
 import { getComposerSuggestions, KNOWN_HANDLES, parseQuickCapture } from '../lib/quickCapture';
 import { SafeText } from './SafeText';
 import type {
@@ -231,6 +231,14 @@ export function DeliveryBoard({
                       <p className="text-ink line-clamp-2 text-xs font-medium leading-snug">
                         {card.title}
                       </p>
+                      {card.blocked_by.length > 0 && (
+                        <div className="mt-1.5">
+                          <span className="signal-failed inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px]">
+                            <Link2 className="h-2.5 w-2.5" />
+                            Blocked by {card.blocked_by.length}
+                          </span>
+                        </div>
+                      )}
                       <div className="text-ink-muted mt-2 flex items-center justify-between gap-1 font-mono text-[11px]">
                         <span className="inline-flex min-w-0 items-center gap-1 truncate">
                           {card.branch ? (

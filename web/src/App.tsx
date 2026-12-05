@@ -10,6 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { CommandPalette } from './components/CommandPalette';
+import { CockpitHero } from './components/CockpitHero';
 import { DeliveryBoard } from './components/DeliveryBoard';
 import { FleetAndSchedules } from './components/FleetAndSchedules';
 import { QuickCaptureModal } from './components/QuickCaptureModal';
@@ -56,6 +57,7 @@ import type {
   SurfaceTab,
   ThemeMode,
   ThreadMessage,
+  WipCapState,
 } from './lib/types';
 
 const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
@@ -158,6 +160,8 @@ export function App(props: AppProps) {
   const [selectedInboxCardId, setSelectedInboxCardId] = useState<string | null>(null);
   const [reviseCardId, setReviseCardId] = useState<string | null>(null);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
+  const [wipCap, setWipCap] = useState<WipCapState | undefined>(undefined);
+  const [heroDismissed, setHeroDismissed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -205,6 +209,7 @@ export function App(props: AppProps) {
   useEffect(() => {
     if (!client) {
       setStreamStatus('demo');
+      setWipCap(undefined);
       setCards(DEMO_CARDS);
       setMessages(DEMO_MESSAGES);
       setPresence(DEMO_PRESENCE);
@@ -214,6 +219,7 @@ export function App(props: AppProps) {
     }
 
     let cancelled = false;
+    setWipCap(undefined);
     setCards([]);
     setMessages([]);
     setPresence([]);
@@ -229,14 +235,15 @@ export function App(props: AppProps) {
     setStreamStatus('connecting');
 
     void Promise.all([
-      client.getCards(),
+      client.getCardsWithMeta(),
       client.getPresence(),
       client.getStandards(),
       client.getSchedules(),
     ])
-      .then(([nextCards, nextPresence, nextStandards, nextSchedules]) => {
+      .then(([cardRes, nextPresence, nextStandards, nextSchedules]) => {
         if (cancelled) return;
-        setCards(nextCards);
+        setCards(cardRes.cards);
+        setWipCap(cardRes.wip_cap);
         setPresence(nextPresence);
         setStandards(nextStandards);
         setSchedules(nextSchedules);
@@ -455,6 +462,41 @@ export function App(props: AppProps) {
     [busyCardId, cards, client, config.ownerHandle, showToast],
   );
 
+  const handleSnooze = useCallback(
+    async (cardId: string, durationMinutes: number | null) => {
+      if (busyCardId) return;
+      setBusyCardId(cardId);
+      try {
+        if (client) {
+          const updated = await client.snoozeCard(cardId, durationMinutes);
+          setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
+        } else {
+          const snoozedUntil =
+            durationMinutes === null || durationMinutes <= 0
+              ? null
+              : new Date(Date.now() + durationMinutes * 60_000).toISOString();
+          setCards((prev) =>
+            prev.map((c) =>
+              c.id === cardId
+                ? { ...c, snoozed_until: snoozedUntil, version: c.version + 1 }
+                : c,
+            ),
+          );
+        }
+        showToast(
+          durationMinutes === null || durationMinutes <= 0
+            ? 'Card returned to Review Inbox.'
+            : 'Card snoozed for 2h.',
+        );
+      } catch {
+        showToast('Failed to update snooze state.');
+      } finally {
+        setBusyCardId(null);
+      }
+    },
+    [busyCardId, client, showToast],
+  );
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -491,7 +533,7 @@ export function App(props: AppProps) {
           e.preventDefault();
           const prevCard = visibleInboxCards[Math.max(currentIdx - 1, 0)];
           if (prevCard) setSelectedInboxCardId(prevCard.id);
-        } else if (e.key === 'a' || e.key === 'f' || e.key === 'u') {
+        } else if (e.key === 'a' || e.key === 'f' || e.key === 'u' || e.key === 'z') {
           e.preventDefault();
           if (busyCardId) return;
           if (!isCardAwaitingDecision(currentCard)) {
@@ -504,6 +546,8 @@ export function App(props: AppProps) {
             void handleDecision(currentCard.id, buildDecisionPayload('approve'));
           } else if (e.key === 'f') {
             setReviseCardId(currentCard.id);
+          } else if (e.key === 'z') {
+            void handleSnooze(currentCard.id, 120);
           } else if (e.key === 'u') {
             void handleDecision(currentCard.id, buildDecisionPayload('revert'));
           }
@@ -519,6 +563,7 @@ export function App(props: AppProps) {
     busyCardId,
     captureOpen,
     handleDecision,
+    handleSnooze,
     paletteOpen,
     reviseCardId,
     showToast,
@@ -714,6 +759,20 @@ export function App(props: AppProps) {
     handleSaveConfig(DEFAULT_CONNECTION_CONFIG);
   };
 
+  const handleConnectEdgeFromHero = () => {
+    const next: ConnectionConfig = {
+      ...config,
+      apiUrl: config.apiUrl.trim() || 'https://api.snxwboard.app',
+      demoMode: false,
+    };
+    setConfig(next);
+    try {
+      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+    }
+    setActiveTab('standards');
+  };
+
   const activePresenceCount = presence.filter((n) => n.status !== 'offline').length;
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
 
@@ -814,6 +873,18 @@ export function App(props: AppProps) {
           </nav>
 
           <div className="flex items-center gap-2">
+            {isDemo && heroDismissed && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHeroDismissed(false);
+                  setActiveTab('inbox');
+                }}
+                className="surface-muted text-ink-secondary hidden rounded-xl border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-90 sm:inline-flex"
+              >
+                Overview
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
@@ -887,6 +958,14 @@ export function App(props: AppProps) {
           </div>
         )}
 
+        {isDemo && activeTab === 'inbox' && !heroDismissed && (
+          <CockpitHero
+            onExploreDemo={() => setHeroDismissed(true)}
+            onConnectEdge={handleConnectEdgeFromHero}
+            onDismiss={() => setHeroDismissed(true)}
+          />
+        )}
+
         {activeTab === 'inbox' && (
           <ReviewInbox
             cards={cards}
@@ -897,8 +976,10 @@ export function App(props: AppProps) {
             reviseCardId={reviseCardId}
             onOpenRevise={setReviseCardId}
             onDecision={handleDecision}
+            onSnooze={handleSnooze}
             busyCardId={busyCardId}
             streamStatus={streamStatus}
+            wipCap={wipCap}
           />
         )}
 

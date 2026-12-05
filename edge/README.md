@@ -124,15 +124,16 @@ A caller may act only for its own handle; `owner` and `admin` may act for any ha
 | Role | Read board | Post / ack messages | Presence | Create cards / standards / schedules | Decide cards | Admin identities |
 |---|---|---|---|---|---|---|
 | `observer` | yes | no | own handle | no | no | no |
-| `builder` | yes | yes (as itself) | own handle | yes (non-`done` cards) | no | no |
+| `builder` | yes | yes (as itself) | own handle | cards / schedules (standards: owner/admin only) | no | no |
 | `admin` | yes | yes | any handle | yes | yes | builder/observer only |
 | `owner` | yes | yes | any handle | yes | yes | any role |
 
-Builders claim leases (excluding `done` cards) and submit results for review. Only `owner`/`admin`
-can create `done` cards, approve, revise, revert, promote a standard, or mark a result `done`. The
-lease holder gets a specific `self_approval_forbidden` 403 on the decision endpoint, and decisions
-are closed to builders and observers. Schedules with `created_by IS NULL` may only be deleted by
-`owner`/`admin`.
+Builders claim leases (excluding `done` cards, blocked cards, and paused new claims when the human
+review queue hits `MAX_NEEDS_YOU`) and submit results for review. Only `owner`/`admin` can create
+`done` cards or `snxw://standards`, snooze review cards, approve, revise, revert, promote a
+standard, or mark a result `done`. The lease holder gets a specific `self_approval_forbidden` 403
+on the decision endpoint, and decisions are closed to builders and observers. Schedules with
+`created_by IS NULL` may only be deleted by `owner`/`admin`.
 
 ---
 

@@ -28,6 +28,7 @@ import type {
   Standard,
   StreamStatus,
   ThreadMessage,
+  WipCapState,
 } from './types';
 
 export interface ApiClientOptions {
@@ -167,6 +168,10 @@ export function mapEdgeCard(raw: RawCardInput): Card {
       raw.assignee_handle || raw.assignee || raw.lease_agent || raw.created_by || 'unassigned',
     lease_agent: raw.lease_agent ?? null,
     lease_expires_at: raw.lease_expires_at ?? null,
+    snoozed_until: raw.snoozed_until ?? null,
+    blocked_by: Array.isArray(raw.blocked_by)
+      ? raw.blocked_by.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [],
     version: typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : 1,
     created_by: raw.created_by ?? null,
     reviewer_handle: raw.reviewer_handle ?? undefined,
@@ -486,20 +491,54 @@ export class SnxwBoardClient {
     status?: EdgeCardStatus;
     assignee?: string;
     lease_agent?: string;
+    ready?: boolean;
     limit?: number;
   }): Promise<Card[]> {
+    const res = await this.getCardsWithMeta(params);
+    return res.cards;
+  }
+
+  async getCardsWithMeta(params?: {
+    status?: EdgeCardStatus;
+    assignee?: string;
+    lease_agent?: string;
+    ready?: boolean;
+    limit?: number;
+  }): Promise<{ cards: Card[]; wip_cap?: WipCapState }> {
     const query = new URLSearchParams();
     if (params?.status) query.set('status', params.status);
     if (params?.assignee) query.set('assignee', params.assignee);
     if (params?.lease_agent) query.set('lease_agent', params.lease_agent);
+    if (params?.ready) query.set('ready', 'true');
     if (params?.limit) query.set('limit', String(params.limit));
     const suffix = query.toString() ? `?${query.toString()}` : '';
 
-    const raw = await this.request<{ cards?: RawCardInput[] }>(`/v1/cards${suffix}`, {
-      method: 'GET',
-    });
+    const raw = await this.request<{ cards?: RawCardInput[]; wip_cap?: WipCapState }>(
+      `/v1/cards${suffix}`,
+      {
+        method: 'GET',
+      },
+    );
     const list = Array.isArray(raw?.cards) ? raw.cards : [];
-    return list.map(mapEdgeCard);
+    return {
+      cards: list.map(mapEdgeCard),
+      ...(raw?.wip_cap ? { wip_cap: raw.wip_cap } : {}),
+    };
+  }
+
+  async snoozeCard(cardId: string, durationMinutes: number | null = 120): Promise<Card> {
+    const raw = await this.request<{ card?: RawCardInput }>(
+      `/v1/cards/${encodeURIComponent(cardId)}/snooze`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ duration_minutes: durationMinutes }),
+      },
+    );
+    const cardInput =
+      isRecord(raw) && 'card' in raw && isRecord(raw.card)
+        ? (raw.card as RawCardInput)
+        : (raw as RawCardInput);
+    return mapEdgeCard(cardInput);
   }
 
   async createCard(payload: CreateCardPayload): Promise<Card> {
