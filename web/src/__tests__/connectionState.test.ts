@@ -96,7 +96,31 @@ describe('App connection/auth states', () => {
     const text = container.textContent ?? '';
     expect(text).toContain('Demo Mode');
     expect(text).toMatch(/sample/i);
+    expect(text).toContain('Keep the decisions. Delegate the grind.');
+    expect(text).toContain('Outbound-only, zero open ports');
     expect(text).toContain('Enforce strict Last-Event-ID cursor resume');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not render CockpitHero when connected to a live API URL', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ cards: [], presence: [], standards: [], schedules: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(
+        createElement(App, {
+          initialConfig: presetConfig(),
+          initialToken: 'placeholder-live-token',
+          initialTab: 'inbox',
+        }),
+      );
+    });
+    await flush();
+
+    const text = container.textContent ?? '';
+    expect(text).not.toContain('Keep the decisions. Delegate the grind.');
   });
 });

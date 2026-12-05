@@ -166,6 +166,27 @@ describe('web <-> edge in-process contract', () => {
     expect(createdStd.tags).toEqual(['security']);
     expect(createdStd.category).toBe('security');
 
+    await expect(
+      builderClient.createStandard({
+        title: 'Builder rule',
+        category: 'security',
+        body: 'Should be rejected with 403.',
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    const snoozedCard = await ownerClient.snoozeCard(blockedCard.id, 120).catch((err) => err);
+    expect((snoozedCard as { status: number }).status).toBe(409);
+
+    const reviewCard2 = await ownerClient.createCard({
+      title: 'Snoozable review card',
+      status: 'review',
+      lease_agent: '@builder-1',
+    });
+    const snoozedOk = await ownerClient.snoozeCard(reviewCard2.id, 120);
+    expect(snoozedOk.snoozed_until).toBeTruthy();
+    const unsnoozedOk = await ownerClient.snoozeCard(reviewCard2.id, null);
+    expect(unsnoozedOk.snoozed_until).toBeNull();
+
     const standards = await ownerClient.getStandards('CORS');
     expect(standards.some((s) => s.id === createdStd.id)).toBe(true);
 

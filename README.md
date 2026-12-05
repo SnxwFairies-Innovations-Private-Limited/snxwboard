@@ -1,23 +1,22 @@
 # snxwboard
 
-**One live screen for every coding agent you run.**
+**Keep the decisions. Delegate the grind.**
 
 [![ci](https://github.com/snxwfairies/snxwboard/actions/workflows/ci.yml/badge.svg)](https://github.com/snxwfairies/snxwboard/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-You have Claude Code in three terminals and lose track of which one is waiting for you. snxwboard shows every
-session on one board: what each agent is doing right now, which tool it is running, which ones failed, and which
-ones are blocked on you, sorted to the top.
+An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, and OpenCode — protecting human attention, blocking self-approving agents (`403`), and turning your exact taste into permanent MCP standards (`snxw://standards`).
 
-- **Local-first.** One small Go binary and one SQLite file. It binds `127.0.0.1`, rejects non-loopback `Host`/`Origin`
-  headers by default (DNS-rebinding defence), and needs a per-install token.
+- **Outbound-only, zero open ports.** One small Go binary and one SQLite WAL file bind `127.0.0.1`, reject non-loopback `Host`/`Origin` headers (DNS-rebinding defence), and sync outbound over signed gzip + SSE to Cloudflare Workers (`edge/`) with zero exposed ports.
+- **Human-paced Review Inbox.** Configurable `MAX_NEEDS_YOU` WIP cap pauses new agent `claim_lease` calls when your queue fills, with one-tap `Approve`, `Revise`, `Snooze 2h`, and `Revert`.
+- **Fail-closed 403 governance & dependency frontier.** Builders can never approve their own cards or write `snxw://standards`, and `card_dependencies` blocks downstream claims until prerequisite cards are `done`.
 - **No telemetry.** None, not even opt-out. Cloud sync is completely off unless explicitly configured.
 - **Secrets stay out.** API keys, tokens, passwords and `.env` values in tool input are redacted before anything
   is stored or forwarded.
 - **Never slows your agent.** Claude Code pushes lifecycle events over native HTTP hooks with a 2 s timeout;
   OpenCode streams live bus events asynchronously over SSE when `OPENCODE_SERVER_URL` is set; Codex and OpenCode
   connect to the board's MCP tools over Streamable HTTP `POST /mcp`. If snxwboard is down, your agents carry on.
-- **Keyboard-first.** `j`/`k` to move, `w` for the next session waiting for you, `/` to filter.
+- **Keyboard-first.** `j`/`k` to move, `a` approve, `f` revise, `z` snooze 2h, `u` revert, `/` command palette.
 
 > **Status: pre-alpha.** Claude Code (including multi-profile), Codex, OpenCode, Streamable HTTP + stdio MCP, and
 > optional hosted control plane sync work today; see [ROADMAP.md](ROADMAP.md). Expect breaking changes before v0.1.

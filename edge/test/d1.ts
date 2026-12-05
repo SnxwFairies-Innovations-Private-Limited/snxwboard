@@ -1,7 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
-const SCHEMA = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
+const MIGRATIONS_DIR = fileURLToPath(new URL("../migrations", import.meta.url));
+const SCHEMA = readdirSync(MIGRATIONS_DIR)
+  .filter((file) => file.endsWith(".sql"))
+  .sort()
+  .map((file) => readFileSync(join(MIGRATIONS_DIR, file), "utf8"))
+  .join("\n");
 
 function normalise(value: unknown): unknown {
   if (value === undefined) return null;

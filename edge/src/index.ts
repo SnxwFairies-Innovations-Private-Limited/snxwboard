@@ -12,7 +12,15 @@ import type {
 } from "./types";
 import { CARD_STATUSES, PRESENCE_STATUSES, ROLES } from "./types";
 import { canActFor, isPrivileged, requireAuth, sha256Hex } from "./auth";
-import { auditStmt, createMessage, hubStub } from "./core";
+import {
+  auditStmt,
+  broadcast,
+  createMessage,
+  getOpenBlockersByCard,
+  getOpenBlockersForCard,
+  getWipCapState,
+  hubStub,
+} from "./core";
 import {
   errorBody,
   escapeLike,
@@ -200,6 +208,12 @@ app.get("/v1/cards", async (c) => {
     binds.push(status);
   }
 
+  if (c.req.query("ready") === "true") {
+    conditions.push(
+      "status = 'ready' AND NOT EXISTS (SELECT 1 FROM card_dependencies d JOIN cards b ON b.id = d.blocker_id WHERE d.blocked_id = cards.id AND b.status <> 'done')",
+    );
+  }
+
   for (const [param, column] of [
     ["assignee", "assignee"],
     ["lease_agent", "lease_agent"],
@@ -220,7 +234,18 @@ app.get("/v1/cards", async (c) => {
     .bind(...binds, limit)
     .all<CardRow>();
 
-  return c.json({ cards: rows.results ?? [] });
+  const cardRows = rows.results ?? [];
+  const blockersByCard = await getOpenBlockersByCard(
+    c.env.DB,
+    cardRows.map((row) => row.id),
+  );
+  const cards = cardRows.map((row) => ({
+    ...row,
+    blocked_by: blockersByCard.get(row.id) ?? [],
+  }));
+  const wipCap = await getWipCapState(c.env);
+
+  return c.json({ cards, wip_cap: wipCap });
 });
 
 app.post("/v1/cards", async (c) => {
@@ -254,14 +279,47 @@ app.post("/v1/cards", async (c) => {
     return jsonError(c, 403, "forbidden", "Only owner/admin may lease a card to another handle");
   }
 
+  const blockerIds: string[] = [];
+  if (body.blocked_by !== undefined) {
+    if (!Array.isArray(body.blocked_by) || body.blocked_by.length > 20) {
+      return jsonError(c, 400, "invalid_dependency", "blocked_by must be an array of at most 20 card IDs");
+    }
+    const seen = new Set<string>();
+    for (const rawId of body.blocked_by) {
+      if (typeof rawId !== "string" || !rawId.trim()) {
+        return jsonError(c, 400, "invalid_dependency", "blocked_by entries must be non-empty strings");
+      }
+      const trimmed = rawId.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        blockerIds.push(trimmed);
+      }
+    }
+  }
+
+  let openBlockerIds: string[] = [];
+  if (blockerIds.length > 0) {
+    const placeholders = blockerIds.map(() => "?").join(", ");
+    const existing = await c.env.DB.prepare(
+      `SELECT id, status FROM cards WHERE id IN (${placeholders})`,
+    )
+      .bind(...blockerIds)
+      .all<{ id: string; status: CardStatus }>();
+    const foundMap = new Map((existing.results ?? []).map((row) => [row.id, row.status]));
+    if (foundMap.size !== blockerIds.length) {
+      return jsonError(c, 400, "invalid_dependency", "One or more blocked_by card IDs do not exist");
+    }
+    openBlockerIds = blockerIds.filter((id) => foundMap.get(id) !== "done");
+  }
+
   const now = nowIso();
   const cardId = newId("card");
   const leaseExpiresAt = leaseAgent ? new Date(Date.now() + 900_000).toISOString() : null;
   const statements = [
     c.env.DB.prepare(
       `INSERT INTO cards
-         (id, title, description, status, assignee, lease_agent, lease_expires_at, revision_token, version, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+         (id, title, description, status, assignee, lease_agent, lease_expires_at, snoozed_until, revision_token, version, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?)
        RETURNING *`,
     ).bind(
       cardId,
@@ -287,22 +345,23 @@ app.post("/v1/cards", async (c) => {
       }),
     );
   }
+  for (const blockerId of blockerIds) {
+    statements.push(
+      c.env.DB.prepare(
+        `INSERT INTO card_dependencies (blocker_id, blocked_id, created_by, created_at)
+         VALUES (?, ?, ?, ?)`,
+      ).bind(blockerId, cardId, identity.handle, now),
+    );
+  }
 
   const results = await c.env.DB.batch(statements);
   const card = (results[0]?.results?.[0] ?? null) as CardRow | null;
   if (!card) throw new Error("card insert returned no row");
 
-  try {
-    await hubStub(c.env).fetch("https://workspace-hub/broadcast", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ event: "card", data: card }),
-    });
-  } catch (error) {
-    console.error("workspace hub card broadcast failed", error);
-  }
+  const cardWithDeps = { ...card, blocked_by: openBlockerIds };
+  await broadcast(c.env, "card", cardWithDeps);
 
-  return c.json({ card });
+  return c.json({ card: cardWithDeps });
 });
 
 app.post("/v1/cards/:id/decision", async (c) => {
@@ -350,7 +409,7 @@ app.post("/v1/cards/:id/decision", async (c) => {
   const statements = [
     c.env.DB.prepare(
       `UPDATE cards
-          SET status = ?, lease_agent = NULL, lease_expires_at = NULL,
+          SET status = ?, lease_agent = NULL, lease_expires_at = NULL, snoozed_until = NULL,
               revision_token = ?, version = version + 1, updated_at = ?
         WHERE id = ? AND version = ?
         RETURNING *`,
@@ -433,42 +492,192 @@ app.post("/v1/cards/:id/decision", async (c) => {
     ? ((results[action === "revise" ? 3 : 2]?.results?.[0] ?? null) as StandardRow | null)
     : null;
 
-  try {
-    await hubStub(c.env).fetch("https://workspace-hub/broadcast", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ event: "card", data: updated }),
+  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id);
+  const updatedWithDeps = { ...updated, blocked_by: blockedBy };
+
+  await broadcast(c.env, "card", updatedWithDeps);
+  if (message) {
+    await broadcast(c.env, "message", {
+      seq: message.seq,
+      id: message.id,
+      thread_id: message.thread_id,
+      card_id: message.card_id,
+      from_handle: message.from_handle,
+      to_handle: message.to_handle,
+      command: message.command,
+      body: message.body,
+      status: message.status,
+      created_at: message.created_at,
     });
-    if (message) {
-      await hubStub(c.env).fetch("https://workspace-hub/broadcast", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          event: "message",
-          data: {
-            seq: message.seq,
-            id: message.id,
-            thread_id: message.thread_id,
-            card_id: message.card_id,
-            from_handle: message.from_handle,
-            to_handle: message.to_handle,
-            command: message.command,
-            body: message.body,
-            status: message.status,
-            created_at: message.created_at,
-          },
-        }),
-      });
-    }
-  } catch (error) {
-    console.error("workspace hub decision broadcast failed", error);
   }
 
   return c.json({
-    card: updated,
+    card: updatedWithDeps,
     ...(message ? { message: { seq: message.seq, id: message.id, status: message.status } } : {}),
     ...(standard ? { standard } : {}),
   });
+});
+
+app.post("/v1/cards/:id/snooze", async (c) => {
+  const identity = c.get("identity");
+  if (!isPrivileged(identity)) {
+    return jsonError(c, 403, "forbidden", "Only owner or admin may snooze cards");
+  }
+
+  const cardId = c.req.param("id");
+  const parsed = await readJsonObject(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.value;
+
+  const card = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ?")
+    .bind(cardId)
+    .first<CardRow>();
+  if (!card) return jsonError(c, 404, "not_found", "Card not found");
+
+  const unsnooze =
+    body.duration_minutes === null || body.duration_minutes === 0 || body.until === null;
+  let snoozedUntil: string | null = null;
+  if (!unsnooze) {
+    if (card.status !== "review") {
+      return jsonError(c, 409, "invalid_status", "Only cards in review may be snoozed");
+    }
+    const rawDuration = body.duration_minutes;
+    let durationMinutes = 120;
+    if (rawDuration !== undefined) {
+      if (
+        typeof rawDuration !== "number" ||
+        !Number.isInteger(rawDuration) ||
+        rawDuration < 5 ||
+        rawDuration > 10_080
+      ) {
+        return jsonError(
+          c,
+          400,
+          "invalid_duration",
+          "duration_minutes must be an integer between 5 and 10080, or null to unsnooze",
+        );
+      }
+      durationMinutes = rawDuration;
+    }
+    snoozedUntil = new Date(Date.now() + durationMinutes * 60_000).toISOString();
+  }
+
+  const now = nowIso();
+  const revision = newId("rev");
+  const nextVersion = card.version + 1;
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE cards
+          SET snoozed_until = ?, revision_token = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND version = ?
+        RETURNING *`,
+    ).bind(snoozedUntil, revision, now, cardId, card.version),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'card.snooze', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)`,
+    ).bind(
+      newId("aud"),
+      identity.handle,
+      cardId,
+      JSON.stringify({ snoozed_until: snoozedUntil }),
+      now,
+      cardId,
+      revision,
+      nextVersion,
+    ),
+  ]);
+
+  const updated = (results[0]?.results?.[0] ?? null) as CardRow | null;
+  if (!updated) {
+    return jsonError(c, 409, "version_conflict", "Card changed while applying snooze");
+  }
+
+  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id);
+  const updatedWithDeps = { ...updated, blocked_by: blockedBy };
+  await broadcast(c.env, "card", updatedWithDeps);
+
+  return c.json({ card: updatedWithDeps });
+});
+
+app.post("/v1/cards/:id/dependencies", async (c) => {
+  const identity = c.get("identity");
+  if (identity.role === "observer") {
+    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
+  }
+
+  const cardId = c.req.param("id");
+  const parsed = await readJsonObject(c);
+  if (!parsed.ok) return parsed.response;
+  const blockerId = optionalString(parsed.value.blocker_id, 200);
+  if (!blockerId) {
+    return jsonError(c, 400, "invalid_dependency", "blocker_id is required");
+  }
+  if (blockerId === cardId) {
+    return jsonError(c, 400, "self_dependency", "A card cannot block itself");
+  }
+
+  const existing = await c.env.DB.prepare("SELECT id FROM cards WHERE id IN (?, ?)")
+    .bind(cardId, blockerId)
+    .all<{ id: string }>();
+  if ((existing.results ?? []).length < 2) {
+    return jsonError(c, 404, "not_found", "Card or blocker card not found");
+  }
+
+  const reverse = await c.env.DB.prepare(
+    "SELECT 1 AS ok FROM card_dependencies WHERE blocker_id = ? AND blocked_id = ?",
+  )
+    .bind(cardId, blockerId)
+    .first<{ ok: number }>();
+  if (reverse) {
+    return jsonError(c, 409, "dependency_cycle", "Dependency would create a cycle");
+  }
+
+  const now = nowIso();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT OR IGNORE INTO card_dependencies (blocker_id, blocked_id, created_by, created_at)
+       VALUES (?, ?, ?, ?)`,
+    ).bind(blockerId, cardId, identity.handle, now),
+    auditStmt(c.env.DB, {
+      actor: identity.handle,
+      action: "card.dependency_add",
+      subject: cardId,
+      detail: { blocker_id: blockerId },
+    }),
+  ]);
+
+  return c.json({ card_id: cardId, blocker_id: blockerId, added: true });
+});
+
+app.delete("/v1/cards/:id/dependencies/:blockerId", async (c) => {
+  const identity = c.get("identity");
+  if (identity.role === "observer") {
+    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
+  }
+
+  const cardId = c.req.param("id");
+  const blockerId = c.req.param("blockerId");
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare("DELETE FROM card_dependencies WHERE blocker_id = ? AND blocked_id = ?").bind(
+      blockerId,
+      cardId,
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'card.dependency_remove', ?, ?, ?
+        WHERE changes() > 0`,
+    ).bind(
+      newId("aud"),
+      identity.handle,
+      cardId,
+      JSON.stringify({ blocker_id: blockerId }),
+      nowIso(),
+    ),
+  ]);
+
+  const deleted = Number(results[0]?.meta?.changes ?? 0) > 0;
+  return c.json({ card_id: cardId, blocker_id: blockerId, deleted });
 });
 
 app.get("/v1/standards", async (c) => {
@@ -500,8 +709,8 @@ app.post("/v1/standards", async (c) => {
   if (!parsed.ok) return parsed.response;
   const body = parsed.value;
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
+  if (!isPrivileged(identity)) {
+    return jsonError(c, 403, "forbidden", "Only owner or admin may create standards");
   }
 
   const title = optionalString(body.title, 300);

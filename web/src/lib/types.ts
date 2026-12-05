@@ -47,11 +47,19 @@ export interface EdgeCardRecord {
   assignee: string | null;
   lease_agent: string | null;
   lease_expires_at: string | null;
+  snoozed_until: string | null;
   revision_token: string;
   version: number;
   created_by: string | null;
   created_at: string;
   updated_at: string;
+  blocked_by?: string[];
+}
+
+export interface WipCapState {
+  active_needs_you: number;
+  max_needs_you: number;
+  paused: boolean;
 }
 
 export interface EdgePresenceRecord {
@@ -138,6 +146,8 @@ export interface Card {
   assignee_handle: string;
   lease_agent: string | null;
   lease_expires_at: string | null;
+  snoozed_until: string | null;
+  blocked_by: string[];
   version: number;
   created_by: string | null;
   reviewer_handle?: string;

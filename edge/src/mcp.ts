@@ -8,7 +8,13 @@ import type {
   PresenceRow,
   StandardRow,
 } from "./types";
-import { createMessage, hubStub, messagePayload } from "./core";
+import {
+  createMessage,
+  getOpenBlockersForCard,
+  getWipCapState,
+  hubStub,
+  messagePayload,
+} from "./core";
 import { canActFor, isPrivileged } from "./auth";
 import {
   PayloadTooLargeError,
@@ -188,10 +194,13 @@ async function whatsRunning(env: Env): Promise<unknown> {
       ORDER BY unread DESC`,
   ).all<{ to_handle: string; unread: number }>();
 
+  const wipCap = await getWipCapState(env);
+
   return {
     presence,
     cards: cards.results ?? [],
     unread: unread.results ?? [],
+    wip_cap: wipCap,
     now: nowIso(),
   };
 }
@@ -209,6 +218,45 @@ async function claimLease(env: Env, identity: Identity, args: Record<string, unk
   }
   const handle = identity.handle;
   const now = nowIso();
+  const currentBefore = await env.DB.prepare("SELECT * FROM cards WHERE id = ?")
+    .bind(cardId)
+    .first<CardRow>();
+  if (!currentBefore) {
+    throw new McpToolError(-32004, "Card not found", 404, { status: 404 });
+  }
+
+  const blockers = await getOpenBlockersForCard(env.DB, cardId);
+  if (blockers.length > 0) {
+    throw new McpToolError(-32011, "Card is blocked by unfinished dependencies", 409, {
+      status: 409,
+      reason: "blocked_by_dependencies",
+      blockers,
+    });
+  }
+
+  if (
+    !isPrivileged(identity) &&
+    currentBefore.lease_agent !== handle &&
+    (currentBefore.status === "triage" ||
+      currentBefore.status === "todo" ||
+      currentBefore.status === "ready")
+  ) {
+    const wipCap = await getWipCapState(env, now);
+    if (wipCap.paused) {
+      throw new McpToolError(
+        -32010,
+        "Human review queue is at WIP cap; wait for Needs You cards to clear before claiming new work",
+        409,
+        {
+          status: 409,
+          reason: "needs_you_wip_cap",
+          active_needs_you: wipCap.active_needs_you,
+          max_needs_you: wipCap.max_needs_you,
+        },
+      );
+    }
+  }
+
   const revision = newId("rev");
   const expires = new Date(Date.now() + ttl * 1000).toISOString();
   const nextVersion = version + 1;
@@ -348,7 +396,7 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
   const results = await env.DB.batch([
     env.DB.prepare(
       `UPDATE cards
-          SET status = ?, revision_token = ?, version = version + 1,
+          SET status = ?, snoozed_until = NULL, revision_token = ?, version = version + 1,
               lease_agent = CASE WHEN ? = 'done' THEN NULL ELSE lease_agent END,
               lease_expires_at = CASE WHEN ? = 'done' THEN NULL ELSE lease_expires_at END,
               updated_at = ?

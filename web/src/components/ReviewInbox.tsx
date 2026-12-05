@@ -7,7 +7,9 @@ import {
   ChevronUp,
   Clock,
   GitBranch,
+  Link2,
   MessageSquareWarning,
+  PauseCircle,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -21,6 +23,7 @@ import type {
   DecisionAction,
   DecisionPayload,
   ReviewerVerdict,
+  WipCapState,
 } from '../lib/types';
 
 export interface ReviewInboxProps {
@@ -32,12 +35,20 @@ export interface ReviewInboxProps {
   reviseCardId: string | null;
   onOpenRevise: (cardId: string | null) => void;
   onDecision: (cardId: string, payload: DecisionPayload) => Promise<void>;
+  onSnooze?: (cardId: string, durationMinutes: number | null) => Promise<void>;
   busyCardId: string | null;
   streamStatus?: AppStreamStatus;
+  wipCap?: WipCapState;
+}
+
+export function isCardSnoozed(card: Card, nowMs = Date.now()): boolean {
+  if (!card.snoozed_until) return false;
+  const parsed = Date.parse(card.snoozed_until);
+  return Number.isFinite(parsed) && parsed > nowMs;
 }
 
 export function isCardAwaitingDecision(card: Card): boolean {
-  return card.status === 'needs_you';
+  return card.status === 'needs_you' && !isCardSnoozed(card);
 }
 
 export function getVisibleInboxCards(cards: Card[], showOtherStatuses: boolean): Card[] {
@@ -134,8 +145,10 @@ export function ReviewInbox({
   reviseCardId,
   onOpenRevise,
   onDecision,
+  onSnooze,
   busyCardId,
   streamStatus,
+  wipCap,
 }: ReviewInboxProps) {
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
@@ -145,6 +158,10 @@ export function ReviewInbox({
 
   const needsYouCards = cards.filter(isCardAwaitingDecision);
   const otherCards = cards.filter((c) => !isCardAwaitingDecision(c));
+  const snoozedCount = cards.filter((c) => c.status === 'needs_you' && isCardSnoozed(c)).length;
+  const maxWip = wipCap?.max_needs_you ?? 5;
+  const activeWip = wipCap?.active_needs_you ?? needsYouCards.length;
+  const wipPaused = wipCap ? wipCap.paused : maxWip > 0 && needsYouCards.length >= maxWip;
   const visibleCards = getVisibleInboxCards(cards, showOtherStatuses);
   const effectiveSelectedCardId =
     selectedCardId && visibleCards.some((c) => c.id === selectedCardId)
@@ -184,6 +201,24 @@ export function ReviewInbox({
               <span className="dot-needs-you h-1.5 w-1.5 rounded-full" />
               {needsYouCards.length} Needs You
             </span>
+            {maxWip > 0 && (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                  wipPaused ? 'signal-needs-you font-semibold' : 'surface-panel text-ink-secondary'
+                }`}
+              >
+                <PauseCircle className="h-3.5 w-3.5" />
+                {wipPaused
+                  ? `WIP cap reached (${activeWip}/${maxWip}) · new claims paused`
+                  : `${activeWip} / ${maxWip} WIP cap`}
+              </span>
+            )}
+            {snoozedCount > 0 && (
+              <span className="surface-panel text-ink-muted inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs">
+                <Clock className="h-3 w-3" />
+                {snoozedCount} snoozed
+              </span>
+            )}
           </div>
           <p className="text-ink-muted mt-1 text-xs">
             One-tap mobile decisions or desktop shortcuts:{' '}
@@ -194,6 +229,8 @@ export function ReviewInbox({
             approve,{' '}
             <kbd className="surface-panel text-ink rounded border px-1 py-0.5 text-[11px]">f</kbd>{' '}
             revise,{' '}
+            <kbd className="surface-panel text-ink rounded border px-1 py-0.5 text-[11px]">z</kbd>{' '}
+            snooze 2h,{' '}
             <kbd className="surface-panel text-ink rounded border px-1 py-0.5 text-[11px]">u</kbd>{' '}
             revert.
           </p>
@@ -248,6 +285,7 @@ export function ReviewInbox({
         <div className="space-y-4">
           {visibleCards.map((card) => {
             const isSelected = card.id === effectiveSelectedCardId;
+            const snoozed = card.status === 'needs_you' && isCardSnoozed(card);
             const awaitingDecision = isCardAwaitingDecision(card);
             const isExpanded = Boolean(expandedDiffs[card.id]);
             const isRevising = awaitingDecision && reviseCardId === card.id;
@@ -289,6 +327,12 @@ export function ReviewInbox({
                         <span className="surface-muted text-ink-muted rounded border px-1.5 py-0.5 font-mono text-[11px]">
                           {card.edge_status} · v{card.version}
                         </span>
+                        {card.blocked_by.length > 0 && (
+                          <span className="signal-failed inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px]">
+                            <Link2 className="h-3 w-3" />
+                            Blocked by {card.blocked_by.length}
+                          </span>
+                        )}
                         {card.files_changed !== undefined && (
                           <span className="font-mono text-[11px]">
                             {card.files_changed}f +{card.additions ?? 0} -{card.deletions ?? 0}
@@ -458,7 +502,7 @@ export function ReviewInbox({
 
                 {awaitingDecision ? (
                   <div
-                    className="surface-muted grid grid-cols-3 gap-2.5 border-t p-3 sm:flex sm:items-center sm:justify-end sm:px-6"
+                    className="surface-muted grid grid-cols-2 gap-2.5 border-t p-3 sm:flex sm:items-center sm:justify-end sm:px-6"
                     onClick={(e) => e.stopPropagation()}
                   >
                     <button
@@ -473,6 +517,21 @@ export function ReviewInbox({
                         u
                       </kbd>
                     </button>
+
+                    {onSnooze && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void onSnooze(card.id, 120)}
+                        className="surface-panel text-ink-secondary inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition hover:opacity-90 disabled:opacity-50 sm:min-h-[38px]"
+                      >
+                        <Clock className="h-3.5 w-3.5" />
+                        <span>Snooze 2h</span>
+                        <kbd className="hidden rounded border border-current/25 px-1 text-[10px] sm:inline">
+                          z
+                        </kbd>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -499,6 +558,30 @@ export function ReviewInbox({
                         a
                       </kbd>
                     </button>
+                  </div>
+                ) : snoozed ? (
+                  <div
+                    className="surface-muted text-ink-muted flex flex-wrap items-center justify-between gap-2 border-t px-5 py-2.5 text-xs sm:px-6"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Clock className="h-3.5 w-3.5" />
+                      Snoozed until{' '}
+                      {new Date(card.snoozed_until!).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    {onSnooze && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void onSnooze(card.id, null)}
+                        className="surface-panel text-ink rounded-lg border px-2.5 py-1 text-xs font-medium transition hover:opacity-90 disabled:opacity-50"
+                      >
+                        Unsnooze
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div

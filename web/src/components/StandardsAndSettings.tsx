@@ -189,7 +189,7 @@ export function StandardsAndSettings({
             <div>
               <h1 className="text-ink text-lg font-semibold tracking-tight">snxw://standards</h1>
               <p className="text-ink-muted text-xs">
-                Engineering rules promoted from revision feedback and shared via MCP.
+                Human-only rules (owner/admin) promoted from revision feedback and shared via MCP.
               </p>
             </div>
           </div>
@@ -347,12 +347,29 @@ export function StandardsAndSettings({
           )}
 
           <div className="space-y-1.5">
-            <label
-              htmlFor="settings-api-url"
-              className="text-ink-secondary block text-xs font-medium"
-            >
-              Edge API URL
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="settings-api-url"
+                className="text-ink-secondary block text-xs font-medium"
+              >
+                Edge API URL
+              </label>
+              {!draftConfig.apiUrl.trim() && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraftConfig((prev) => ({
+                      ...prev,
+                      apiUrl: 'https://api.snxwboard.app',
+                      demoMode: false,
+                    }))
+                  }
+                  className="signal-running rounded border px-2 py-0.5 font-mono text-[11px] font-medium transition hover:opacity-90"
+                >
+                  Use api.snxwboard.app
+                </button>
+              )}
+            </div>
             <div className="flex gap-2">
               <input
                 id="settings-api-url"
@@ -365,7 +382,7 @@ export function StandardsAndSettings({
                     demoMode: e.target.value.trim() === '' ? true : false,
                   }))
                 }
-                placeholder="https://api.example.com"
+                placeholder="https://api.snxwboard.app"
                 className="field-input flex-1 rounded-lg border px-3 py-2 font-mono text-xs"
               />
               <button
