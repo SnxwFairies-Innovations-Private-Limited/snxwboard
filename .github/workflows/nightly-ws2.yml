@@ -9,6 +9,9 @@ concurrency:
   group: nightly-ws2-snxwboard
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   ws2-go-full:
     name: WS2 · Go Race, Cross-Compile, Govulncheck & GoReleaser
