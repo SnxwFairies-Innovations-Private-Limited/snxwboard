@@ -26,5 +26,14 @@ declare module "node:sqlite" {
 }
 
 declare module "node:fs" {
+  export function readdirSync(path: string | URL): string[];
   export function readFileSync(path: string | URL, encoding: "utf8"): string;
+}
+
+declare module "node:url" {
+  export function fileURLToPath(url: string | URL): string;
+}
+
+declare module "node:path" {
+  export function join(...paths: string[]): string;
 }
