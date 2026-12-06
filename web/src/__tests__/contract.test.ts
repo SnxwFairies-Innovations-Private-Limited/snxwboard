@@ -37,8 +37,8 @@ async function loadRealEdge(): Promise<{
   createTestContext: EdgeHarnessModule['createTestContext'];
   seedIdentity: EdgeHarnessModule['seedIdentity'];
 }> {
-  const indexSpecifier = '../../../edge/src/index.ts';
-  const harnessSpecifier = '../../../edge/test/harness.ts';
+  const indexSpecifier = new URL('../../../edge/src/index.ts', import.meta.url).href;
+  const harnessSpecifier = new URL('../../../edge/test/harness.ts', import.meta.url).href;
   const [{ app: edgeApp }, { createTestContext, seedIdentity }] = (await Promise.all([
     import(/* @vite-ignore */ indexSpecifier),
     import(/* @vite-ignore */ harnessSpecifier),
