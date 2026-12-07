@@ -5,7 +5,7 @@ export const ALTITUDE_GRADIENTS = {
   stratosphere: ['#6F96F0', '#628DEC', '#626ACE', '#4854B7'] as const,
 } as const;
 
-export interface SignalToken {
+interface SignalToken {
   fg: string;
   bg: string;
   dot: string;
@@ -37,7 +37,7 @@ export interface ThemeTokens {
   };
 }
 
-export const LIGHT_THEME_TOKENS: ThemeTokens = {
+const LIGHT_THEME_TOKENS: ThemeTokens = {
   canvas: '#F4F8FD',
   surface: '#FFFFFF',
   surfaceMuted: '#EDF3FC',
@@ -82,7 +82,7 @@ export const LIGHT_THEME_TOKENS: ThemeTokens = {
   },
 };
 
-export const DARK_THEME_TOKENS: ThemeTokens = {
+const DARK_THEME_TOKENS: ThemeTokens = {
   canvas: '#0B1026',
   surface: '#121936',
   surfaceMuted: '#182247',

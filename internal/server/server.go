@@ -17,7 +17,6 @@ import (
 
 	"github.com/snxwfairies/snxwboard/internal/fold"
 	"github.com/snxwfairies/snxwboard/internal/mcpboard"
-	"github.com/snxwfairies/snxwboard/internal/redact"
 	"github.com/snxwfairies/snxwboard/internal/store"
 	"github.com/snxwfairies/snxwboard/internal/web"
 )
@@ -83,17 +82,7 @@ func New(opts Options) *Server {
 }
 
 func (s *Server) EnqueueEvent(ev store.Event) bool {
-	if ev.TS == 0 {
-		ev.TS = time.Now().UnixMilli()
-	}
-	if ev.Session == "" {
-		ev.Session = ev.Source
-	}
-	ev.Body = redact.Redact(ev.Body)
-	if len(ev.Body) == 0 {
-		ev.Body = json.RawMessage("null")
-	}
-	return s.enqueue([]store.Event{ev})
+	return s.enqueue([]store.Event{normalizeEvent(ev.Source, ev.Session, ev.Kind, ev.Body, ev.TS)})
 }
 
 func (s *Server) SessionsSnapshot(ctx context.Context) ([]fold.Session, error) {
@@ -273,18 +262,10 @@ func checkBindAddr(addr string) error {
 	if err != nil {
 		return fmt.Errorf("invalid addr %q: %w", addr, err)
 	}
-	if isLoopbackHost(host) || os.Getenv("SNXW_ALLOW_REMOTE") == "1" {
+	if isAllowedLoopbackHost(host) || os.Getenv("SNXW_ALLOW_REMOTE") == "1" {
 		return nil
 	}
 	return fmt.Errorf("refusing to bind non-loopback address %q (set SNXW_ALLOW_REMOTE=1 to override)", addr)
-}
-
-func isLoopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 func waitOrTimeout(ctx context.Context, wg *sync.WaitGroup) error {

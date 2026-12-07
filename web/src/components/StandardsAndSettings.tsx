@@ -11,7 +11,7 @@ import {
   Server,
   Trash2,
 } from 'lucide-react';
-import { SnxwBoardClient } from '../lib/api';
+import { isStreamDisconnected, SnxwBoardClient } from '../lib/api';
 import { sanitizeApiBaseUrl } from '../lib/security';
 import { SafeText } from './SafeText';
 import type {
@@ -41,6 +41,26 @@ function escapeCsvCell(value: string): string {
   }
   return value;
 }
+
+function validateOptionalUrl(
+  raw: string,
+  label: string,
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, url: '' };
+  const safe = sanitizeApiBaseUrl(trimmed);
+  return safe ? { ok: true, url: safe } : { ok: false, error: label + ' must be a valid http:// or https:// URL.' };
+}
+
+const STREAM_LABEL: Record<AppStreamStatus, string> = {
+  demo: 'Zero-Config Demo Mode',
+  connected: 'Connected (Live SSE)',
+  auth_required: 'Sign in required',
+  auth_error: 'Signed out / token rejected',
+  connecting: 'Stream: connecting',
+  reconnecting: 'Stream: reconnecting',
+  closed: 'Stream: closed',
+};
 
 function triggerDownload(filename: string, content: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
@@ -140,26 +160,16 @@ export function StandardsAndSettings({
     e.preventDefault();
     setValidationError(null);
 
-    const rawApi = draftConfig.apiUrl.trim();
-    let cleanedApi = '';
-    if (rawApi) {
-      const safeApi = sanitizeApiBaseUrl(rawApi);
-      if (!safeApi) {
-        setValidationError('Backend API URL must be a valid http:// or https:// URL.');
-        return;
-      }
-      cleanedApi = safeApi;
+    const apiCheck = validateOptionalUrl(draftConfig.apiUrl, 'Backend API URL');
+    if (!apiCheck.ok) {
+      setValidationError(apiCheck.error);
+      return;
     }
 
-    const rawDaemon = draftConfig.localDaemonUrl.trim();
-    let cleanedDaemon = '';
-    if (rawDaemon) {
-      const safeDaemon = sanitizeApiBaseUrl(rawDaemon);
-      if (!safeDaemon) {
-        setValidationError('Local daemon URL must be a valid http:// or https:// URL.');
-        return;
-      }
-      cleanedDaemon = safeDaemon;
+    const daemonCheck = validateOptionalUrl(draftConfig.localDaemonUrl, 'Local daemon URL');
+    if (!daemonCheck.ok) {
+      setValidationError(daemonCheck.error);
+      return;
     }
 
     const rawToken = tokenInputRef.current?.value.trim() ?? '';
@@ -169,10 +179,10 @@ export function StandardsAndSettings({
 
     const next: ConnectionConfig = {
       ...draftConfig,
-      apiUrl: cleanedApi,
+      apiUrl: apiCheck.url,
       ownerHandle: draftConfig.ownerHandle.trim() || '@owner',
-      localDaemonUrl: cleanedDaemon,
-      demoMode: cleanedApi === '' ? true : draftConfig.demoMode,
+      localDaemonUrl: daemonCheck.url,
+      demoMode: apiCheck.url === '' ? true : draftConfig.demoMode,
     };
     setDraftConfig(next);
     onSaveConfig(next, rawToken || undefined);
@@ -288,7 +298,7 @@ export function StandardsAndSettings({
           {standards.length === 0 && (
             <div className="surface-panel rounded-2xl border border-dashed p-6 text-center">
               <p className="text-ink-muted text-xs">
-                {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed'
+                {isStreamDisconnected(streamStatus)
                   ? 'Connect from Settings to load live standards. Sample data is only shown in Demo Mode.'
                   : 'No active standards yet.'}
               </p>
@@ -315,17 +325,7 @@ export function StandardsAndSettings({
           <div className="surface-muted flex items-center justify-between rounded-xl border px-3.5 py-2.5">
             <div className="flex items-center gap-2 text-xs">
               <Radio className="text-ink-secondary h-4 w-4" />
-              <span className="text-ink font-medium">
-                {streamStatus === 'demo'
-                  ? 'Zero-Config Demo Mode'
-                  : streamStatus === 'connected'
-                    ? 'Connected (Live SSE)'
-                    : streamStatus === 'auth_required'
-                      ? 'Sign in required'
-                      : streamStatus === 'auth_error'
-                        ? 'Signed out / token rejected'
-                        : `Stream: ${streamStatus}`}
-              </span>
+              <span className="text-ink font-medium">{STREAM_LABEL[streamStatus]}</span>
             </div>
             <label className="text-ink-secondary flex cursor-pointer items-center gap-1.5 text-xs">
               <input
