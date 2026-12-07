@@ -79,7 +79,7 @@ func (b *localMCPBackend) Ingest(_ context.Context, ev mcpboard.IngestEvent) err
 	if err := checkField("kind", ev.Kind); err != nil {
 		return err
 	}
-	if !b.srv.enqueue([]store.Event{normalizeEvent(source, ev.Session, ev.Kind, ev.Body, 0)}) {
+	if !b.srv.enqueue([]store.Event{normalizeEvent(store.Event{Source: source, Session: ev.Session, Kind: ev.Kind, Body: ev.Body})}) {
 		return errors.New("ingest buffer full")
 	}
 	return nil

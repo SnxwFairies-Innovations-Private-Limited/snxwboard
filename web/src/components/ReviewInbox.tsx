@@ -97,8 +97,10 @@ const RUN_DOT_CLASS = {
   queued: 'dot-needs-you',
 } as const;
 
-function VerdictBadge({ verdict, reviewer }: { verdict: ReviewerVerdict; reviewer?: string }) {
-  const meta = VERDICT_BADGE_UI[verdict];
+export function VerdictBadge({ verdict, reviewer }: { verdict: ReviewerVerdict; reviewer?: string }) {
+  const meta = Object.hasOwn(VERDICT_BADGE_UI, verdict)
+    ? VERDICT_BADGE_UI[verdict]
+    : VERDICT_BADGE_UI.pending;
   const Icon = meta.icon;
   return (
     <span
