@@ -65,21 +65,8 @@ func editCodex(path string, block *string) (bool, error) {
 		return false, nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return false, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
-	}
-	if _, err := os.Stat(path + ".snxw.bak"); len(before) > 0 && errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(path+".snxw.bak", before, 0o600); err != nil {
-			return false, fmt.Errorf("write backup: %w", err)
-		}
-	}
-	tmp := path + ".snxw.tmp"
-	if err := os.WriteFile(tmp, after, 0o600); err != nil {
-		return false, fmt.Errorf("write %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return false, fmt.Errorf("replace %s: %w", path, err)
+	if err := writeFileWithBackup(path, before, after); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -192,6 +179,42 @@ func mergeTOMLSection(before []byte, block *string) ([]byte, error) {
 	return []byte(res), nil
 }
 
+type tomlQuoteState struct {
+	inDouble bool
+	inSingle bool
+	escaped  bool
+}
+
+func (q *tomlQuoteState) step(c byte) bool {
+	if q.escaped {
+		q.escaped = false
+		return true
+	}
+	if q.inDouble {
+		if c == '\\' {
+			q.escaped = true
+		} else if c == '"' {
+			q.inDouble = false
+		}
+		return true
+	}
+	if q.inSingle {
+		if c == '\'' {
+			q.inSingle = false
+		}
+		return true
+	}
+	switch c {
+	case '"':
+		q.inDouble = true
+		return true
+	case '\'':
+		q.inSingle = true
+		return true
+	}
+	return false
+}
+
 func parseTOMLTableHeader(line string) ([]string, bool) {
 	s := strings.TrimSpace(line)
 	if !strings.HasPrefix(s, "[") {
@@ -202,44 +225,18 @@ func parseTOMLTableHeader(line string) ([]string, bool) {
 	if double {
 		startIdx = 2
 	}
-	inDouble, inSingle, escaped := false, false, false
+	var qs tomlQuoteState
 	closeIdx := -1
 	for i := startIdx; i < len(s); i++ {
 		c := s[i]
-		if escaped {
-			escaped = false
+		if qs.step(c) {
 			continue
 		}
-		if inDouble {
-			if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
-		case ']':
-			if double {
-				if i+1 < len(s) && s[i+1] == ']' {
-					closeIdx = i
-				}
-			} else {
+		if c == ']' {
+			if !double || (i+1 < len(s) && s[i+1] == ']') {
 				closeIdx = i
+				break
 			}
-		}
-		if closeIdx >= 0 {
-			break
 		}
 	}
 	if closeIdx < 0 {
@@ -261,39 +258,18 @@ func parseTOMLKeyValue(line string) ([]string, string, bool) {
 	if s == "" || strings.HasPrefix(s, "#") || strings.HasPrefix(s, "[") {
 		return nil, "", false
 	}
-	inDouble, inSingle, escaped := false, false, false
+	var qs tomlQuoteState
 	eqIdx := -1
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if escaped {
-			escaped = false
+		if qs.step(c) {
 			continue
 		}
-		if inDouble {
-			if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
-		case '#':
+		if c == '#' {
 			return nil, "", false
-		case '=':
-			eqIdx = i
 		}
-		if eqIdx >= 0 {
+		if c == '=' {
+			eqIdx = i
 			break
 		}
 	}
@@ -394,35 +370,16 @@ func isSingleLineTOMLValue(rhs string) bool {
 		delim := rhs[:3]
 		return strings.Contains(rhs[3:], delim)
 	}
-	inDouble, inSingle, escaped := false, false, false
+	var qs tomlQuoteState
 	braces, brackets := 0, 0
 	for i := 0; i < len(rhs); i++ {
 		c := rhs[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inDouble {
-			if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
+		if qs.step(c) {
 			continue
 		}
 		switch c {
 		case '#':
 			return braces == 0 && brackets == 0
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
 		case '{':
 			braces++
 		case '}':
@@ -439,7 +396,7 @@ func isSingleLineTOMLValue(rhs string) bool {
 			}
 		}
 	}
-	return !inDouble && !inSingle && braces == 0 && brackets == 0
+	return !qs.inDouble && !qs.inSingle && braces == 0 && brackets == 0
 }
 
 func isCodexSnxwPath(path []string) bool {

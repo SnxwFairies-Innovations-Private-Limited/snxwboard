@@ -98,32 +98,44 @@ export async function readCappedBody(
   return readStreamCapped(request.body, maxBytes);
 }
 
-export async function readJsonObject(
-  c: Context<AppEnv>,
+export type JsonRecordResult =
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; status: 400 | 413; code: string; message: string };
+
+export async function readCappedJsonRecord(
+  request: Request,
   maxBytes = 256 * 1024,
-): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
+): Promise<JsonRecordResult> {
   let raw: Uint8Array<ArrayBuffer>;
   try {
-    raw = await readCappedBody(c.req.raw, maxBytes);
+    raw = await readCappedBody(request, maxBytes);
   } catch (error) {
     if (error instanceof PayloadTooLargeError) {
-      return {
-        ok: false,
-        response: jsonError(c, 413, "payload_too_large", "Request body is too large"),
-      };
+      return { ok: false, status: 413, code: "payload_too_large", message: "Request body is too large" };
     }
-    return { ok: false, response: jsonError(c, 400, "bad_body", "Could not read request body") };
+    return { ok: false, status: 400, code: "bad_body", message: "Could not read request body" };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder().decode(raw));
   } catch {
-    return { ok: false, response: jsonError(c, 400, "invalid_json", "Body is not valid JSON") };
+    return { ok: false, status: 400, code: "invalid_json", message: "Body is not valid JSON" };
   }
   if (!isRecord(parsed)) {
-    return { ok: false, response: jsonError(c, 400, "invalid_json", "Body must be a JSON object") };
+    return { ok: false, status: 400, code: "invalid_json", message: "Body must be a JSON object" };
   }
   return { ok: true, value: parsed };
+}
+
+export async function readJsonObject(
+  c: Context<AppEnv>,
+  maxBytes = 256 * 1024,
+): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
+  const result = await readCappedJsonRecord(c.req.raw, maxBytes);
+  if (!result.ok) {
+    return { ok: false, response: jsonError(c, result.status, result.code, result.message) };
+  }
+  return result;
 }
 
 export function parsePositiveInt(value: unknown, fallback: number, min = 1, max = 1000): number {

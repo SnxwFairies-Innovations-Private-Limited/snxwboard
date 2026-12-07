@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { CalendarClock, Cpu, GitBranch, Plus, Trash2 } from 'lucide-react';
+import { isStreamDisconnected } from '../lib/api';
 import { KNOWN_COMMANDS, KNOWN_HANDLES } from '../lib/quickCapture';
 import { SafeText } from './SafeText';
 import type {
@@ -19,34 +20,15 @@ export interface FleetAndSchedulesProps {
   streamStatus?: AppStreamStatus;
 }
 
-function statusPill(status: AgentPresenceStatus): { dot: string; label: string; badge: string } {
-  switch (status) {
-    case 'running':
-      return {
-        dot: 'dot-running animate-pulse',
-        label: 'Running',
-        badge: 'signal-running',
-      };
-    case 'waiting':
-      return {
-        dot: 'dot-needs-you',
-        label: 'Waiting',
-        badge: 'signal-needs-you',
-      };
-    case 'online':
-      return {
-        dot: 'dot-shipped',
-        label: 'Online',
-        badge: 'signal-shipped',
-      };
-    default:
-      return {
-        dot: 'dot-failed',
-        label: 'Offline',
-        badge: 'signal-failed',
-      };
-  }
-}
+const PRESENCE_PILL: Record<
+  AgentPresenceStatus,
+  { dot: string; label: string; badge: string }
+> = {
+  running: { dot: 'dot-running animate-pulse', label: 'Running', badge: 'signal-running' },
+  waiting: { dot: 'dot-needs-you', label: 'Waiting', badge: 'signal-needs-you' },
+  online: { dot: 'dot-shipped', label: 'Online', badge: 'signal-shipped' },
+  offline: { dot: 'dot-failed', label: 'Offline', badge: 'signal-failed' },
+};
 
 export function FleetAndSchedules({
   presence,
@@ -105,7 +87,7 @@ export function FleetAndSchedules({
         {presence.length === 0 ? (
           <div className="surface-panel rounded-2xl border border-dashed p-8 text-center">
             <p className="text-ink-muted text-xs">
-              {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed'
+              {isStreamDisconnected(streamStatus)
                 ? 'Connect from Settings to load live fleet presence. Sample data is only shown in Demo Mode.'
                 : 'No agents have published presence yet. Connected daemons report via POST /v1/presence.'}
             </p>
@@ -113,7 +95,7 @@ export function FleetAndSchedules({
         ) : (
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {presence.map((node) => {
-              const pill = statusPill(node.status);
+              const pill = PRESENCE_PILL[node.status];
               return (
                 <div key={node.id} className="surface-panel rounded-2xl border p-4">
                   <div className="flex items-start justify-between gap-2">
@@ -292,7 +274,7 @@ export function FleetAndSchedules({
             ))}
             {schedules.length === 0 && (
               <p className="text-ink-muted p-6 text-center text-xs">
-                {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed'
+                {isStreamDisconnected(streamStatus)
                   ? 'Connect from Settings to load live schedules. Sample data is only shown in Demo Mode.'
                   : 'No recurring schedules configured yet.'}
               </p>

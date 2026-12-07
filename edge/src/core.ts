@@ -1,6 +1,6 @@
 import type { D1Database, DurableObjectStub } from "@cloudflare/workers-types";
-import type { Env, MessageRow } from "./types";
-import { newId, nowIso } from "./http";
+import type { Env, MessageRow, StandardRow } from "./types";
+import { escapeLike, newId, nowIso } from "./http";
 
 export function hubStub(env: Env): DurableObjectStub {
   const name = env.WORKSPACE_ID?.trim() || "workspace";
@@ -106,7 +106,7 @@ export interface WipCapState {
   paused: boolean;
 }
 
-export function resolveMaxNeedsYou(raw: string | undefined): number {
+function resolveMaxNeedsYou(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return 5;
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === "0" || trimmed === "off") return 0;
@@ -115,7 +115,7 @@ export function resolveMaxNeedsYou(raw: string | undefined): number {
   return parsed;
 }
 
-export async function countActiveNeedsYou(db: D1Database, now = nowIso()): Promise<number> {
+async function countActiveNeedsYou(db: D1Database, now = nowIso()): Promise<number> {
   const row = await db
     .prepare(
       `SELECT COUNT(*) AS c
@@ -176,6 +176,26 @@ export async function getOpenBlockersForCard(db: D1Database, cardId: string): Pr
   return (rows.results ?? []).map((row) => row.blocker_id);
 }
 
-export async function audit(db: D1Database, input: AuditInput): Promise<void> {
-  await auditStmt(db, input).run();
+export async function listActiveStandards(
+  db: D1Database,
+  query: string | undefined,
+  limit: number,
+): Promise<StandardRow[]> {
+  if (query) {
+    const pattern = `%${escapeLike(query)}%`;
+    const rows = await db
+      .prepare(
+        `SELECT * FROM standards
+          WHERE status = 'active' AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
+          ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .bind(pattern, pattern, limit)
+      .all<StandardRow>();
+    return rows.results ?? [];
+  }
+  const rows = await db
+    .prepare("SELECT * FROM standards WHERE status = 'active' ORDER BY updated_at DESC LIMIT ?")
+    .bind(limit)
+    .all<StandardRow>();
+  return rows.results ?? [];
 }

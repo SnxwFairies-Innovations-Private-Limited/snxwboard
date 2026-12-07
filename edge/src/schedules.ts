@@ -1,7 +1,7 @@
 import { Cron } from "croner";
 import type { Env, MessageRow, ScheduleRow } from "./types";
 import { messagePayload, broadcast } from "./core";
-import { newId, nowIso } from "./http";
+import { newId } from "./http";
 
 function compile(cron: string): Cron {
   const trimmed = cron.trim();
@@ -31,7 +31,7 @@ export function isValidCron(cron: string): boolean {
   }
 }
 
-export const MAX_DUE_PER_TICK = 20;
+const MAX_DUE_PER_TICK = 20;
 
 export async function runDueSchedules(env: Env, now = new Date()): Promise<{ fired: number }> {
   const nowStr = now.toISOString();
