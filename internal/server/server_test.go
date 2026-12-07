@@ -600,6 +600,55 @@ func TestBindAddr(t *testing.T) {
 	}
 }
 
+func TestCheckBindAddrTable(t *testing.T) {
+	cases := []struct {
+		addr     string
+		loopback bool
+	}{
+		{"localhost:7777", true},
+		{"127.0.0.1:7777", true},
+		{"[::1]:7777", true},
+		{":7777", false},
+		{"0.0.0.0:7777", false},
+		{"[::]:7777", false},
+		{"example.com:7777", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.addr, func(t *testing.T) {
+			t.Setenv("SNXW_ALLOW_REMOTE", "")
+			err := checkBindAddr(tc.addr)
+			if tc.loopback && err != nil {
+				t.Errorf("checkBindAddr(%q) = %v, want nil", tc.addr, err)
+			}
+			if !tc.loopback && err == nil {
+				t.Errorf("checkBindAddr(%q) = nil, want error", tc.addr)
+			}
+			t.Setenv("SNXW_ALLOW_REMOTE", "1")
+			if err := checkBindAddr(tc.addr); err != nil {
+				t.Errorf("checkBindAddr(%q) with SNXW_ALLOW_REMOTE=1 = %v, want nil", tc.addr, err)
+			}
+		})
+	}
+}
+
+func TestEnqueueEventKeepsFields(t *testing.T) {
+	s, st := newTestServer(t, 1<<10)
+	body := json.RawMessage(`{"n":1}`)
+	if !s.EnqueueEvent(store.Event{TS: 42, Source: "src", Session: "sess", Kind: "k", Body: body}) {
+		t.Fatal("EnqueueEvent returned false")
+	}
+	if !s.EnqueueEvent(store.Event{Source: "src2", Kind: "k2"}) {
+		t.Fatal("EnqueueEvent returned false")
+	}
+	evs := waitForEvents(t, st, 2)
+	if evs[0].TS != 42 || evs[0].Source != "src" || evs[0].Session != "sess" || evs[0].Kind != "k" || string(evs[0].Body) != `{"n":1}` {
+		t.Errorf("event 0 = %+v, want all fields passed through", evs[0])
+	}
+	if evs[1].TS == 0 || evs[1].Session != "src2" || string(evs[1].Body) != "null" {
+		t.Errorf("event 1 = %+v, want TS set, Session defaulted to Source, Body null", evs[1])
+	}
+}
+
 func TestNonLoopbackBindRefused(t *testing.T) {
 	t.Setenv("SNXW_ALLOW_REMOTE", "")
 	s, _ := newTestServer(t, 0)

@@ -82,7 +82,7 @@ func New(opts Options) *Server {
 }
 
 func (s *Server) EnqueueEvent(ev store.Event) bool {
-	return s.enqueue([]store.Event{normalizeEvent(ev.Source, ev.Session, ev.Kind, ev.Body, ev.TS)})
+	return s.enqueue([]store.Event{normalizeEvent(ev)})
 }
 
 func (s *Server) SessionsSnapshot(ctx context.Context) ([]fold.Session, error) {
@@ -257,12 +257,20 @@ func (s *Server) authorized(r *http.Request) bool {
 	return ok && s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
 }
 
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func checkBindAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("invalid addr %q: %w", addr, err)
 	}
-	if isAllowedLoopbackHost(host) || os.Getenv("SNXW_ALLOW_REMOTE") == "1" {
+	if isLoopbackHost(host) || os.Getenv("SNXW_ALLOW_REMOTE") == "1" {
 		return nil
 	}
 	return fmt.Errorf("refusing to bind non-loopback address %q (set SNXW_ALLOW_REMOTE=1 to override)", addr)
