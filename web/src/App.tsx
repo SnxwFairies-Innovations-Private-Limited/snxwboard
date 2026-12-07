@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   BookOpen,
   Inbox,
@@ -9,18 +10,144 @@ import {
   Sun,
   Zap,
 } from 'lucide-react';
-import { CommandPalette } from './components/CommandPalette';
 import { CockpitHero } from './components/CockpitHero';
-import { DeliveryBoard } from './components/DeliveryBoard';
-import { FleetAndSchedules } from './components/FleetAndSchedules';
-import { QuickCaptureModal } from './components/QuickCaptureModal';
 import {
   buildDecisionPayload,
   getVisibleInboxCards,
   isCardAwaitingDecision,
   ReviewInbox,
 } from './components/ReviewInbox';
-import { StandardsAndSettings } from './components/StandardsAndSettings';
+
+let commandPalettePromise: Promise<{ default: typeof import('./components/CommandPalette').CommandPalette }> | null = null;
+const loadCommandPalette = () =>
+  (commandPalettePromise ??= import('./components/CommandPalette')
+    .then((m) => ({ default: m.CommandPalette }))
+    .catch((err) => {
+      commandPalettePromise = null;
+      throw err;
+    }));
+
+let deliveryBoardPromise: Promise<{ default: typeof import('./components/DeliveryBoard').DeliveryBoard }> | null = null;
+const loadDeliveryBoard = () =>
+  (deliveryBoardPromise ??= import('./components/DeliveryBoard')
+    .then((m) => ({ default: m.DeliveryBoard }))
+    .catch((err) => {
+      deliveryBoardPromise = null;
+      throw err;
+    }));
+
+let fleetAndSchedulesPromise: Promise<{ default: typeof import('./components/FleetAndSchedules').FleetAndSchedules }> | null = null;
+const loadFleetAndSchedules = () =>
+  (fleetAndSchedulesPromise ??= import('./components/FleetAndSchedules')
+    .then((m) => ({ default: m.FleetAndSchedules }))
+    .catch((err) => {
+      fleetAndSchedulesPromise = null;
+      throw err;
+    }));
+
+let quickCapturePromise: Promise<{ default: typeof import('./components/QuickCaptureModal').QuickCaptureModal }> | null = null;
+const loadQuickCaptureModal = () =>
+  (quickCapturePromise ??= import('./components/QuickCaptureModal')
+    .then((m) => ({ default: m.QuickCaptureModal }))
+    .catch((err) => {
+      quickCapturePromise = null;
+      throw err;
+    }));
+
+let standardsPromise: Promise<{ default: typeof import('./components/StandardsAndSettings').StandardsAndSettings }> | null = null;
+const loadStandardsAndSettings = () =>
+  (standardsPromise ??= import('./components/StandardsAndSettings')
+    .then((m) => ({ default: m.StandardsAndSettings }))
+    .catch((err) => {
+      standardsPromise = null;
+      throw err;
+    }));
+
+const CommandPalette = lazy(loadCommandPalette);
+const DeliveryBoard = lazy(loadDeliveryBoard);
+const FleetAndSchedules = lazy(loadFleetAndSchedules);
+const QuickCaptureModal = lazy(loadQuickCaptureModal);
+const StandardsAndSettings = lazy(loadStandardsAndSettings);
+
+const TAB_PRELOADERS: Partial<Record<SurfaceTab, () => Promise<unknown>>> = {
+  board: loadDeliveryBoard,
+  fleet: loadFleetAndSchedules,
+  standards: loadStandardsAndSettings,
+};
+
+export function prefetchTab(id: SurfaceTab) {
+  const loader = TAB_PRELOADERS[id];
+  if (loader) void loader().catch(() => {});
+}
+
+export class ChunkLoadErrorBoundary extends Component<
+  { children: ReactNode; label: string },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          className="surface-panel flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-2xl border px-4 py-8 text-center"
+        >
+          <p className="text-ink text-sm font-semibold">Couldn't load {this.props.label}.</p>
+          <p className="text-ink-muted max-w-sm text-xs">
+            A new version may have been deployed. Reload to fetch the latest files.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90"
+          >
+            Reload page
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function TabSkeleton({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      className="surface-panel min-h-[320px] flex flex-col items-center justify-center gap-2 rounded-2xl border px-4 py-8 text-xs text-ink-muted"
+    >
+      <div
+        className="h-5 w-5 rounded-full border-2 border-current border-t-transparent animate-spin motion-reduce:animate-none"
+        aria-hidden
+      />
+      <span>{label}</span>
+    </div>
+  );
+}
+
+function ModalLoadingOverlay({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      className="fixed right-4 bottom-20 z-50 surface-panel flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium text-ink shadow-lg md:bottom-6"
+    >
+      <span
+        className="h-3.5 w-3.5 rounded-full border-2 border-current border-t-transparent animate-spin motion-reduce:animate-none"
+        aria-hidden
+      />
+      <span>{label}</span>
+    </div>
+  );
+}
 import {
   ApiError,
   mapBoardStatusToEdge,
@@ -818,6 +945,9 @@ export function App(props: AppProps) {
                 <button
                   key={tab.id}
                   type="button"
+                  onPointerEnter={() => prefetchTab(tab.id)}
+                  onFocus={() => prefetchTab(tab.id)}
+                  onTouchStart={() => prefetchTab(tab.id)}
                   onClick={() => setActiveTab(tab.id)}
                   className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
                     isActive
@@ -860,6 +990,9 @@ export function App(props: AppProps) {
             )}
             <button
               type="button"
+              onPointerEnter={() => void loadCommandPalette().catch(() => {})}
+              onFocus={() => void loadCommandPalette().catch(() => {})}
+              onTouchStart={() => void loadCommandPalette().catch(() => {})}
               onClick={() => setPaletteOpen(true)}
               aria-label="Open Command Palette"
               className="surface-muted text-ink-secondary inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition hover:opacity-90"
@@ -870,6 +1003,9 @@ export function App(props: AppProps) {
 
             <button
               type="button"
+              onPointerEnter={() => void loadQuickCaptureModal().catch(() => {})}
+              onFocus={() => void loadQuickCaptureModal().catch(() => {})}
+              onTouchStart={() => void loadQuickCaptureModal().catch(() => {})}
               onClick={() => setCaptureOpen(true)}
               aria-label="Quick Capture"
               className="btn-cruising inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition"
@@ -957,40 +1093,52 @@ export function App(props: AppProps) {
         )}
 
         {activeTab === 'board' && (
-          <DeliveryBoard
-            cards={cards}
-            messages={messages}
-            ownerHandle={config.ownerHandle}
-            availableHandles={availableHandles}
-            onCreateCard={handleCreateCard}
-            onPostMessage={handlePostMessage}
-            streamStatus={streamStatus}
-          />
+          <ChunkLoadErrorBoundary label="Delivery Board">
+            <Suspense fallback={<TabSkeleton label="Loading Delivery Board…" />}>
+              <DeliveryBoard
+                cards={cards}
+                messages={messages}
+                ownerHandle={config.ownerHandle}
+                availableHandles={availableHandles}
+                onCreateCard={handleCreateCard}
+                onPostMessage={handlePostMessage}
+                streamStatus={streamStatus}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
 
         {activeTab === 'fleet' && (
-          <FleetAndSchedules
-            presence={presence}
-            schedules={schedules}
-            availableHandles={availableHandles}
-            onCreateSchedule={handleCreateSchedule}
-            onDeleteSchedule={handleDeleteSchedule}
-            streamStatus={streamStatus}
-          />
+          <ChunkLoadErrorBoundary label="Fleet & Cron">
+            <Suspense fallback={<TabSkeleton label="Loading Fleet & Cron…" />}>
+              <FleetAndSchedules
+                presence={presence}
+                schedules={schedules}
+                availableHandles={availableHandles}
+                onCreateSchedule={handleCreateSchedule}
+                onDeleteSchedule={handleDeleteSchedule}
+                streamStatus={streamStatus}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
 
         {activeTab === 'standards' && (
-          <StandardsAndSettings
-            standards={standards}
-            cards={cards}
-            config={config}
-            hasToken={Boolean(sessionToken)}
-            streamStatus={streamStatus}
-            onCreateStandard={handleCreateStandard}
-            onSaveConfig={handleSaveConfig}
-            onClearToken={handleClearToken}
-            onResetDemo={handleResetDemo}
-          />
+          <ChunkLoadErrorBoundary label="Standards & Settings">
+            <Suspense fallback={<TabSkeleton label="Loading Standards & Settings…" />}>
+              <StandardsAndSettings
+                standards={standards}
+                cards={cards}
+                config={config}
+                hasToken={Boolean(sessionToken)}
+                streamStatus={streamStatus}
+                onCreateStandard={handleCreateStandard}
+                onSaveConfig={handleSaveConfig}
+                onClearToken={handleClearToken}
+                onResetDemo={handleResetDemo}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
       </main>
 
@@ -1005,6 +1153,9 @@ export function App(props: AppProps) {
             <button
               key={tab.id}
               type="button"
+              onPointerEnter={() => prefetchTab(tab.id)}
+              onFocus={() => prefetchTab(tab.id)}
+              onTouchStart={() => prefetchTab(tab.id)}
               onClick={() => setActiveTab(tab.id)}
               className={`flex flex-col items-center justify-center gap-1 py-2.5 text-[11px] font-medium ${
                 isActive ? 'text-ink font-semibold' : 'text-ink-muted'
@@ -1033,24 +1184,36 @@ export function App(props: AppProps) {
         </div>
       )}
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        cards={cards}
-        standards={standards}
-        presence={presence}
-        theme={theme}
-        onNavigate={setActiveTab}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onOpenQuickCapture={() => setCaptureOpen(true)}
-      />
+      {paletteOpen && (
+        <ChunkLoadErrorBoundary label="Command Palette">
+          <Suspense fallback={<ModalLoadingOverlay label="Opening Command Palette…" />}>
+            <CommandPalette
+              open={paletteOpen}
+              onClose={() => setPaletteOpen(false)}
+              cards={cards}
+              standards={standards}
+              presence={presence}
+              theme={theme}
+              onNavigate={setActiveTab}
+              onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              onOpenQuickCapture={() => setCaptureOpen(true)}
+            />
+          </Suspense>
+        </ChunkLoadErrorBoundary>
+      )}
 
-      <QuickCaptureModal
-        open={captureOpen}
-        onClose={() => setCaptureOpen(false)}
-        availableHandles={availableHandles}
-        onSubmit={handleQuickCaptureSubmit}
-      />
+      {captureOpen && (
+        <ChunkLoadErrorBoundary label="Quick Capture">
+          <Suspense fallback={<ModalLoadingOverlay label="Opening Quick Capture…" />}>
+            <QuickCaptureModal
+              open={captureOpen}
+              onClose={() => setCaptureOpen(false)}
+              availableHandles={availableHandles}
+              onSubmit={handleQuickCaptureSubmit}
+            />
+          </Suspense>
+        </ChunkLoadErrorBoundary>
+      )}
     </div>
   );
 }
