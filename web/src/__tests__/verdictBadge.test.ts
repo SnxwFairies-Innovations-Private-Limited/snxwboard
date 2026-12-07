@@ -22,5 +22,9 @@ describe('VerdictBadge', () => {
     expect(() => render('something_new')).not.toThrow();
     expect(render('something_new', 'Bot')).toContain('Bot: Pending');
     expect(render('')).toContain('Reviewer: Pending');
+    for (const name of ['constructor', 'toString', '__proto__']) {
+      expect(() => render(name)).not.toThrow();
+      expect(render(name)).toContain('Reviewer: Pending');
+    }
   });
 });

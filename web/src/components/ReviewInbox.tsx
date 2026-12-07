@@ -98,7 +98,9 @@ const RUN_DOT_CLASS = {
 } as const;
 
 export function VerdictBadge({ verdict, reviewer }: { verdict: ReviewerVerdict; reviewer?: string }) {
-  const meta = VERDICT_BADGE_UI[verdict] ?? VERDICT_BADGE_UI.pending;
+  const meta = Object.hasOwn(VERDICT_BADGE_UI, verdict)
+    ? VERDICT_BADGE_UI[verdict]
+    : VERDICT_BADGE_UI.pending;
   const Icon = meta.icon;
   return (
     <span
