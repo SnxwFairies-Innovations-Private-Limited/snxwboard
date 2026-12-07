@@ -6,19 +6,19 @@ import type {
   Identity,
   MessageRow,
   PresenceRow,
-  StandardRow,
 } from "./types";
 import {
+  broadcast,
   createMessage,
   getOpenBlockersForCard,
   getWipCapState,
   hubStub,
+  listActiveStandards,
   messagePayload,
 } from "./core";
 import { canActFor, isPrivileged } from "./auth";
 import {
   PayloadTooLargeError,
-  escapeLike,
   isRecord,
   newId,
   normalizeHandle,
@@ -48,7 +48,7 @@ interface ToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-export const TOOLS: ToolDefinition[] = [
+const TOOLS: ToolDefinition[] = [
   {
     name: "whats_running",
     description:
@@ -305,7 +305,7 @@ async function claimLease(env: Env, identity: Identity, args: Record<string, unk
     });
   }
 
-  await broadcastCard(env, card);
+  await broadcast(env, "card", card);
   return { card, version: card.version };
 }
 
@@ -462,8 +462,8 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
   }
   const message = (results[2]?.results?.[0] ?? null) as MessageRow | null;
 
-  await broadcastCard(env, updated);
-  if (message) await broadcastMessage(env, message);
+  await broadcast(env, "card", updated);
+  if (message) await broadcast(env, "message", messagePayload(message));
 
   return {
     card: updated,
@@ -475,25 +475,7 @@ async function readStandards(env: Env, args: Record<string, unknown>): Promise<u
   const query = asString(args.query);
   const limitRaw = Number(args.limit);
   const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 200 ? limitRaw : 100;
-
-  if (query) {
-    const pattern = `%${escapeLike(query)}%`;
-    const rows = await env.DB.prepare(
-      `SELECT * FROM standards
-        WHERE status = 'active' AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
-        ORDER BY updated_at DESC LIMIT ?`,
-    )
-      .bind(pattern, pattern, limit)
-      .all<StandardRow>();
-    return { standards: rows.results ?? [] };
-  }
-
-  const rows = await env.DB.prepare(
-    `SELECT * FROM standards WHERE status = 'active' ORDER BY updated_at DESC LIMIT ?`,
-  )
-    .bind(limit)
-    .all<StandardRow>();
-  return { standards: rows.results ?? [] };
+  return { standards: await listActiveStandards(env.DB, query || undefined, limit) };
 }
 
 const HANDLERS: Record<
@@ -506,30 +488,6 @@ const HANDLERS: Record<
   submit_result: (env, identity, args) => submitResult(env, identity, args),
   read_standards: (env, _identity, args) => readStandards(env, args),
 };
-
-async function broadcastCard(env: Env, card: CardRow): Promise<void> {
-  try {
-    await hubStub(env).fetch("https://workspace-hub/broadcast", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ event: "card", data: card }),
-    });
-  } catch (error) {
-    console.error("workspace hub card broadcast failed", error);
-  }
-}
-
-async function broadcastMessage(env: Env, message: MessageRow): Promise<void> {
-  try {
-    await hubStub(env).fetch("https://workspace-hub/broadcast", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ event: "message", data: messagePayload(message) }),
-    });
-  } catch (error) {
-    console.error("workspace hub message broadcast failed", error);
-  }
-}
 
 async function dispatch(request: RpcRequest, identity: Identity, env: Env): Promise<DispatchResult> {
   if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {

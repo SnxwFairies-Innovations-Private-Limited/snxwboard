@@ -28,6 +28,7 @@ import {
   mapEdgeMessage,
   mapEdgePresence,
   SnxwBoardClient,
+  unwrapEnvelope,
   type RawCardInput,
   type RawMessageInput,
   type RawPresenceInput,
@@ -64,10 +65,31 @@ const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
 const TOKEN_SESSION_KEY = 'snxwboard.session.token.v1';
 const THEME_STORAGE_KEY = 'snxwboard.theme.v1';
 
-function loadInitialConfig(): ConnectionConfig {
+function getStorage(kind: 'local' | 'session'): Storage {
+  return kind === 'local' ? localStorage : sessionStorage;
+}
+
+function safeStorageGet(kind: 'local' | 'session', key: string): string | null {
   try {
-    const raw = localStorage.getItem(CONFIG_STORAGE_KEY);
-    if (raw) {
+    return getStorage(kind).getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(kind: 'local' | 'session', key: string, value: string | null): void {
+  try {
+    const storage = getStorage(kind);
+    if (value === null) storage.removeItem(key);
+    else storage.setItem(key, value);
+  } catch {
+  }
+}
+
+function loadInitialConfig(): ConnectionConfig {
+  const raw = safeStorageGet('local', CONFIG_STORAGE_KEY);
+  if (raw) {
+    try {
       const parsed = JSON.parse(raw) as Partial<ConnectionConfig>;
       const safeApi = parsed.apiUrl ? sanitizeApiBaseUrl(parsed.apiUrl) ?? '' : '';
       const safeDaemon = parsed.localDaemonUrl
@@ -80,8 +102,8 @@ function loadInitialConfig(): ConnectionConfig {
         localDaemonUrl: safeDaemon,
         demoMode: safeApi === '' ? true : Boolean(parsed.demoMode),
       };
+    } catch {
     }
-  } catch {
   }
 
   const envApi = (import.meta.env?.VITE_SNXWBOARD_API_URL as string | undefined)?.trim();
@@ -97,20 +119,12 @@ function loadInitialConfig(): ConnectionConfig {
 }
 
 function loadSessionToken(): string {
-  try {
-    return sessionStorage.getItem(TOKEN_SESSION_KEY) ?? '';
-  } catch {
-    return '';
-  }
+  return safeStorageGet('session', TOKEN_SESSION_KEY) ?? '';
 }
 
 function loadInitialTheme(): ThemeMode {
-  try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
-  } catch {
-  }
-  return 'dark';
+  const saved = safeStorageGet('local', THEME_STORAGE_KEY);
+  return saved === 'light' || saved === 'dark' ? saved : 'dark';
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -130,9 +144,53 @@ export interface AppProps {
   initialTab?: SurfaceTab;
 }
 
-function emptyState<T>(): T[] {
-  return [];
+function upsertById<T extends { id: string }>(prev: T[], item: T, prepend = false): T[] {
+  if (prev.some((existing) => existing.id === item.id)) {
+    return prev.map((existing) => (existing.id === item.id ? item : existing));
+  }
+  return prepend ? [item, ...prev] : [...prev, item];
 }
+
+const STREAM_STATUS_BADGE: Record<
+  AppStreamStatus,
+  { badge: string; dot: string; label: string; alwaysShow?: boolean }
+> = {
+  connected: { badge: 'signal-shipped', dot: 'dot-shipped', label: 'Live SSE' },
+  demo: { badge: 'signal-running', dot: 'dot-running', label: 'Demo Mode (sample)' },
+  auth_required: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'Sign in required',
+    alwaysShow: true,
+  },
+  auth_error: {
+    badge: 'signal-failed',
+    dot: 'dot-failed',
+    label: 'Signed out / token rejected',
+    alwaysShow: true,
+  },
+  connecting: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'connecting',
+  },
+  reconnecting: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'reconnecting',
+  },
+  closed: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'closed',
+  },
+};
+
+const DEMO_DECISION_OUTCOME = {
+  approve: { status: 'shipped', edge_status: 'done', toast: 'Card approved and moved to Shipped.' },
+  revise: { status: 'ready', edge_status: 'todo', toast: 'Revision feedback dispatched.' },
+  revert: { status: 'ready', edge_status: 'ready', toast: 'Card reverted to Ready.' },
+} as const;
 
 export function App(props: AppProps) {
   const { initialConfig, initialToken, initialTab } = props;
@@ -142,18 +200,18 @@ export function App(props: AppProps) {
   const [activeTab, setActiveTab] = useState<SurfaceTab>(initialTab ?? 'inbox');
 
   const initialIsDemo = config.demoMode || !config.apiUrl.trim();
-  const [cards, setCards] = useState<Card[]>(() => (initialIsDemo ? DEMO_CARDS : emptyState()));
+  const [cards, setCards] = useState<Card[]>(() => (initialIsDemo ? DEMO_CARDS : []));
   const [messages, setMessages] = useState<ThreadMessage[]>(() =>
-    initialIsDemo ? DEMO_MESSAGES : emptyState(),
+    initialIsDemo ? DEMO_MESSAGES : [],
   );
   const [presence, setPresence] = useState<PresenceNode[]>(() =>
-    initialIsDemo ? DEMO_PRESENCE : emptyState(),
+    initialIsDemo ? DEMO_PRESENCE : [],
   );
   const [standards, setStandards] = useState<Standard[]>(() =>
-    initialIsDemo ? DEMO_STANDARDS : emptyState(),
+    initialIsDemo ? DEMO_STANDARDS : [],
   );
   const [schedules, setSchedules] = useState<Schedule[]>(() =>
-    initialIsDemo ? DEMO_SCHEDULES : emptyState(),
+    initialIsDemo ? DEMO_SCHEDULES : [],
   );
 
   const [showOtherInboxCards, setShowOtherInboxCards] = useState(false);
@@ -200,10 +258,7 @@ export function App(props: AppProps) {
     } else {
       root.classList.remove('dark');
     }
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-    }
+    safeStorageSet('local', THEME_STORAGE_KEY, theme);
   }, [theme]);
 
   useEffect(() => {
@@ -288,34 +343,13 @@ export function App(props: AppProps) {
       onEvent: (evt) => {
         try {
           if (evt.event === 'card') {
-            const parsed = JSON.parse(evt.data) as RawCardInput | { card: RawCardInput };
-            const rawCard =
-              parsed !== null && typeof parsed === 'object' && 'card' in parsed && parsed.card
-                ? parsed.card
-                : (parsed as RawCardInput);
-            const incoming = mapEdgeCard(rawCard);
-            setCards((prev) => {
-              const exists = prev.some((c) => c.id === incoming.id);
-              return exists
-                ? prev.map((c) => (c.id === incoming.id ? incoming : c))
-                : [incoming, ...prev];
-            });
+            const incoming = mapEdgeCard(unwrapEnvelope<RawCardInput>(JSON.parse(evt.data), 'card'));
+            setCards((prev) => upsertById(prev, incoming, true));
           } else if (evt.event === 'message') {
-            const parsed = JSON.parse(evt.data) as RawMessageInput | { message: RawMessageInput };
-            const rawMsg =
-              parsed !== null &&
-              typeof parsed === 'object' &&
-              'message' in parsed &&
-              parsed.message
-                ? parsed.message
-                : (parsed as RawMessageInput);
-            const incoming = mapEdgeMessage(rawMsg);
-            setMessages((prev) => {
-              const exists = prev.some((m) => m.id === incoming.id);
-              return exists
-                ? prev.map((m) => (m.id === incoming.id ? incoming : m))
-                : [...prev, incoming];
-            });
+            const incoming = mapEdgeMessage(
+              unwrapEnvelope<RawMessageInput>(JSON.parse(evt.data), 'message'),
+            );
+            setMessages((prev) => upsertById(prev, incoming));
           } else if (evt.event === 'presence') {
             const parsed = JSON.parse(evt.data) as
               | RawPresenceInput
@@ -332,12 +366,7 @@ export function App(props: AppProps) {
               setPresence(unwrapped.map(mapEdgePresence));
             } else {
               const incoming = mapEdgePresence(unwrapped);
-              setPresence((prev) => {
-                const exists = prev.some((n) => n.id === incoming.id);
-                return exists
-                  ? prev.map((n) => (n.id === incoming.id ? incoming : n))
-                  : [...prev, incoming];
-              });
+              setPresence((prev) => upsertById(prev, incoming));
             }
           }
         } catch {
@@ -384,25 +413,19 @@ export function App(props: AppProps) {
           }
         } else {
           setCards((prev) =>
-            prev.map((c) => {
-              if (c.id !== cardId) return c;
-              const nextEdgeStatus =
-                payload.action === 'approve'
-                  ? 'done'
-                  : payload.action === 'revise'
-                    ? 'todo'
-                    : 'ready';
-              const nextStatus = payload.action === 'approve' ? 'shipped' : 'ready';
-              return {
-                ...c,
-                status: nextStatus,
-                edge_status: nextEdgeStatus,
-                lease_agent: null,
-                lease_expires_at: null,
-                version: c.version + 1,
-                updated_at: new Date().toISOString(),
-              };
-            }),
+            prev.map((c) =>
+              c.id === cardId
+                ? {
+                    ...c,
+                    status: DEMO_DECISION_OUTCOME[payload.action].status,
+                    edge_status: DEMO_DECISION_OUTCOME[payload.action].edge_status,
+                    lease_agent: null,
+                    lease_expires_at: null,
+                    version: c.version + 1,
+                    updated_at: new Date().toISOString(),
+                  }
+                : c,
+            ),
           );
           if (payload.action === 'revise' && payload.feedback) {
             const targetCard = cards.find((c) => c.id === cardId);
@@ -441,13 +464,9 @@ export function App(props: AppProps) {
         }
 
         const label =
-          payload.action === 'approve'
-            ? 'Card approved and moved to Shipped.'
-            : payload.action === 'revise'
-              ? payload.promote_to_standard
-                ? 'Revision sent and promoted to snxw://standards.'
-                : 'Revision feedback dispatched.'
-              : 'Card reverted to Ready.';
+          payload.action === 'revise' && payload.promote_to_standard
+            ? 'Revision sent and promoted to snxw://standards.'
+            : DEMO_DECISION_OUTCOME[payload.action].toast;
         showToast(label);
       } catch (err: unknown) {
         if (err instanceof ApiError) {
@@ -574,11 +593,7 @@ export function App(props: AppProps) {
     try {
       if (client) {
         const created = await client.createCard(payload);
-        setCards((prev) =>
-          prev.some((c) => c.id === created.id)
-            ? prev.map((c) => (c.id === created.id ? created : c))
-            : [created, ...prev],
-        );
+        setCards((prev) => upsertById(prev, created, true));
       } else {
         const now = new Date().toISOString();
         const edgeStatus = mapBoardStatusToEdge(payload.status);
@@ -608,11 +623,7 @@ export function App(props: AppProps) {
     try {
       if (client) {
         const created = await client.postMessage(payload);
-        setMessages((prev) =>
-          prev.some((m) => m.id === created.id)
-            ? prev.map((m) => (m.id === created.id ? created : m))
-            : [...prev, created],
-        );
+        setMessages((prev) => upsertById(prev, created));
       } else {
         setMessages((prev) => [
           ...prev,
@@ -726,26 +737,17 @@ export function App(props: AppProps) {
 
   const handleSaveConfig = (next: ConnectionConfig, newToken?: string) => {
     setConfig(next);
-    try {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-    }
+    safeStorageSet('local', CONFIG_STORAGE_KEY, JSON.stringify(next));
     if (newToken !== undefined) {
       setSessionToken(newToken);
-      try {
-        sessionStorage.setItem(TOKEN_SESSION_KEY, newToken);
-      } catch {
-      }
+      safeStorageSet('session', TOKEN_SESSION_KEY, newToken);
     }
     showToast(next.demoMode || !next.apiUrl ? 'Demo Mode active.' : 'Connected to edge API.');
   };
 
   const handleClearToken = () => {
     setSessionToken('');
-    try {
-      sessionStorage.removeItem(TOKEN_SESSION_KEY);
-    } catch {
-    }
+    safeStorageSet('session', TOKEN_SESSION_KEY, null);
     showToast('Session token cleared.');
   };
 
@@ -766,12 +768,11 @@ export function App(props: AppProps) {
       demoMode: false,
     };
     setConfig(next);
-    try {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-    }
+    safeStorageSet('local', CONFIG_STORAGE_KEY, JSON.stringify(next));
     setActiveTab('standards');
   };
+
+  const streamBadge = STREAM_STATUS_BADGE[streamStatus];
 
   const activePresenceCount = presence.filter((n) => n.status !== 'offline').length;
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
@@ -801,39 +802,11 @@ export function App(props: AppProps) {
 
             <span
               className={`${
-                streamStatus === 'auth_error' || streamStatus === 'auth_required'
-                  ? 'inline-flex'
-                  : 'hidden sm:inline-flex'
-              } items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                streamStatus === 'connected'
-                  ? 'signal-shipped'
-                  : streamStatus === 'demo'
-                    ? 'signal-running'
-                    : streamStatus === 'auth_error'
-                      ? 'signal-failed'
-                      : 'signal-needs-you'
-              }`}
+                streamBadge.alwaysShow ? 'inline-flex' : 'hidden sm:inline-flex'
+              } items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${streamBadge.badge}`}
             >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  streamStatus === 'connected'
-                    ? 'dot-shipped'
-                    : streamStatus === 'demo'
-                      ? 'dot-running'
-                      : streamStatus === 'auth_error'
-                        ? 'dot-failed'
-                        : 'dot-needs-you animate-pulse'
-                }`}
-              />
-              {streamStatus === 'demo'
-                ? 'Demo Mode (sample)'
-                : streamStatus === 'connected'
-                  ? 'Live SSE'
-                  : streamStatus === 'auth_required'
-                    ? 'Sign in required'
-                    : streamStatus === 'auth_error'
-                      ? 'Signed out / token rejected'
-                      : streamStatus}
+              <span className={`h-1.5 w-1.5 rounded-full ${streamBadge.dot}`} />
+              {streamBadge.label}
             </span>
           </div>
 
@@ -1081,5 +1054,3 @@ export function App(props: AppProps) {
     </div>
   );
 }
-
-export default App;

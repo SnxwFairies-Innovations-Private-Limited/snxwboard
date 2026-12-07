@@ -102,7 +102,7 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, sub *subsc
 			if ev.Seq <= since {
 				continue
 			}
-			if err := writeSSE(w, flusher, ev); err != nil {
+			if err := writeSSEEvent(w, flusher, ev.Seq, "e", ev); err != nil {
 				return
 			}
 			since = ev.Seq
@@ -128,7 +128,7 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, sub *subsc
 			if n.ev.Seq <= since {
 				continue
 			}
-			if err := writeSSE(w, flusher, n.ev); err != nil {
+			if err := writeSSEEvent(w, flusher, n.ev.Seq, "e", n.ev); err != nil {
 				return
 			}
 			since = n.ev.Seq
@@ -147,7 +147,7 @@ func (s *Server) streamSessions(w http.ResponseWriter, r *http.Request, sub *sub
 		s.log.Error("session snapshot", "err", err)
 		return
 	}
-	if err := writeSnap(w, flusher, snapSeq, sessions); err != nil {
+	if err := writeSSEEvent(w, flusher, snapSeq, "snap", map[string]any{"t": "snap", "seq": snapSeq, "sessions": sessions}); err != nil {
 		return
 	}
 
@@ -164,7 +164,7 @@ func (s *Server) streamSessions(w http.ResponseWriter, r *http.Request, sub *sub
 			if t, ok := lastSent[id]; ok && now.Sub(t) < sessionFlush {
 				continue
 			}
-			if err := writeSession(w, flusher, id, p.seq, p.patch); err != nil {
+			if err := writeSSEEvent(w, flusher, p.seq, "s", map[string]any{"t": "s", "id": id, "p": p.patch}); err != nil {
 				return err
 			}
 			lastSent[id] = now
@@ -259,36 +259,12 @@ func cursor(r *http.Request) (int64, error) {
 	return n, nil
 }
 
-func writeSSE(w io.Writer, f http.Flusher, ev store.Event) error {
-	data, err := json.Marshal(ev)
+func writeSSEEvent(w io.Writer, f http.Flusher, seq int64, event string, payload any) error {
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "id: %d\nevent: e\ndata: %s\n\n", ev.Seq, data); err != nil {
-		return err
-	}
-	f.Flush()
-	return nil
-}
-
-func writeSession(w io.Writer, f http.Flusher, id string, seq int64, patch map[string]any) error {
-	data, err := json.Marshal(map[string]any{"t": "s", "id": id, "p": patch})
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "id: %d\nevent: s\ndata: %s\n\n", seq, data); err != nil {
-		return err
-	}
-	f.Flush()
-	return nil
-}
-
-func writeSnap(w io.Writer, f http.Flusher, seq int64, sessions []fold.Session) error {
-	data, err := json.Marshal(map[string]any{"t": "snap", "seq": seq, "sessions": sessions})
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "id: %d\nevent: snap\ndata: %s\n\n", seq, data); err != nil {
+	if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", seq, event, data); err != nil {
 		return err
 	}
 	f.Flush()

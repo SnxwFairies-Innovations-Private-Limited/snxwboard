@@ -2,10 +2,10 @@ import type { MiddlewareHandler } from "hono";
 import type { AppEnv } from "./types";
 import { errorBody } from "./http";
 
-export const CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS";
-export const CORS_ALLOW_HEADERS =
+const CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS =
   "Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control";
-export const CORS_MAX_AGE = "600";
+const CORS_MAX_AGE = "600";
 
 function normalizeOrigin(raw: string): string | null {
   const trimmed = raw.trim();
@@ -31,7 +31,7 @@ export function parseAllowedOrigins(raw: string | undefined): Set<string> {
   return allowed;
 }
 
-export function matchAllowedOrigin(
+function matchAllowedOrigin(
   requestOrigin: string | undefined,
   rawAllowlist: string | undefined,
 ): string | null {

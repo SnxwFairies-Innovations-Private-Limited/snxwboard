@@ -173,24 +173,21 @@ export function CommandPalette({
   if (!open) return null;
 
   const renderIcon = (kind: PaletteItem['icon']) => {
-    switch (kind) {
-      case 'inbox':
-        return <Inbox className="h-4 w-4 text-[#C25E0A] dark:text-[#FCD34D]" />;
-      case 'board':
-        return <Kanban className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />;
-      case 'fleet':
-        return <Radio className="h-4 w-4 text-[#065F46] dark:text-[#6EE7B7]" />;
-      case 'standards':
-        return <BookOpen className="text-ink-muted h-4 w-4" />;
-      case 'capture':
-        return <Zap className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />;
-      case 'theme':
-        return theme === 'dark' ? (
-          <Sun className="h-4 w-4 text-[#FCD34D]" />
-        ) : (
-          <Moon className="text-ink-secondary h-4 w-4" />
-        );
+    if (kind === 'theme') {
+      return theme === 'dark' ? (
+        <Sun className="h-4 w-4 text-[#FCD34D]" />
+      ) : (
+        <Moon className="text-ink-secondary h-4 w-4" />
+      );
     }
+    const icons = {
+      inbox: <Inbox className="h-4 w-4 text-[#C25E0A] dark:text-[#FCD34D]" />,
+      board: <Kanban className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
+      fleet: <Radio className="h-4 w-4 text-[#065F46] dark:text-[#6EE7B7]" />,
+      standards: <BookOpen className="text-ink-muted h-4 w-4" />,
+      capture: <Zap className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
+    };
+    return icons[kind];
   };
 
   return (
