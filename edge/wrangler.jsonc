@@ -12,7 +12,7 @@
     {
       "binding": "DB",
       "database_name": "snxwboard",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "6a39fdb8-03f0-413e-8cc0-99b7d4c4a929",
       "migrations_dir": "migrations"
     }
   ],
