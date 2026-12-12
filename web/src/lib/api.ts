@@ -1,6 +1,7 @@
 import { redactSecret, sanitizeApiBaseUrl } from './security';
 import type {
   AgentPresenceStatus,
+  AppStreamStatus,
   AuthMode,
   BoardColumnStatus,
   Card,
@@ -31,6 +32,17 @@ import type {
   WipCapState,
 } from './types';
 
+export function isStreamDisconnected(status?: AppStreamStatus): boolean {
+  return status === 'auth_required' || status === 'auth_error' || status === 'closed';
+}
+
+export function unwrapEnvelope<T extends object>(raw: unknown, key: string): T {
+  if (isRecord(raw) && key in raw && isRecord(raw[key])) {
+    return raw[key] as T;
+  }
+  return raw as T;
+}
+
 export interface ApiClientOptions {
   baseUrl: string;
   token?: string;
@@ -54,15 +66,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const VALID_EDGE_STATUSES = new Set<string>([
-  'triage',
-  'todo',
-  'ready',
-  'running',
-  'blocked',
-  'review',
-  'done',
-]);
+const EDGE_TO_BOARD_STATUS: Record<string, BoardColumnStatus> = {
+  triage: 'ready',
+  todo: 'ready',
+  ready: 'ready',
+  running: 'running',
+  blocked: 'blocked',
+  review: 'needs_you',
+  needs_you: 'needs_you',
+  done: 'shipped',
+  shipped: 'shipped',
+};
+
+const BOARD_TO_EDGE_STATUS: Record<string, EdgeCardStatus> = {
+  triage: 'triage',
+  todo: 'todo',
+  ready: 'ready',
+  running: 'running',
+  blocked: 'blocked',
+  review: 'review',
+  done: 'done',
+  needs_you: 'review',
+  shipped: 'done',
+};
+
+const STATUS_TO_VERDICT: Record<string, ReviewerVerdict> = {
+  done: 'approved',
+  shipped: 'approved',
+  blocked: 'warning',
+};
+
+const EDGE_TO_PRESENCE_STATUS: Record<string, AgentPresenceStatus> = {
+  online: 'online',
+  running: 'running',
+  waiting_for_you: 'waiting',
+  waiting: 'waiting',
+  offline: 'offline',
+};
+
+function lookupStatus<T>(table: Record<string, T>, key: string | undefined, fallback: T): T {
+  return key && Object.hasOwn(table, key) ? table[key]! : fallback;
+}
 
 function normalizeEdgeHandle(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
@@ -71,74 +115,23 @@ function normalizeEdgeHandle(raw: string | undefined): string | undefined {
   return trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
 }
 
-export function mapEdgeCardStatus(
+function mapEdgeCardStatus(
   status: EdgeCardStatus | BoardColumnStatus | string | undefined,
 ): BoardColumnStatus {
-  switch (status) {
-    case 'triage':
-    case 'todo':
-    case 'ready':
-      return 'ready';
-    case 'running':
-      return 'running';
-    case 'blocked':
-      return 'blocked';
-    case 'review':
-    case 'needs_you':
-      return 'needs_you';
-    case 'done':
-    case 'shipped':
-      return 'shipped';
-    default:
-      return 'ready';
-  }
+  return lookupStatus(EDGE_TO_BOARD_STATUS, status, 'ready');
 }
 
 export function mapBoardStatusToEdge(
-  status: BoardColumnStatus | EdgeCardStatus | undefined,
+  status: BoardColumnStatus | EdgeCardStatus | string | undefined,
 ): EdgeCardStatus {
-  if (!status) return 'ready';
-  if (VALID_EDGE_STATUSES.has(status)) return status as EdgeCardStatus;
-  switch (status) {
-    case 'needs_you':
-      return 'review';
-    case 'shipped':
-      return 'done';
-    default:
-      return 'ready';
-  }
-}
-
-function deriveEdgeStatus(
-  status: EdgeCardStatus | BoardColumnStatus | string | undefined,
-): EdgeCardStatus {
-  if (status && VALID_EDGE_STATUSES.has(status)) {
-    return status as EdgeCardStatus;
-  }
-  switch (status) {
-    case 'needs_you':
-      return 'review';
-    case 'shipped':
-      return 'done';
-    default:
-      return 'ready';
-  }
+  return lookupStatus(BOARD_TO_EDGE_STATUS, status, 'ready');
 }
 
 function deriveReviewerVerdict(
   rawStatus: EdgeCardStatus | BoardColumnStatus | string | undefined,
   explicitVerdict?: ReviewerVerdict,
 ): ReviewerVerdict {
-  if (explicitVerdict) return explicitVerdict;
-  switch (rawStatus) {
-    case 'done':
-    case 'shipped':
-      return 'approved';
-    case 'blocked':
-      return 'warning';
-    default:
-      return 'pending';
-  }
+  return explicitVerdict ?? lookupStatus(STATUS_TO_VERDICT, rawStatus, 'pending');
 }
 
 export type RawCardInput = Partial<Omit<EdgeCardRecord, 'status'>> &
@@ -155,7 +148,7 @@ export function mapEdgeCard(raw: RawCardInput): Card {
   const now = new Date().toISOString();
   const createdAt = raw.created_at ?? now;
   const updatedAt = raw.updated_at ?? createdAt;
-  const edgeStatus = raw.edge_status ?? deriveEdgeStatus(raw.status);
+  const edgeStatus = raw.edge_status ?? mapBoardStatusToEdge(raw.status);
 
   return {
     id: raw.id ?? `card_${Date.now()}`,
@@ -188,21 +181,10 @@ export function mapEdgeCard(raw: RawCardInput): Card {
   };
 }
 
-export function mapEdgePresenceStatus(
+function mapEdgePresenceStatus(
   status: EdgePresenceStatus | AgentPresenceStatus | string | undefined,
 ): AgentPresenceStatus {
-  switch (status) {
-    case 'online':
-      return 'online';
-    case 'running':
-      return 'running';
-    case 'waiting_for_you':
-    case 'waiting':
-      return 'waiting';
-    case 'offline':
-    default:
-      return 'offline';
-  }
+  return lookupStatus(EDGE_TO_PRESENCE_STATUS, status, 'offline');
 }
 
 export type RawPresenceInput = Partial<Omit<EdgePresenceRecord, 'status'>> &
@@ -229,7 +211,7 @@ export function mapEdgePresence(raw: RawPresenceInput): PresenceNode {
   };
 }
 
-export function parseStandardTags(rawTags: string | string[] | null | undefined): string[] {
+function parseStandardTags(rawTags: string | string[] | null | undefined): string[] {
   if (Array.isArray(rawTags)) {
     return rawTags.filter((tag): tag is string => typeof tag === 'string' && tag.trim().length > 0);
   }
@@ -446,6 +428,11 @@ export class SnxwBoardClient {
     return this.authMode === 'cloudflare_access' ? 'include' : 'same-origin';
   }
 
+  private async toApiError(response: Response, message?: string): Promise<ApiError> {
+    const rawError = await response.text().catch(() => '');
+    return new ApiError(response.status, redactSecret(rawError, this.token), message);
+  }
+
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const hasBody = init.body !== undefined;
     const headers = this.buildHeaders(
@@ -462,9 +449,7 @@ export class SnxwBoardClient {
     });
 
     if (!response.ok) {
-      const rawError = await response.text().catch(() => '');
-      const safeBody = redactSecret(rawError, this.token);
-      throw new ApiError(response.status, safeBody);
+      throw await this.toApiError(response);
     }
 
     if (response.status === 204) {
@@ -481,8 +466,7 @@ export class SnxwBoardClient {
       credentials: this.getCredentials(),
     });
     if (!response.ok) {
-      const rawError = await response.text().catch(() => '');
-      throw new ApiError(response.status, redactSecret(rawError, this.token));
+      throw await this.toApiError(response);
     }
     return (await response.json()) as { ok: boolean; service: string };
   }
@@ -534,11 +518,7 @@ export class SnxwBoardClient {
         body: JSON.stringify({ duration_minutes: durationMinutes }),
       },
     );
-    const cardInput =
-      isRecord(raw) && 'card' in raw && isRecord(raw.card)
-        ? (raw.card as RawCardInput)
-        : (raw as RawCardInput);
-    return mapEdgeCard(cardInput);
+    return mapEdgeCard(unwrapEnvelope<RawCardInput>(raw, 'card'));
   }
 
   async createCard(payload: CreateCardPayload): Promise<Card> {
@@ -568,11 +548,7 @@ export class SnxwBoardClient {
       method: 'POST',
       body: JSON.stringify(edgeBody),
     });
-    const cardInput =
-      isRecord(raw) && 'card' in raw && isRecord(raw.card)
-        ? (raw.card as RawCardInput)
-        : (raw as RawCardInput);
-    const mapped = mapEdgeCard(cardInput);
+    const mapped = mapEdgeCard(unwrapEnvelope<RawCardInput>(raw, 'card'));
     return {
       ...mapped,
       repo: payload.repo?.trim() || mapped.repo,
@@ -681,11 +657,7 @@ export class SnxwBoardClient {
       method: 'POST',
       body: JSON.stringify(edgeBody),
     });
-    const standardInput =
-      isRecord(raw) && 'standard' in raw && isRecord(raw.standard)
-        ? (raw.standard as RawStandardInput)
-        : (raw as RawStandardInput);
-    return mapEdgeStandard(standardInput);
+    return mapEdgeStandard(unwrapEnvelope<RawStandardInput>(raw, 'standard'));
   }
 
   async getSchedules(): Promise<Schedule[]> {
@@ -712,11 +684,7 @@ export class SnxwBoardClient {
       method: 'POST',
       body: JSON.stringify(edgeBody),
     });
-    const scheduleInput =
-      isRecord(raw) && 'schedule' in raw && isRecord(raw.schedule)
-        ? (raw.schedule as RawScheduleInput)
-        : (raw as RawScheduleInput);
-    return mapEdgeSchedule(scheduleInput);
+    return mapEdgeSchedule(unwrapEnvelope<RawScheduleInput>(raw, 'schedule'));
   }
 
   async deleteSchedule(scheduleId: string): Promise<void> {
@@ -764,12 +732,8 @@ export class SnxwBoardClient {
           });
 
           if (response.status === 401 || response.status === 403) {
-            const rawError = await response.text().catch(() => '');
-            const safeBody = redactSecret(rawError, this.token);
             authRejected = true;
-            options.onError?.(
-              new ApiError(response.status, safeBody, 'Signed out / token rejected'),
-            );
+            options.onError?.(await this.toApiError(response, 'Signed out / token rejected'));
             options.onStatusChange?.('auth_error');
             break;
           }

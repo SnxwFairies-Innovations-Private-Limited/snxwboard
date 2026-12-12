@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   BookOpen,
   Inbox,
@@ -9,18 +10,144 @@ import {
   Sun,
   Zap,
 } from 'lucide-react';
-import { CommandPalette } from './components/CommandPalette';
 import { CockpitHero } from './components/CockpitHero';
-import { DeliveryBoard } from './components/DeliveryBoard';
-import { FleetAndSchedules } from './components/FleetAndSchedules';
-import { QuickCaptureModal } from './components/QuickCaptureModal';
 import {
   buildDecisionPayload,
   getVisibleInboxCards,
   isCardAwaitingDecision,
   ReviewInbox,
 } from './components/ReviewInbox';
-import { StandardsAndSettings } from './components/StandardsAndSettings';
+
+let commandPalettePromise: Promise<{ default: typeof import('./components/CommandPalette').CommandPalette }> | null = null;
+const loadCommandPalette = () =>
+  (commandPalettePromise ??= import('./components/CommandPalette')
+    .then((m) => ({ default: m.CommandPalette }))
+    .catch((err) => {
+      commandPalettePromise = null;
+      throw err;
+    }));
+
+let deliveryBoardPromise: Promise<{ default: typeof import('./components/DeliveryBoard').DeliveryBoard }> | null = null;
+const loadDeliveryBoard = () =>
+  (deliveryBoardPromise ??= import('./components/DeliveryBoard')
+    .then((m) => ({ default: m.DeliveryBoard }))
+    .catch((err) => {
+      deliveryBoardPromise = null;
+      throw err;
+    }));
+
+let fleetAndSchedulesPromise: Promise<{ default: typeof import('./components/FleetAndSchedules').FleetAndSchedules }> | null = null;
+const loadFleetAndSchedules = () =>
+  (fleetAndSchedulesPromise ??= import('./components/FleetAndSchedules')
+    .then((m) => ({ default: m.FleetAndSchedules }))
+    .catch((err) => {
+      fleetAndSchedulesPromise = null;
+      throw err;
+    }));
+
+let quickCapturePromise: Promise<{ default: typeof import('./components/QuickCaptureModal').QuickCaptureModal }> | null = null;
+const loadQuickCaptureModal = () =>
+  (quickCapturePromise ??= import('./components/QuickCaptureModal')
+    .then((m) => ({ default: m.QuickCaptureModal }))
+    .catch((err) => {
+      quickCapturePromise = null;
+      throw err;
+    }));
+
+let standardsPromise: Promise<{ default: typeof import('./components/StandardsAndSettings').StandardsAndSettings }> | null = null;
+const loadStandardsAndSettings = () =>
+  (standardsPromise ??= import('./components/StandardsAndSettings')
+    .then((m) => ({ default: m.StandardsAndSettings }))
+    .catch((err) => {
+      standardsPromise = null;
+      throw err;
+    }));
+
+const CommandPalette = lazy(loadCommandPalette);
+const DeliveryBoard = lazy(loadDeliveryBoard);
+const FleetAndSchedules = lazy(loadFleetAndSchedules);
+const QuickCaptureModal = lazy(loadQuickCaptureModal);
+const StandardsAndSettings = lazy(loadStandardsAndSettings);
+
+const TAB_PRELOADERS: Partial<Record<SurfaceTab, () => Promise<unknown>>> = {
+  board: loadDeliveryBoard,
+  fleet: loadFleetAndSchedules,
+  standards: loadStandardsAndSettings,
+};
+
+export function prefetchTab(id: SurfaceTab) {
+  const loader = TAB_PRELOADERS[id];
+  if (loader) void loader().catch(() => {});
+}
+
+export class ChunkLoadErrorBoundary extends Component<
+  { children: ReactNode; label: string },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          className="surface-panel flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-2xl border px-4 py-8 text-center"
+        >
+          <p className="text-ink text-sm font-semibold">Couldn't load {this.props.label}.</p>
+          <p className="text-ink-muted max-w-sm text-xs">
+            A new version may have been deployed. Reload to fetch the latest files.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90"
+          >
+            Reload page
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function TabSkeleton({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      className="surface-panel min-h-[320px] flex flex-col items-center justify-center gap-2 rounded-2xl border px-4 py-8 text-xs text-ink-muted"
+    >
+      <div
+        className="h-5 w-5 rounded-full border-2 border-current border-t-transparent animate-spin motion-reduce:animate-none"
+        aria-hidden
+      />
+      <span>{label}</span>
+    </div>
+  );
+}
+
+function ModalLoadingOverlay({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      className="fixed right-4 bottom-20 z-50 surface-panel flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium text-ink shadow-lg md:bottom-6"
+    >
+      <span
+        className="h-3.5 w-3.5 rounded-full border-2 border-current border-t-transparent animate-spin motion-reduce:animate-none"
+        aria-hidden
+      />
+      <span>{label}</span>
+    </div>
+  );
+}
 import {
   ApiError,
   mapBoardStatusToEdge,
@@ -28,6 +155,7 @@ import {
   mapEdgeMessage,
   mapEdgePresence,
   SnxwBoardClient,
+  unwrapEnvelope,
   type RawCardInput,
   type RawMessageInput,
   type RawPresenceInput,
@@ -64,10 +192,31 @@ const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
 const TOKEN_SESSION_KEY = 'snxwboard.session.token.v1';
 const THEME_STORAGE_KEY = 'snxwboard.theme.v1';
 
-function loadInitialConfig(): ConnectionConfig {
+function getStorage(kind: 'local' | 'session'): Storage {
+  return kind === 'local' ? localStorage : sessionStorage;
+}
+
+function safeStorageGet(kind: 'local' | 'session', key: string): string | null {
   try {
-    const raw = localStorage.getItem(CONFIG_STORAGE_KEY);
-    if (raw) {
+    return getStorage(kind).getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(kind: 'local' | 'session', key: string, value: string | null): void {
+  try {
+    const storage = getStorage(kind);
+    if (value === null) storage.removeItem(key);
+    else storage.setItem(key, value);
+  } catch {
+  }
+}
+
+function loadInitialConfig(): ConnectionConfig {
+  const raw = safeStorageGet('local', CONFIG_STORAGE_KEY);
+  if (raw) {
+    try {
       const parsed = JSON.parse(raw) as Partial<ConnectionConfig>;
       const safeApi = parsed.apiUrl ? sanitizeApiBaseUrl(parsed.apiUrl) ?? '' : '';
       const safeDaemon = parsed.localDaemonUrl
@@ -80,8 +229,8 @@ function loadInitialConfig(): ConnectionConfig {
         localDaemonUrl: safeDaemon,
         demoMode: safeApi === '' ? true : Boolean(parsed.demoMode),
       };
+    } catch {
     }
-  } catch {
   }
 
   const envApi = (import.meta.env?.VITE_SNXWBOARD_API_URL as string | undefined)?.trim();
@@ -97,20 +246,12 @@ function loadInitialConfig(): ConnectionConfig {
 }
 
 function loadSessionToken(): string {
-  try {
-    return sessionStorage.getItem(TOKEN_SESSION_KEY) ?? '';
-  } catch {
-    return '';
-  }
+  return safeStorageGet('session', TOKEN_SESSION_KEY) ?? '';
 }
 
 function loadInitialTheme(): ThemeMode {
-  try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
-  } catch {
-  }
-  return 'dark';
+  const saved = safeStorageGet('local', THEME_STORAGE_KEY);
+  return saved === 'light' || saved === 'dark' ? saved : 'dark';
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -130,9 +271,53 @@ export interface AppProps {
   initialTab?: SurfaceTab;
 }
 
-function emptyState<T>(): T[] {
-  return [];
+function upsertById<T extends { id: string }>(prev: T[], item: T, prepend = false): T[] {
+  if (prev.some((existing) => existing.id === item.id)) {
+    return prev.map((existing) => (existing.id === item.id ? item : existing));
+  }
+  return prepend ? [item, ...prev] : [...prev, item];
 }
+
+const STREAM_STATUS_BADGE: Record<
+  AppStreamStatus,
+  { badge: string; dot: string; label: string; alwaysShow?: boolean }
+> = {
+  connected: { badge: 'signal-shipped', dot: 'dot-shipped', label: 'Live SSE' },
+  demo: { badge: 'signal-running', dot: 'dot-running', label: 'Demo Mode (sample)' },
+  auth_required: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'Sign in required',
+    alwaysShow: true,
+  },
+  auth_error: {
+    badge: 'signal-failed',
+    dot: 'dot-failed',
+    label: 'Signed out / token rejected',
+    alwaysShow: true,
+  },
+  connecting: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'connecting',
+  },
+  reconnecting: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'reconnecting',
+  },
+  closed: {
+    badge: 'signal-needs-you',
+    dot: 'dot-needs-you animate-pulse',
+    label: 'closed',
+  },
+};
+
+const DEMO_DECISION_OUTCOME = {
+  approve: { status: 'shipped', edge_status: 'done', toast: 'Card approved and moved to Shipped.' },
+  revise: { status: 'ready', edge_status: 'todo', toast: 'Revision feedback dispatched.' },
+  revert: { status: 'ready', edge_status: 'ready', toast: 'Card reverted to Ready.' },
+} as const;
 
 export function App(props: AppProps) {
   const { initialConfig, initialToken, initialTab } = props;
@@ -142,18 +327,18 @@ export function App(props: AppProps) {
   const [activeTab, setActiveTab] = useState<SurfaceTab>(initialTab ?? 'inbox');
 
   const initialIsDemo = config.demoMode || !config.apiUrl.trim();
-  const [cards, setCards] = useState<Card[]>(() => (initialIsDemo ? DEMO_CARDS : emptyState()));
+  const [cards, setCards] = useState<Card[]>(() => (initialIsDemo ? DEMO_CARDS : []));
   const [messages, setMessages] = useState<ThreadMessage[]>(() =>
-    initialIsDemo ? DEMO_MESSAGES : emptyState(),
+    initialIsDemo ? DEMO_MESSAGES : [],
   );
   const [presence, setPresence] = useState<PresenceNode[]>(() =>
-    initialIsDemo ? DEMO_PRESENCE : emptyState(),
+    initialIsDemo ? DEMO_PRESENCE : [],
   );
   const [standards, setStandards] = useState<Standard[]>(() =>
-    initialIsDemo ? DEMO_STANDARDS : emptyState(),
+    initialIsDemo ? DEMO_STANDARDS : [],
   );
   const [schedules, setSchedules] = useState<Schedule[]>(() =>
-    initialIsDemo ? DEMO_SCHEDULES : emptyState(),
+    initialIsDemo ? DEMO_SCHEDULES : [],
   );
 
   const [showOtherInboxCards, setShowOtherInboxCards] = useState(false);
@@ -200,10 +385,7 @@ export function App(props: AppProps) {
     } else {
       root.classList.remove('dark');
     }
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-    }
+    safeStorageSet('local', THEME_STORAGE_KEY, theme);
   }, [theme]);
 
   useEffect(() => {
@@ -288,34 +470,13 @@ export function App(props: AppProps) {
       onEvent: (evt) => {
         try {
           if (evt.event === 'card') {
-            const parsed = JSON.parse(evt.data) as RawCardInput | { card: RawCardInput };
-            const rawCard =
-              parsed !== null && typeof parsed === 'object' && 'card' in parsed && parsed.card
-                ? parsed.card
-                : (parsed as RawCardInput);
-            const incoming = mapEdgeCard(rawCard);
-            setCards((prev) => {
-              const exists = prev.some((c) => c.id === incoming.id);
-              return exists
-                ? prev.map((c) => (c.id === incoming.id ? incoming : c))
-                : [incoming, ...prev];
-            });
+            const incoming = mapEdgeCard(unwrapEnvelope<RawCardInput>(JSON.parse(evt.data), 'card'));
+            setCards((prev) => upsertById(prev, incoming, true));
           } else if (evt.event === 'message') {
-            const parsed = JSON.parse(evt.data) as RawMessageInput | { message: RawMessageInput };
-            const rawMsg =
-              parsed !== null &&
-              typeof parsed === 'object' &&
-              'message' in parsed &&
-              parsed.message
-                ? parsed.message
-                : (parsed as RawMessageInput);
-            const incoming = mapEdgeMessage(rawMsg);
-            setMessages((prev) => {
-              const exists = prev.some((m) => m.id === incoming.id);
-              return exists
-                ? prev.map((m) => (m.id === incoming.id ? incoming : m))
-                : [...prev, incoming];
-            });
+            const incoming = mapEdgeMessage(
+              unwrapEnvelope<RawMessageInput>(JSON.parse(evt.data), 'message'),
+            );
+            setMessages((prev) => upsertById(prev, incoming));
           } else if (evt.event === 'presence') {
             const parsed = JSON.parse(evt.data) as
               | RawPresenceInput
@@ -332,12 +493,7 @@ export function App(props: AppProps) {
               setPresence(unwrapped.map(mapEdgePresence));
             } else {
               const incoming = mapEdgePresence(unwrapped);
-              setPresence((prev) => {
-                const exists = prev.some((n) => n.id === incoming.id);
-                return exists
-                  ? prev.map((n) => (n.id === incoming.id ? incoming : n))
-                  : [...prev, incoming];
-              });
+              setPresence((prev) => upsertById(prev, incoming));
             }
           }
         } catch {
@@ -384,25 +540,19 @@ export function App(props: AppProps) {
           }
         } else {
           setCards((prev) =>
-            prev.map((c) => {
-              if (c.id !== cardId) return c;
-              const nextEdgeStatus =
-                payload.action === 'approve'
-                  ? 'done'
-                  : payload.action === 'revise'
-                    ? 'todo'
-                    : 'ready';
-              const nextStatus = payload.action === 'approve' ? 'shipped' : 'ready';
-              return {
-                ...c,
-                status: nextStatus,
-                edge_status: nextEdgeStatus,
-                lease_agent: null,
-                lease_expires_at: null,
-                version: c.version + 1,
-                updated_at: new Date().toISOString(),
-              };
-            }),
+            prev.map((c) =>
+              c.id === cardId
+                ? {
+                    ...c,
+                    status: DEMO_DECISION_OUTCOME[payload.action].status,
+                    edge_status: DEMO_DECISION_OUTCOME[payload.action].edge_status,
+                    lease_agent: null,
+                    lease_expires_at: null,
+                    version: c.version + 1,
+                    updated_at: new Date().toISOString(),
+                  }
+                : c,
+            ),
           );
           if (payload.action === 'revise' && payload.feedback) {
             const targetCard = cards.find((c) => c.id === cardId);
@@ -441,13 +591,9 @@ export function App(props: AppProps) {
         }
 
         const label =
-          payload.action === 'approve'
-            ? 'Card approved and moved to Shipped.'
-            : payload.action === 'revise'
-              ? payload.promote_to_standard
-                ? 'Revision sent and promoted to snxw://standards.'
-                : 'Revision feedback dispatched.'
-              : 'Card reverted to Ready.';
+          payload.action === 'revise' && payload.promote_to_standard
+            ? 'Revision sent and promoted to snxw://standards.'
+            : DEMO_DECISION_OUTCOME[payload.action].toast;
         showToast(label);
       } catch (err: unknown) {
         if (err instanceof ApiError) {
@@ -574,11 +720,7 @@ export function App(props: AppProps) {
     try {
       if (client) {
         const created = await client.createCard(payload);
-        setCards((prev) =>
-          prev.some((c) => c.id === created.id)
-            ? prev.map((c) => (c.id === created.id ? created : c))
-            : [created, ...prev],
-        );
+        setCards((prev) => upsertById(prev, created, true));
       } else {
         const now = new Date().toISOString();
         const edgeStatus = mapBoardStatusToEdge(payload.status);
@@ -608,11 +750,7 @@ export function App(props: AppProps) {
     try {
       if (client) {
         const created = await client.postMessage(payload);
-        setMessages((prev) =>
-          prev.some((m) => m.id === created.id)
-            ? prev.map((m) => (m.id === created.id ? created : m))
-            : [...prev, created],
-        );
+        setMessages((prev) => upsertById(prev, created));
       } else {
         setMessages((prev) => [
           ...prev,
@@ -726,26 +864,17 @@ export function App(props: AppProps) {
 
   const handleSaveConfig = (next: ConnectionConfig, newToken?: string) => {
     setConfig(next);
-    try {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-    }
+    safeStorageSet('local', CONFIG_STORAGE_KEY, JSON.stringify(next));
     if (newToken !== undefined) {
       setSessionToken(newToken);
-      try {
-        sessionStorage.setItem(TOKEN_SESSION_KEY, newToken);
-      } catch {
-      }
+      safeStorageSet('session', TOKEN_SESSION_KEY, newToken);
     }
     showToast(next.demoMode || !next.apiUrl ? 'Demo Mode active.' : 'Connected to edge API.');
   };
 
   const handleClearToken = () => {
     setSessionToken('');
-    try {
-      sessionStorage.removeItem(TOKEN_SESSION_KEY);
-    } catch {
-    }
+    safeStorageSet('session', TOKEN_SESSION_KEY, null);
     showToast('Session token cleared.');
   };
 
@@ -766,12 +895,11 @@ export function App(props: AppProps) {
       demoMode: false,
     };
     setConfig(next);
-    try {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-    }
+    safeStorageSet('local', CONFIG_STORAGE_KEY, JSON.stringify(next));
     setActiveTab('standards');
   };
+
+  const streamBadge = STREAM_STATUS_BADGE[streamStatus];
 
   const activePresenceCount = presence.filter((n) => n.status !== 'offline').length;
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
@@ -801,39 +929,11 @@ export function App(props: AppProps) {
 
             <span
               className={`${
-                streamStatus === 'auth_error' || streamStatus === 'auth_required'
-                  ? 'inline-flex'
-                  : 'hidden sm:inline-flex'
-              } items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                streamStatus === 'connected'
-                  ? 'signal-shipped'
-                  : streamStatus === 'demo'
-                    ? 'signal-running'
-                    : streamStatus === 'auth_error'
-                      ? 'signal-failed'
-                      : 'signal-needs-you'
-              }`}
+                streamBadge.alwaysShow ? 'inline-flex' : 'hidden sm:inline-flex'
+              } items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${streamBadge.badge}`}
             >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  streamStatus === 'connected'
-                    ? 'dot-shipped'
-                    : streamStatus === 'demo'
-                      ? 'dot-running'
-                      : streamStatus === 'auth_error'
-                        ? 'dot-failed'
-                        : 'dot-needs-you animate-pulse'
-                }`}
-              />
-              {streamStatus === 'demo'
-                ? 'Demo Mode (sample)'
-                : streamStatus === 'connected'
-                  ? 'Live SSE'
-                  : streamStatus === 'auth_required'
-                    ? 'Sign in required'
-                    : streamStatus === 'auth_error'
-                      ? 'Signed out / token rejected'
-                      : streamStatus}
+              <span className={`h-1.5 w-1.5 rounded-full ${streamBadge.dot}`} />
+              {streamBadge.label}
             </span>
           </div>
 
@@ -845,6 +945,9 @@ export function App(props: AppProps) {
                 <button
                   key={tab.id}
                   type="button"
+                  onPointerEnter={() => prefetchTab(tab.id)}
+                  onFocus={() => prefetchTab(tab.id)}
+                  onTouchStart={() => prefetchTab(tab.id)}
                   onClick={() => setActiveTab(tab.id)}
                   className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
                     isActive
@@ -887,6 +990,9 @@ export function App(props: AppProps) {
             )}
             <button
               type="button"
+              onPointerEnter={() => void loadCommandPalette().catch(() => {})}
+              onFocus={() => void loadCommandPalette().catch(() => {})}
+              onTouchStart={() => void loadCommandPalette().catch(() => {})}
               onClick={() => setPaletteOpen(true)}
               aria-label="Open Command Palette"
               className="surface-muted text-ink-secondary inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition hover:opacity-90"
@@ -897,6 +1003,9 @@ export function App(props: AppProps) {
 
             <button
               type="button"
+              onPointerEnter={() => void loadQuickCaptureModal().catch(() => {})}
+              onFocus={() => void loadQuickCaptureModal().catch(() => {})}
+              onTouchStart={() => void loadQuickCaptureModal().catch(() => {})}
               onClick={() => setCaptureOpen(true)}
               aria-label="Quick Capture"
               className="btn-cruising inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition"
@@ -984,40 +1093,52 @@ export function App(props: AppProps) {
         )}
 
         {activeTab === 'board' && (
-          <DeliveryBoard
-            cards={cards}
-            messages={messages}
-            ownerHandle={config.ownerHandle}
-            availableHandles={availableHandles}
-            onCreateCard={handleCreateCard}
-            onPostMessage={handlePostMessage}
-            streamStatus={streamStatus}
-          />
+          <ChunkLoadErrorBoundary label="Delivery Board">
+            <Suspense fallback={<TabSkeleton label="Loading Delivery Board…" />}>
+              <DeliveryBoard
+                cards={cards}
+                messages={messages}
+                ownerHandle={config.ownerHandle}
+                availableHandles={availableHandles}
+                onCreateCard={handleCreateCard}
+                onPostMessage={handlePostMessage}
+                streamStatus={streamStatus}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
 
         {activeTab === 'fleet' && (
-          <FleetAndSchedules
-            presence={presence}
-            schedules={schedules}
-            availableHandles={availableHandles}
-            onCreateSchedule={handleCreateSchedule}
-            onDeleteSchedule={handleDeleteSchedule}
-            streamStatus={streamStatus}
-          />
+          <ChunkLoadErrorBoundary label="Fleet & Cron">
+            <Suspense fallback={<TabSkeleton label="Loading Fleet & Cron…" />}>
+              <FleetAndSchedules
+                presence={presence}
+                schedules={schedules}
+                availableHandles={availableHandles}
+                onCreateSchedule={handleCreateSchedule}
+                onDeleteSchedule={handleDeleteSchedule}
+                streamStatus={streamStatus}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
 
         {activeTab === 'standards' && (
-          <StandardsAndSettings
-            standards={standards}
-            cards={cards}
-            config={config}
-            hasToken={Boolean(sessionToken)}
-            streamStatus={streamStatus}
-            onCreateStandard={handleCreateStandard}
-            onSaveConfig={handleSaveConfig}
-            onClearToken={handleClearToken}
-            onResetDemo={handleResetDemo}
-          />
+          <ChunkLoadErrorBoundary label="Standards & Settings">
+            <Suspense fallback={<TabSkeleton label="Loading Standards & Settings…" />}>
+              <StandardsAndSettings
+                standards={standards}
+                cards={cards}
+                config={config}
+                hasToken={Boolean(sessionToken)}
+                streamStatus={streamStatus}
+                onCreateStandard={handleCreateStandard}
+                onSaveConfig={handleSaveConfig}
+                onClearToken={handleClearToken}
+                onResetDemo={handleResetDemo}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
       </main>
 
@@ -1032,6 +1153,9 @@ export function App(props: AppProps) {
             <button
               key={tab.id}
               type="button"
+              onPointerEnter={() => prefetchTab(tab.id)}
+              onFocus={() => prefetchTab(tab.id)}
+              onTouchStart={() => prefetchTab(tab.id)}
               onClick={() => setActiveTab(tab.id)}
               className={`flex flex-col items-center justify-center gap-1 py-2.5 text-[11px] font-medium ${
                 isActive ? 'text-ink font-semibold' : 'text-ink-muted'
@@ -1060,26 +1184,36 @@ export function App(props: AppProps) {
         </div>
       )}
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        cards={cards}
-        standards={standards}
-        presence={presence}
-        theme={theme}
-        onNavigate={setActiveTab}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onOpenQuickCapture={() => setCaptureOpen(true)}
-      />
+      {paletteOpen && (
+        <ChunkLoadErrorBoundary label="Command Palette">
+          <Suspense fallback={<ModalLoadingOverlay label="Opening Command Palette…" />}>
+            <CommandPalette
+              open={paletteOpen}
+              onClose={() => setPaletteOpen(false)}
+              cards={cards}
+              standards={standards}
+              presence={presence}
+              theme={theme}
+              onNavigate={setActiveTab}
+              onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              onOpenQuickCapture={() => setCaptureOpen(true)}
+            />
+          </Suspense>
+        </ChunkLoadErrorBoundary>
+      )}
 
-      <QuickCaptureModal
-        open={captureOpen}
-        onClose={() => setCaptureOpen(false)}
-        availableHandles={availableHandles}
-        onSubmit={handleQuickCaptureSubmit}
-      />
+      {captureOpen && (
+        <ChunkLoadErrorBoundary label="Quick Capture">
+          <Suspense fallback={<ModalLoadingOverlay label="Opening Quick Capture…" />}>
+            <QuickCaptureModal
+              open={captureOpen}
+              onClose={() => setCaptureOpen(false)}
+              availableHandles={availableHandles}
+              onSubmit={handleQuickCaptureSubmit}
+            />
+          </Suspense>
+        </ChunkLoadErrorBoundary>
+      )}
     </div>
   );
 }
-
-export default App;

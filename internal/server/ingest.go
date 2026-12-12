@@ -68,6 +68,20 @@ func (s *Server) enqueue(evs []store.Event) bool {
 	return true
 }
 
+func normalizeEvent(ev store.Event) store.Event {
+	if ev.TS == 0 {
+		ev.TS = time.Now().UnixMilli()
+	}
+	if ev.Session == "" {
+		ev.Session = ev.Source
+	}
+	ev.Body = redact.Redact(ev.Body)
+	if len(ev.Body) == 0 {
+		ev.Body = json.RawMessage("null")
+	}
+	return ev
+}
+
 func sessionKey(ev store.Event) string {
 	if ev.Session != "" {
 		return ev.Session
@@ -106,21 +120,7 @@ func parseEvents(data []byte) ([]store.Event, error) {
 		if err := validateEvent(it); err != nil {
 			return nil, fmt.Errorf("event %d: %w", i, err)
 		}
-		body := redact.Redact(it.Body)
-		if len(body) == 0 {
-			body = json.RawMessage("null")
-		}
-		session := it.Session
-		if session == "" {
-			session = it.Source
-		}
-		evs[i] = store.Event{
-			TS:      now,
-			Source:  it.Source,
-			Session: session,
-			Kind:    it.Kind,
-			Body:    body,
-		}
+		evs[i] = normalizeEvent(store.Event{TS: now, Source: it.Source, Session: it.Session, Kind: it.Kind, Body: it.Body})
 	}
 	return evs, nil
 }

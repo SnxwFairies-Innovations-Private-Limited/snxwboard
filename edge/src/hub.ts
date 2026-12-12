@@ -1,7 +1,8 @@
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import type { Env, MessageRow, PresenceRow, PresenceStatus } from "./types";
 import { PRESENCE_STATUSES } from "./types";
-import { PayloadTooLargeError, isRecord, normalizeHandle, nowIso, readCappedBody } from "./http";
+import { messagePayload } from "./core";
+import { normalizeHandle, nowIso, optionalString, readCappedJsonRecord } from "./http";
 
 const encoder = new TextEncoder();
 const DEFAULT_HEARTBEAT_MS = 25_000;
@@ -42,30 +43,8 @@ function sseFrame(event: string, data: unknown, id?: number | string): Uint8Arra
   return encoder.encode(frame) as Uint8Array<ArrayBuffer>;
 }
 
-function messageData(message: MessageRow) {
-  return {
-    seq: message.seq,
-    id: message.id,
-    thread_id: message.thread_id,
-    card_id: message.card_id,
-    from_handle: message.from_handle,
-    to_handle: message.to_handle,
-    command: message.command,
-    body: message.body,
-    status: message.status,
-    created_at: message.created_at,
-  };
-}
-
 function isPresenceStatus(value: unknown): value is PresenceStatus {
   return typeof value === "string" && (PRESENCE_STATUSES as readonly string[]).includes(value);
-}
-
-function cleanOptional(value: unknown, max = 500): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed ? trimmed.slice(0, max) : null;
 }
 
 export class WorkspaceHub {
@@ -212,7 +191,7 @@ export class WorkspaceHub {
         const rows = page.results ?? [];
         for (const message of rows) {
           if (client.dropped) return;
-          this.queueWrite(client, sseFrame("message", messageData(message), message.seq));
+          this.queueWrite(client, sseFrame("message", messagePayload(message), message.seq));
           cursor = message.seq;
         }
         client.replayedThrough = cursor;
@@ -287,23 +266,11 @@ export class WorkspaceHub {
   }
 
   private async handleBroadcast(request: Request): Promise<Response> {
-    let raw: Uint8Array<ArrayBuffer>;
-    try {
-      raw = await readCappedBody(request, 2 * 1024 * 1024);
-    } catch (error) {
-      if (error instanceof PayloadTooLargeError) {
-        return json({ error: { code: "payload_too_large", message: "Broadcast body too large" } }, 413);
-      }
-      return json({ error: { code: "bad_body", message: "Could not read body" } }, 400);
+    const parsed = await readCappedJsonRecord(request, 2 * 1024 * 1024);
+    if (!parsed.ok) {
+      return json({ error: { code: parsed.code, message: parsed.message } }, parsed.status);
     }
-    let body: { event?: unknown; data?: unknown };
-    try {
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
-      if (!isRecord(parsed)) throw new Error("not object");
-      body = parsed as { event?: unknown; data?: unknown };
-    } catch {
-      return json({ error: { code: "invalid_json", message: "Body must be JSON" } }, 400);
-    }
+    const body = parsed.value;
     if (typeof body.event !== "string" || !body.event || /[\r\n]/.test(body.event)) {
       return json({ error: { code: "invalid_event", message: "event is required" } }, 400);
     }
@@ -344,30 +311,18 @@ export class WorkspaceHub {
   }
 
   private async handlePresencePost(request: Request): Promise<Response> {
-    let raw: Uint8Array<ArrayBuffer>;
-    try {
-      raw = await readCappedBody(request, 64 * 1024);
-    } catch (error) {
-      if (error instanceof PayloadTooLargeError) {
-        return json({ error: { code: "payload_too_large", message: "Presence body too large" } }, 413);
-      }
-      return json({ error: { code: "bad_body", message: "Could not read body" } }, 400);
+    const parsed = await readCappedJsonRecord(request, 64 * 1024);
+    if (!parsed.ok) {
+      return json({ error: { code: parsed.code, message: parsed.message } }, parsed.status);
     }
-    let body: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
-      if (!isRecord(parsed)) throw new Error("not object");
-      body = parsed;
-    } catch {
-      return json({ error: { code: "invalid_json", message: "Body must be JSON" } }, 400);
-    }
+    const body = parsed.value;
 
     const handle = normalizeHandle(body.handle);
     if (!handle) return json({ error: { code: "invalid_handle", message: "handle is required" } }, 400);
     if (!isPresenceStatus(body.status)) {
       return json({ error: { code: "invalid_status", message: "status is not a known presence state" } }, 400);
     }
-    const machineId = cleanOptional(body.machine_id, 200);
+    const machineId = optionalString(body.machine_id, 200);
     if (!machineId) {
       return json({ error: { code: "invalid_machine_id", message: "machine_id is required" } }, 400);
     }
@@ -376,9 +331,9 @@ export class WorkspaceHub {
       handle,
       machine_id: machineId,
       status: body.status,
-      repo: cleanOptional(body.repo),
-      branch: cleanOptional(body.branch),
-      active_card_id: cleanOptional(body.active_card_id),
+      repo: optionalString(body.repo, 500),
+      branch: optionalString(body.branch, 500),
+      active_card_id: optionalString(body.active_card_id, 200),
       updated_at: nowIso(),
     };
 

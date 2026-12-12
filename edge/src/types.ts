@@ -22,7 +22,7 @@ export interface Env {
   MAX_NEEDS_YOU?: string;
 }
 
-export interface AppVars {
+interface AppVars {
   identity: Identity;
 }
 

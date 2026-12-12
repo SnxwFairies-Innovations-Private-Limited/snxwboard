@@ -9,6 +9,40 @@ import (
 	"github.com/snxwfairies/snxwboard/internal/connect"
 )
 
+type connectTarget struct {
+	label           string
+	supportsProject bool
+	resolvePath     func(project, configDir string) (string, error)
+	connect         func(path, addr, token string) (bool, error)
+	disconnect      func(path string) (bool, error)
+	connectedNote   string
+}
+
+var connectTargets = map[string]connectTarget{
+	"claude": {
+		label:           "Claude Code",
+		supportsProject: true,
+		resolvePath:     connect.ClaudeSettingsPathWithConfigDir,
+		connect:         connect.ConnectClaude,
+		disconnect:      connect.DisconnectClaude,
+		connectedNote:   "new sessions report to snxw; if the daemon is down, Claude Code carries on unaffected.",
+	},
+	"codex": {
+		label:         "Codex",
+		resolvePath:   func(_ string, configDir string) (string, error) { return connect.CodexConfigPath(configDir) },
+		connect:       connect.ConnectCodex,
+		disconnect:    connect.DisconnectCodex,
+		connectedNote: "Codex now has access to snxwboard MCP tools over POST /mcp (sessions appear on the board only when snxw_ingest or snxw emit is called).",
+	},
+	"opencode": {
+		label:         "OpenCode",
+		resolvePath:   func(_ string, configDir string) (string, error) { return connect.OpenCodeConfigPath(configDir) },
+		connect:       connect.ConnectOpenCode,
+		disconnect:    connect.DisconnectOpenCode,
+		connectedNote: "OpenCode now has access to snxwboard MCP tools over POST /mcp (set OPENCODE_SERVER_URL when running snxw up to stream live OpenCode sessions over SSE).",
+	},
+}
+
 func runConnect(args []string, on bool) error {
 	if len(args) == 0 {
 		return errors.New("which agent? supported: claude, codex, opencode")
@@ -21,119 +55,44 @@ func runConnect(args []string, on bool) error {
 		return err
 	}
 
-	switch agent {
-	case "claude":
-		return runConnectClaude(on, *project, *configDir)
-	case "codex":
-		if *project != "" {
-			return errors.New("--project is only supported for claude")
-		}
-		return runConnectCodex(on, *configDir)
-	case "opencode":
-		if *project != "" {
-			return errors.New("--project is only supported for claude")
-		}
-		return runConnectOpenCode(on, *configDir)
-	default:
+	target, ok := connectTargets[agent]
+	if !ok {
 		return fmt.Errorf("unknown agent %q; supported: claude, codex, opencode", agent)
 	}
-}
+	if *project != "" && !target.supportsProject {
+		return errors.New("--project is only supported for claude")
+	}
 
-func runConnectClaude(on bool, project, configDir string) error {
-	path, err := connect.ClaudeSettingsPathWithConfigDir(project, configDir)
+	path, err := target.resolvePath(*project, *configDir)
 	if err != nil {
 		return err
 	}
+
 	var changed bool
 	if on {
 		cfg, err := config.Load()
 		if err != nil {
 			return err
 		}
-		changed, err = connect.ConnectClaude(path, cfg.Addr, cfg.Token)
+		changed, err = target.connect(path, cfg.Addr, cfg.Token)
 		if err != nil {
 			return err
 		}
 	} else {
-		changed, err = connect.DisconnectClaude(path)
+		changed, err = target.disconnect(path)
 		if err != nil {
 			return err
 		}
 	}
-	switch {
-	case !changed:
-		fmt.Println("already up to date:", path)
-	case on:
-		fmt.Println("connected Claude Code:", path)
-		fmt.Println("new sessions report to snxw; if the daemon is down, Claude Code carries on unaffected.")
-	default:
-		fmt.Println("disconnected Claude Code:", path)
-	}
-	return nil
-}
 
-func runConnectCodex(on bool, configDir string) error {
-	path, err := connect.CodexConfigPath(configDir)
-	if err != nil {
-		return err
-	}
-	var changed bool
-	if on {
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		changed, err = connect.ConnectCodex(path, cfg.Addr, cfg.Token)
-		if err != nil {
-			return err
-		}
-	} else {
-		changed, err = connect.DisconnectCodex(path)
-		if err != nil {
-			return err
-		}
-	}
 	switch {
 	case !changed:
 		fmt.Println("already up to date:", path)
 	case on:
-		fmt.Println("connected Codex:", path)
-		fmt.Println("Codex now has access to snxwboard MCP tools over POST /mcp (sessions appear on the board only when snxw_ingest or snxw emit is called).")
+		fmt.Printf("connected %s: %s\n", target.label, path)
+		fmt.Println(target.connectedNote)
 	default:
-		fmt.Println("disconnected Codex:", path)
-	}
-	return nil
-}
-
-func runConnectOpenCode(on bool, configDir string) error {
-	path, err := connect.OpenCodeConfigPath(configDir)
-	if err != nil {
-		return err
-	}
-	var changed bool
-	if on {
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		changed, err = connect.ConnectOpenCode(path, cfg.Addr, cfg.Token)
-		if err != nil {
-			return err
-		}
-	} else {
-		changed, err = connect.DisconnectOpenCode(path)
-		if err != nil {
-			return err
-		}
-	}
-	switch {
-	case !changed:
-		fmt.Println("already up to date:", path)
-	case on:
-		fmt.Println("connected OpenCode:", path)
-		fmt.Println("OpenCode now has access to snxwboard MCP tools over POST /mcp (set OPENCODE_SERVER_URL when running snxw up to stream live OpenCode sessions over SSE).")
-	default:
-		fmt.Println("disconnected OpenCode:", path)
+		fmt.Printf("disconnected %s: %s\n", target.label, path)
 	}
 	return nil
 }

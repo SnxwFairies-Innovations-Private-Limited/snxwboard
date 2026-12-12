@@ -75,7 +75,7 @@ async function identityForEmail(db: D1Database, email: string): Promise<Identity
   return toIdentity(row);
 }
 
-export async function authenticate(request: Request, env: Env): Promise<Identity | null> {
+async function authenticate(request: Request, env: Env): Promise<Identity | null> {
   const authorization = request.headers.get("authorization");
   const bearer = parseBearer(authorization);
   if (authorization !== null && bearer === null) return null;
@@ -277,20 +277,13 @@ async function verifyAccessJwt(
   let keys: JsonWebKey[];
   try {
     keys = await fetchJwks(origin);
+    if (header.kid && !keys.some((key) => (key as { kid?: string }).kid === header.kid)) {
+      keys = await fetchJwks(origin, true);
+    }
   } catch {
     return null;
-  }
-
-  if (header.kid && !keys.some((key) => (key as { kid?: string }).kid === header.kid)) {
-    try {
-      keys = await fetchJwks(origin, true);
-    } catch {
-      return null;
-    }
   }
 
   const valid = await verifyWithKeys(keys, header.kid, signature, signingInput);
   return valid ? { email } : null;
 }
-
-export { decodeJwt, parseBearer, teamOrigin };

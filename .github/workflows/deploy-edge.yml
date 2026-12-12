@@ -1,0 +1,59 @@
+name: deploy-edge
+
+# Merge to main ships the Cloudflare Worker (api/mcp.snxwboard.app) with no
+# human step: migrate D1, deploy, smoke-check /health, roll back on failure.
+# Opt-in until the deploy secrets are set: flip the repo variable
+# EDGE_DEPLOY_ENABLED to "true".
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-edge-snxwboard
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: vars.EDGE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      BUN_INSTALL_CACHE_DIR: /home/snxwfairies/.cache/ws2-ci/bun
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - name: Install edge dependencies
+        run: bun install --cwd edge --frozen-lockfile
+      - name: Migrate D1 (remote)
+        working-directory: edge
+        run: bun run db:migrate:remote
+      - name: Deploy Worker
+        working-directory: edge
+        run: bunx wrangler deploy
+      - name: Smoke check /health
+        id: smoke
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 12); do
+            if curl -fsS --max-time 10 https://api.snxwboard.app/health | jq -e '.ok == true' >/dev/null; then
+              echo "live and healthy"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::api.snxwboard.app/health failed after deploy"; exit 1
+      - name: Roll back on failed smoke check
+        if: failure() && steps.smoke.outcome == 'failure'
+        working-directory: edge
+        run: |
+          echo "::warning::Smoke check failed; rolling the Worker back to the previous version."
+          bunx wrangler rollback --message "auto-rollback: failed /health after deploy ${GITHUB_SHA}" || {
+            echo "::error::Automatic rollback failed. Needs a human now."; exit 1; }

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { GitBranch, Link2, MessageSquare, Plus, Send } from 'lucide-react';
+import { isStreamDisconnected } from '../lib/api';
 import { getComposerSuggestions, KNOWN_HANDLES, parseQuickCapture } from '../lib/quickCapture';
 import { SafeText } from './SafeText';
 import type {
@@ -182,10 +183,7 @@ export function DeliveryBoard({
         </form>
       )}
 
-      {cards.length === 0 &&
-        (streamStatus === 'auth_required' ||
-          streamStatus === 'auth_error' ||
-          streamStatus === 'closed') ? (
+      {cards.length === 0 && isStreamDisconnected(streamStatus) ? (
         <div className="surface-panel rounded-2xl border border-dashed p-8 text-center">
           <p className="text-ink text-sm font-semibold">Connect to your board</p>
           <p className="text-ink-muted mt-1 text-xs">

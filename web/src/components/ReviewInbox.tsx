@@ -17,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SafeText } from './SafeText';
+import { isStreamDisconnected } from '../lib/api';
 import type {
   AppStreamStatus,
   Card,
@@ -41,7 +42,7 @@ export interface ReviewInboxProps {
   wipCap?: WipCapState;
 }
 
-export function isCardSnoozed(card: Card, nowMs = Date.now()): boolean {
+function isCardSnoozed(card: Card, nowMs = Date.now()): boolean {
   if (!card.snoozed_until) return false;
   const parsed = Date.parse(card.snoozed_until);
   return Number.isFinite(parsed) && parsed > nowMs;
@@ -79,39 +80,36 @@ export function buildDecisionPayload(
   return payload;
 }
 
-function VerdictBadge({ verdict, reviewer }: { verdict: ReviewerVerdict; reviewer?: string }) {
-  const label = reviewer ? reviewer : 'Reviewer';
+const VERDICT_BADGE_UI: Record<
+  ReviewerVerdict,
+  { cls: string; icon: typeof ShieldCheck; suffix: string }
+> = {
+  approved: { cls: 'signal-shipped', icon: ShieldCheck, suffix: 'Approved' },
+  warning: { cls: 'signal-needs-you', icon: AlertTriangle, suffix: 'Warning' },
+  changes_requested: { cls: 'signal-failed', icon: XCircle, suffix: 'Changes Requested' },
+  pending: { cls: 'surface-muted text-ink-secondary', icon: Clock, suffix: 'Pending' },
+};
 
-  switch (verdict) {
-    case 'approved':
-      return (
-        <span className="signal-shipped inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium">
-          <ShieldCheck className="h-3.5 w-3.5" />
-          {label}: Approved
-        </span>
-      );
-    case 'warning':
-      return (
-        <span className="signal-needs-you inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium">
-          <AlertTriangle className="h-3.5 w-3.5" />
-          {label}: Warning
-        </span>
-      );
-    case 'changes_requested':
-      return (
-        <span className="signal-failed inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium">
-          <XCircle className="h-3.5 w-3.5" />
-          {label}: Changes Requested
-        </span>
-      );
-    default:
-      return (
-        <span className="surface-muted text-ink-secondary inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium">
-          <Clock className="h-3.5 w-3.5" />
-          {label}: Pending
-        </span>
-      );
-  }
+const RUN_DOT_CLASS = {
+  completed: 'dot-shipped',
+  running: 'dot-running',
+  failed: 'dot-failed',
+  queued: 'dot-needs-you',
+} as const;
+
+export function VerdictBadge({ verdict, reviewer }: { verdict: ReviewerVerdict; reviewer?: string }) {
+  const meta = Object.hasOwn(VERDICT_BADGE_UI, verdict)
+    ? VERDICT_BADGE_UI[verdict]
+    : VERDICT_BADGE_UI.pending;
+  const Icon = meta.icon;
+  return (
+    <span
+      className={`${meta.cls} inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium`}
+    >
+      <Icon className="h-3.5 w-3.5" />
+      {reviewer ?? 'Reviewer'}: {meta.suffix}
+    </span>
+  );
 }
 
 function DiffBlock({ diff }: { diff: string }) {
@@ -249,7 +247,7 @@ export function ReviewInbox({
 
       {visibleCards.length === 0 ? (
         <div className="surface-panel rounded-2xl border border-dashed p-12 text-center">
-          {streamStatus === 'auth_required' || streamStatus === 'auth_error' || streamStatus === 'closed' ? (
+          {isStreamDisconnected(streamStatus) ? (
             <>
               <p className="text-ink text-sm font-semibold">
                 {streamStatus === 'auth_error' ? 'Token rejected' : 'Connect to your board'}
@@ -375,15 +373,7 @@ export function ReviewInbox({
                           <Terminal className="text-ink-muted h-3 w-3" />
                           <span className="text-ink font-mono font-medium">{run.handle}</span>
                           <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              run.status === 'completed'
-                                ? 'dot-shipped'
-                                : run.status === 'running'
-                                  ? 'dot-running'
-                                  : run.status === 'failed'
-                                    ? 'dot-failed'
-                                    : 'dot-needs-you'
-                            }`}
+                            className={`h-1.5 w-1.5 rounded-full ${RUN_DOT_CLASS[run.status]}`}
                           />
                           {run.duration_sec !== undefined && (
                             <span className="text-ink-muted font-mono text-[11px]">

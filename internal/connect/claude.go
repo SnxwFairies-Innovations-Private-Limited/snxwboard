@@ -37,7 +37,7 @@ func ClaudeSettingsPathWithConfigDir(projectDir, configDir string) (string, erro
 }
 
 func ConnectClaude(path, addr, token string) (bool, error) {
-	return editClaude(path, func(hooks map[string]any) {
+	return editJSONSection(path, "hooks", "settings", func(hooks map[string]any) {
 		for _, event := range claude.Events {
 			groups := withoutOurs(hooks[event])
 			groups = append(groups, map[string]any{
@@ -54,7 +54,7 @@ func ConnectClaude(path, addr, token string) (bool, error) {
 }
 
 func DisconnectClaude(path string) (bool, error) {
-	return editClaude(path, func(hooks map[string]any) {
+	return editJSONSection(path, "hooks", "settings", func(hooks map[string]any) {
 		for event, v := range hooks {
 			groups := withoutOurs(v)
 			if len(groups) == 0 {
@@ -66,7 +66,7 @@ func DisconnectClaude(path string) (bool, error) {
 	})
 }
 
-func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
+func editJSONSection(path, sectionKey, label string, edit func(section map[string]any)) (bool, error) {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
 	}
@@ -79,15 +79,15 @@ func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
 		return false, err
 	}
 	original, _ := decodeSettings(path, before)
-	hooks, _ := settings["hooks"].(map[string]any)
-	if hooks == nil {
-		hooks = map[string]any{}
+	section, _ := settings[sectionKey].(map[string]any)
+	if section == nil {
+		section = map[string]any{}
 	}
-	edit(hooks)
-	if len(hooks) == 0 {
-		delete(settings, "hooks")
+	edit(section)
+	if len(section) == 0 {
+		delete(settings, sectionKey)
 	} else {
-		settings["hooks"] = hooks
+		settings[sectionKey] = section
 	}
 
 	if reflect.DeepEqual(original, settings) {
@@ -98,26 +98,32 @@ func editClaude(path string, edit func(hooks map[string]any)) (bool, error) {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(settings); err != nil {
-		return false, fmt.Errorf("encode settings: %w", err)
+		return false, fmt.Errorf("encode %s: %w", label, err)
 	}
-	after := buf.Bytes()
+	if err := writeFileWithBackup(path, before, buf.Bytes()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func writeFileWithBackup(path string, before, after []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return false, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
+		return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
 	if _, err := os.Stat(path + ".snxw.bak"); len(before) > 0 && errors.Is(err, os.ErrNotExist) {
 		if err := os.WriteFile(path+".snxw.bak", before, 0o600); err != nil {
-			return false, fmt.Errorf("write backup: %w", err)
+			return fmt.Errorf("write backup: %w", err)
 		}
 	}
 	tmp := path + ".snxw.tmp"
 	if err := os.WriteFile(tmp, after, 0o600); err != nil {
-		return false, fmt.Errorf("write %s: %w", tmp, err)
+		return fmt.Errorf("write %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
-		return false, fmt.Errorf("replace %s: %w", path, err)
+		return fmt.Errorf("replace %s: %w", path, err)
 	}
-	return true, nil
+	return nil
 }
 
 func decodeSettings(path string, data []byte) (map[string]any, error) {

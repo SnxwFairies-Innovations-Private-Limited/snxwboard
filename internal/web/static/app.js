@@ -294,25 +294,25 @@ function hhmmss(ts) {
   return [t.getHours(), t.getMinutes(), t.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
 }
 
+const EVENT_FORMATTERS = {
+  "prompt.submit": (b) => ({ cls: "prompt", k: "prompt", text: b.prompt || "" }),
+  "tool.start": (b) => ({ cls: "", k: b.tool || "tool", text: b.arg || "" }),
+  "tool.end": (b) => (b.ok !== false ? null : { cls: "fail", k: "✗ " + (b.tool || "tool"), text: b.error || "failed" }),
+  attention: (b) => ({ cls: "attention", k: "needs you", text: [b.title, b.message, b.tool && b.tool + " " + (b.arg || "")].filter(Boolean).join(" — ") }),
+  "turn.end": (b) => ({ cls: "turn", k: "turn end", text: b.last || "" }),
+  "session.start": (b) => ({ cls: "", k: "start", text: [b.start, b.cwd].filter(Boolean).join(" ") }),
+  "session.end": (b) => ({ cls: "", k: "ended", text: b.reason || "" }),
+  error: (b) => ({ cls: "fail", k: "error", text: b.error || b.message || "" }),
+  "subagent.start": (b) => ({ cls: "", k: "subagent", text: "▸ " + (b.agent || "") }),
+  "subagent.end": (b) => ({ cls: "", k: "subagent", text: "✓ " + (b.agent || "") }),
+};
+
 function eventRow(ev) {
   const b = ev.body || {};
-  let cls = "", k = ev.kind, text = "";
-  switch (ev.kind) {
-    case "prompt.submit": cls = "prompt"; k = "prompt"; text = b.prompt || ""; break;
-    case "tool.start": k = b.tool || "tool"; text = b.arg || ""; break;
-    case "tool.end":
-      if (b.ok !== false) return null;
-      cls = "fail"; k = "✗ " + (b.tool || "tool"); text = b.error || "failed"; break;
-    case "attention": cls = "attention"; k = "needs you"; text = [b.title, b.message, b.tool && b.tool + " " + (b.arg || "")].filter(Boolean).join(" — "); break;
-    case "turn.end": cls = "turn"; k = "turn end"; text = b.last || ""; break;
-    case "session.start": k = "start"; text = [b.start, b.cwd].filter(Boolean).join(" "); break;
-    case "session.end": k = "ended"; text = b.reason || ""; break;
-    case "error": cls = "fail"; k = "error"; text = b.error || b.message || ""; break;
-    case "subagent.start": k = "subagent"; text = "▸ " + (b.agent || ""); break;
-    case "subagent.end": k = "subagent"; text = "✓ " + (b.agent || ""); break;
-    default: text = JSON.stringify(b);
-  }
-  return el("li", "ev " + cls, el("span", "t", hhmmss(ev.ts)), el("span", "k", k), el("span", "b", text));
+  const fmt = Object.hasOwn(EVENT_FORMATTERS, ev.kind) ? EVENT_FORMATTERS[ev.kind] : null;
+  const spec = fmt ? fmt(b) : { cls: "", k: ev.kind, text: JSON.stringify(b) };
+  if (!spec) return null;
+  return el("li", "ev " + spec.cls, el("span", "t", hhmmss(ev.ts)), el("span", "k", spec.k), el("span", "b", spec.text));
 }
 
 function newHist(id) {

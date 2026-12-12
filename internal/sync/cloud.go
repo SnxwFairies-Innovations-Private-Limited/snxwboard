@@ -157,10 +157,7 @@ type Bridge struct {
 	lastDropLog     time.Time
 }
 
-func New(cfg Config, opts Options) *Bridge {
-	if !cfg.Enabled() {
-		return nil
-	}
+func applyConfigDefaults(cfg *Config) {
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = defaultHeartbeatInterval
 	}
@@ -188,6 +185,24 @@ func New(cfg Config, opts Options) *Bridge {
 	if cfg.ReconnectMax <= 0 {
 		cfg.ReconnectMax = defaultReconnectMax
 	}
+}
+
+func nextBackoff(curr, initial, max time.Duration) time.Duration {
+	if curr <= 0 {
+		return initial
+	}
+	next := curr * 2
+	if next > max {
+		return max
+	}
+	return next
+}
+
+func New(cfg Config, opts Options) *Bridge {
+	if !cfg.Enabled() {
+		return nil
+	}
+	applyConfigDefaults(&cfg)
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
@@ -346,14 +361,7 @@ func (b *Bridge) heartbeatLoop(ctx context.Context) {
 		wait := b.cfg.HeartbeatInterval
 		if err != nil {
 			b.log.Warn("cloud presence post failed", "err", err)
-			if backoff == 0 {
-				backoff = b.cfg.ReconnectInitial
-			} else {
-				backoff *= 2
-				if backoff > b.cfg.ReconnectMax {
-					backoff = b.cfg.ReconnectMax
-				}
-			}
+			backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
 			if backoff > wait {
 				wait = backoff
 			}
@@ -531,14 +539,7 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 				pending = rebuilt
 				trimPending()
 
-				if backoff == 0 {
-					backoff = b.cfg.ReconnectInitial
-				} else {
-					backoff *= 2
-					if backoff > b.cfg.ReconnectMax {
-						backoff = b.cfg.ReconnectMax
-					}
-				}
+				backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
 				nextAllowed = b.now().Add(backoff)
 				return
 			}
@@ -575,6 +576,14 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 	}
 }
 
+func (b *Bridge) dropOrSplit(ctx context.Context, items []pendingOpsEvent, reason string) ([]pendingOpsEvent, error) {
+	if len(items) == 1 {
+		b.recordDropped(1, reason)
+		return nil, nil
+	}
+	return b.sendSplitPending(ctx, items, len(items)/2)
+}
+
 func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEvent) ([]pendingOpsEvent, error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -594,11 +603,7 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	}
 	redacted := []byte(redact.Redact(json.RawMessage(raw)))
 	if len(redacted) > maxOpsBodyBytes {
-		if len(items) == 1 {
-			b.recordDropped(1, "oversized_event")
-			return nil, nil
-		}
-		return b.sendSplitPending(ctx, items, len(items)/2)
+		return b.dropOrSplit(ctx, items, "oversized_event")
 	}
 
 	var buf bytes.Buffer
@@ -614,11 +619,7 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	}
 	wireBytes := buf.Bytes()
 	if len(wireBytes) > maxOpsBodyBytes {
-		if len(items) == 1 {
-			b.recordDropped(1, "oversized_event")
-			return nil, nil
-		}
-		return b.sendSplitPending(ctx, items, len(items)/2)
+		return b.dropOrSplit(ctx, items, "oversized_event")
 	}
 
 	ts := strconv.FormatInt(b.now().Unix(), 10)
@@ -644,11 +645,7 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 		return nil, nil
 	}
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
-		if len(items) == 1 {
-			b.recordDropped(1, "http_413")
-			return nil, nil
-		}
-		return b.sendSplitPending(ctx, items, len(items)/2)
+		return b.dropOrSplit(ctx, items, "http_413")
 	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
 		resp.StatusCode != http.StatusRequestTimeout &&
@@ -695,6 +692,10 @@ func (b *Bridge) sendOpsEvents(ctx context.Context, events []OpsEvent) error {
 }
 
 func (b *Bridge) postBearerJSON(ctx context.Context, path string, v any) error {
+	return b.postBearerJSONStatus(ctx, path, v, false)
+}
+
+func (b *Bridge) postBearerJSONStatus(ctx context.Context, path string, v any, allowConflict bool) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", path, err)
@@ -714,10 +715,10 @@ func (b *Bridge) postBearerJSON(ctx context.Context, path string, v any) error {
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("POST %s: unexpected status %s", path, resp.Status)
+	if (allowConflict && resp.StatusCode == http.StatusConflict) || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("POST %s: unexpected status %s", path, resp.Status)
 }
 
 func (b *Bridge) inboundLoop(ctx context.Context) {
@@ -742,10 +743,7 @@ func (b *Bridge) inboundLoop(ctx context.Context) {
 		case <-time.After(backoff):
 		}
 		if !resetBackoff || err != nil {
-			backoff *= 2
-			if backoff > b.cfg.ReconnectMax {
-				backoff = b.cfg.ReconnectMax
-			}
+			backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
 		}
 	}
 }
@@ -835,24 +833,14 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 		b.log.Debug("cloud inbox skip invalid json", "err", err)
 		return nil
 	}
-	if msg.ID == "" {
-		msg.ID = frameID
-	}
-	if msg.Type == "" {
-		msg.Type = frameEvent
-	}
+	msg.ID = firstNonEmpty(msg.ID, frameID)
+	msg.Type = firstNonEmpty(msg.Type, frameEvent)
 	if !isActionableInboxType(msg.Type) {
 		return nil
 	}
 
-	from := msg.FromHandle
-	if from == "" {
-		from = msg.From
-	}
-	to := msg.ToHandle
-	if to == "" {
-		to = msg.To
-	}
+	from := firstNonEmpty(msg.FromHandle, msg.From)
+	to := firstNonEmpty(msg.ToHandle, msg.To)
 
 	bodyMap := map[string]any{
 		"inbox_id":     msg.ID,
@@ -863,12 +851,8 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 	if msg.Seq != 0 {
 		bodyMap["seq"] = msg.Seq
 	}
-	if msg.ThreadID != "" {
-		bodyMap["thread_id"] = msg.ThreadID
-	}
-	if msg.CardID != "" {
-		bodyMap["card_id"] = msg.CardID
-	}
+	setNonEmpty(bodyMap, "thread_id", msg.ThreadID)
+	setNonEmpty(bodyMap, "card_id", msg.CardID)
 	if from != "" {
 		bodyMap["from"] = from
 		bodyMap["from_handle"] = from
@@ -877,15 +861,9 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 		bodyMap["to"] = to
 		bodyMap["to_handle"] = to
 	}
-	if msg.Command != "" {
-		bodyMap["command"] = msg.Command
-	}
-	if msg.Status != "" {
-		bodyMap["status"] = msg.Status
-	}
-	if msg.CreatedAt != "" {
-		bodyMap["created_at"] = msg.CreatedAt
-	}
+	setNonEmpty(bodyMap, "command", msg.Command)
+	setNonEmpty(bodyMap, "status", msg.Status)
+	setNonEmpty(bodyMap, "created_at", msg.CreatedAt)
 
 	text := msg.Text
 	if len(msg.Body) > 0 && json.Valid(msg.Body) {
@@ -910,16 +888,7 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 		return nil
 	}
 
-	session := msg.Session
-	if session == "" {
-		session = msg.ThreadID
-	}
-	if session == "" {
-		session = msg.CardID
-	}
-	if session == "" {
-		session = b.handle
-	}
+	session := firstNonEmpty(msg.Session, msg.ThreadID, msg.CardID, b.handle)
 
 	evTS := b.now().UnixMilli()
 	if msg.CreatedAt != "" {
@@ -952,28 +921,22 @@ func (b *Bridge) handleInboxFrame(ctx context.Context, frameID, frameEvent strin
 }
 
 func (b *Bridge) ackMessage(ctx context.Context, id string) error {
-	path := "/v1/messages/" + url.PathEscape(id) + "/ack"
-	raw, err := json.Marshal(map[string]string{"status": "claimed"})
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.baseURL+path, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+b.cfg.Token)
+	return b.postBearerJSONStatus(ctx, "/v1/messages/"+url.PathEscape(id)+"/ack", map[string]string{"status": "claimed"}, true)
+}
 
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return err
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusConflict || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
-		return nil
+	return ""
+}
+
+func setNonEmpty(m map[string]any, key, val string) {
+	if val != "" {
+		m[key] = val
 	}
-	return fmt.Errorf("POST %s: unexpected status %s", path, resp.Status)
 }
 
 func isActionableInboxType(t string) bool {

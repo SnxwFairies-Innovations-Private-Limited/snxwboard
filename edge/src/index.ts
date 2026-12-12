@@ -1,10 +1,9 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type {
   AppEnv,
   CardRow,
   CardStatus,
   Env,
-  Identity,
   MessageRow,
   Role,
   ScheduleRow,
@@ -20,10 +19,11 @@ import {
   getOpenBlockersForCard,
   getWipCapState,
   hubStub,
+  listActiveStandards,
+  messagePayload,
 } from "./core";
 import {
   errorBody,
-  escapeLike,
   jsonError,
   newId,
   normalizeHandle,
@@ -51,6 +51,52 @@ function copyResponse(response: Response): Response {
   });
   return new Response(response.body as unknown as BodyInit, { status: response.status, headers });
 }
+
+function rejectObserver(c: Context<AppEnv>): Response | null {
+  if (c.get("identity").role === "observer") {
+    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
+  }
+  return null;
+}
+
+function parseRequiredBody(
+  c: Context<AppEnv>,
+  raw: unknown,
+  maxBytes: number,
+  maxLabel: string,
+): { ok: true; text: string } | { ok: false; response: Response } {
+  const text =
+    typeof raw === "string" ? raw : raw === undefined || raw === null ? "" : JSON.stringify(raw);
+  if (!text) return { ok: false, response: jsonError(c, 400, "invalid_body", "body is required") };
+  if (utf8Length(text) > maxBytes) {
+    return { ok: false, response: jsonError(c, 413, "payload_too_large", `body exceeds ${maxLabel}`) };
+  }
+  return { ok: true, text };
+}
+
+function parseTokenField(
+  c: Context<AppEnv>,
+  raw: unknown,
+): { ok: true; token: string } | { ok: false; response: Response } {
+  if (typeof raw !== "string" || raw.trim().length < 16 || raw !== raw.trim()) {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        400,
+        "invalid_token",
+        "token must be a string of at least 16 characters without leading or trailing whitespace",
+      ),
+    };
+  }
+  return { ok: true, token: raw };
+}
+
+const DECISION_STATUS: Record<"approve" | "revise" | "revert", CardStatus> = {
+  approve: "done",
+  revise: "todo",
+  revert: "ready",
+};
 
 app.use("*", async (c, next) => {
   await next();
@@ -83,26 +129,19 @@ app.post("/v1/messages", async (c) => {
   if (!to) return jsonError(c, 400, "invalid_handle", "to_handle is invalid");
 
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
-  }
+  const denied = rejectObserver(c);
+  if (denied) return denied;
   if (!canActFor(identity, from)) {
     return jsonError(c, 403, "forbidden", "Caller may not send messages as another handle");
   }
 
-  const text =
-    typeof body.body === "string"
-      ? body.body
-      : body.body === undefined || body.body === null
-        ? ""
-        : JSON.stringify(body.body);
-  if (!text) return jsonError(c, 400, "invalid_body", "body is required");
-  if (utf8Length(text) > 65_536) return jsonError(c, 413, "payload_too_large", "body exceeds 64 KiB");
+  const textRes = parseRequiredBody(c, body.body, 65_536, "64 KiB");
+  if (!textRes.ok) return textRes.response;
 
   const result = await createMessage(c.env, {
     from_handle: from,
     to_handle: to,
-    body: text,
+    body: textRes.text,
     thread_id: optionalString(body.thread_id, 200),
     card_id: optionalString(body.card_id, 200),
     command: optionalString(body.command, 200),
@@ -126,9 +165,8 @@ app.post("/v1/messages/:id/ack", async (c) => {
   if (!message) return jsonError(c, 404, "not_found", "Message not found");
 
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
-  }
+  const denied = rejectObserver(c);
+  if (denied) return denied;
   if (!canActFor(identity, message.to_handle)) {
     return jsonError(c, 403, "forbidden", "Only the recipient may acknowledge this message");
   }
@@ -252,10 +290,9 @@ app.post("/v1/cards", async (c) => {
   const parsed = await readJsonObject(c);
   if (!parsed.ok) return parsed.response;
   const body = parsed.value;
+  const denied = rejectObserver(c);
+  if (denied) return denied;
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
-  }
 
   const title = optionalString(body.title, 300);
   if (!title) return jsonError(c, 400, "invalid_title", "title is required");
@@ -402,7 +439,7 @@ app.post("/v1/cards/:id/decision", async (c) => {
     return jsonError(c, 400, "standard_title_required", "promote_to_standard requires standard_title");
   }
 
-  const status: CardStatus = action === "approve" ? "done" : action === "revise" ? "todo" : "ready";
+  const status = DECISION_STATUS[action];
   const now = nowIso();
   const revision = newId("rev");
   const nextVersion = card.version + 1;
@@ -497,18 +534,7 @@ app.post("/v1/cards/:id/decision", async (c) => {
 
   await broadcast(c.env, "card", updatedWithDeps);
   if (message) {
-    await broadcast(c.env, "message", {
-      seq: message.seq,
-      id: message.id,
-      thread_id: message.thread_id,
-      card_id: message.card_id,
-      from_handle: message.from_handle,
-      to_handle: message.to_handle,
-      command: message.command,
-      body: message.body,
-      status: message.status,
-      created_at: message.created_at,
-    });
+    await broadcast(c.env, "message", messagePayload(message));
   }
 
   return c.json({
@@ -601,10 +627,9 @@ app.post("/v1/cards/:id/snooze", async (c) => {
 });
 
 app.post("/v1/cards/:id/dependencies", async (c) => {
+  const denied = rejectObserver(c);
+  if (denied) return denied;
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
-  }
 
   const cardId = c.req.param("id");
   const parsed = await readJsonObject(c);
@@ -651,10 +676,9 @@ app.post("/v1/cards/:id/dependencies", async (c) => {
 });
 
 app.delete("/v1/cards/:id/dependencies/:blockerId", async (c) => {
+  const denied = rejectObserver(c);
+  if (denied) return denied;
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
-  }
 
   const cardId = c.req.param("id");
   const blockerId = c.req.param("blockerId");
@@ -683,25 +707,7 @@ app.delete("/v1/cards/:id/dependencies/:blockerId", async (c) => {
 app.get("/v1/standards", async (c) => {
   const query = c.req.query("q");
   const limit = parsePositiveInt(c.req.query("limit"), 100, 1, 200);
-
-  if (query) {
-    const pattern = `%${escapeLike(query)}%`;
-    const rows = await c.env.DB.prepare(
-      `SELECT * FROM standards
-        WHERE status = 'active' AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
-        ORDER BY updated_at DESC LIMIT ?`,
-    )
-      .bind(pattern, pattern, limit)
-      .all<StandardRow>();
-    return c.json({ standards: rows.results ?? [] });
-  }
-
-  const rows = await c.env.DB.prepare(
-    "SELECT * FROM standards WHERE status = 'active' ORDER BY updated_at DESC LIMIT ?",
-  )
-    .bind(limit)
-    .all<StandardRow>();
-  return c.json({ standards: rows.results ?? [] });
+  return c.json({ standards: await listActiveStandards(c.env.DB, query, limit) });
 });
 
 app.post("/v1/standards", async (c) => {
@@ -715,14 +721,9 @@ app.post("/v1/standards", async (c) => {
 
   const title = optionalString(body.title, 300);
   if (!title) return jsonError(c, 400, "invalid_title", "title is required");
-  const text =
-    typeof body.body === "string"
-      ? body.body
-      : body.body === undefined || body.body === null
-        ? ""
-        : JSON.stringify(body.body);
-  if (!text) return jsonError(c, 400, "invalid_body", "body is required");
-  if (utf8Length(text) > 100_000) return jsonError(c, 413, "payload_too_large", "body exceeds 100 KiB");
+  const textRes = parseRequiredBody(c, body.body, 100_000, "100 KiB");
+  if (!textRes.ok) return textRes.response;
+  const text = textRes.text;
 
   if (
     body.status !== undefined &&
@@ -762,13 +763,12 @@ app.get("/v1/schedules", async (c) => {
 });
 
 app.post("/v1/schedules", async (c) => {
+  const denied = rejectObserver(c);
+  if (denied) return denied;
   const parsed = await readJsonObject(c);
   if (!parsed.ok) return parsed.response;
   const body = parsed.value;
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
-  }
 
   const cron = typeof body.cron === "string" ? body.cron.trim() : "";
   if (!cron || !isValidCron(cron)) {
@@ -788,14 +788,9 @@ app.post("/v1/schedules", async (c) => {
     return jsonError(c, 403, "forbidden", "Caller may not schedule messages as another handle");
   }
 
-  const text =
-    typeof body.body === "string"
-      ? body.body
-      : body.body === undefined || body.body === null
-        ? ""
-        : JSON.stringify(body.body);
-  if (!text) return jsonError(c, 400, "invalid_body", "body is required");
-  if (utf8Length(text) > 65_536) return jsonError(c, 413, "payload_too_large", "body exceeds 64 KiB");
+  const textRes = parseRequiredBody(c, body.body, 65_536, "64 KiB");
+  if (!textRes.ok) return textRes.response;
+  const text = textRes.text;
 
   const owned = await c.env.DB.prepare("SELECT COUNT(*) AS c FROM schedules WHERE created_by = ?")
     .bind(identity.handle)
@@ -846,10 +841,9 @@ app.post("/v1/schedules", async (c) => {
 
 app.delete("/v1/schedules/:id", async (c) => {
   const id = c.req.param("id");
+  const denied = rejectObserver(c);
+  if (denied) return denied;
   const identity = c.get("identity");
-  if (identity.role === "observer") {
-    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
-  }
   const schedule = await c.env.DB.prepare("SELECT created_by FROM schedules WHERE id = ?")
     .bind(id)
     .first<{ created_by: string | null }>();
@@ -894,14 +888,9 @@ app.post("/v1/identities", async (c) => {
 
   let token: string | null = null;
   if (body.token !== undefined && body.token !== null) {
-    if (
-      typeof body.token !== "string" ||
-      body.token.trim().length < 16 ||
-      body.token !== body.token.trim()
-    ) {
-      return jsonError(c, 400, "invalid_token", "token must be a string of at least 16 characters without leading or trailing whitespace");
-    }
-    token = body.token;
+    const tokenRes = parseTokenField(c, body.token);
+    if (!tokenRes.ok) return tokenRes.response;
+    token = tokenRes.token;
   }
   const tokenHash = token ? await sha256Hex(token) : null;
   const email = optionalString(body.email, 320);
@@ -999,15 +988,10 @@ app.patch("/v1/identities/:handle", async (c) => {
     changed.push("machine_id");
   }
   if (body.token !== undefined) {
-    if (
-      typeof body.token !== "string" ||
-      body.token.trim().length < 16 ||
-      body.token !== body.token.trim()
-    ) {
-      return jsonError(c, 400, "invalid_token", "token must be a string of at least 16 characters without leading or trailing whitespace");
-    }
+    const tokenRes = parseTokenField(c, body.token);
+    if (!tokenRes.ok) return tokenRes.response;
     sets.push("token_hash = ?");
-    binds.push(await sha256Hex(body.token));
+    binds.push(await sha256Hex(tokenRes.token));
     changed.push("token");
     auditDetail.token_set = true;
   }

@@ -2,12 +2,9 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/snxwfairies/snxwboard/internal/mcpboard"
-	"github.com/snxwfairies/snxwboard/internal/redact"
 	"github.com/snxwfairies/snxwboard/internal/store"
 )
 
@@ -82,21 +79,7 @@ func (b *localMCPBackend) Ingest(_ context.Context, ev mcpboard.IngestEvent) err
 	if err := checkField("kind", ev.Kind); err != nil {
 		return err
 	}
-	body := redact.Redact(ev.Body)
-	if len(body) == 0 {
-		body = json.RawMessage("null")
-	}
-	session := ev.Session
-	if session == "" {
-		session = source
-	}
-	if !b.srv.enqueue([]store.Event{{
-		TS:      time.Now().UnixMilli(),
-		Source:  source,
-		Session: session,
-		Kind:    ev.Kind,
-		Body:    body,
-	}}) {
+	if !b.srv.enqueue([]store.Event{normalizeEvent(store.Event{Source: source, Session: ev.Session, Kind: ev.Kind, Body: ev.Body})}) {
 		return errors.New("ingest buffer full")
 	}
 	return nil
