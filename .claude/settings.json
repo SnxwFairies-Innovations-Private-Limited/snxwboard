@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "deny": [
+      "Monitor",
+      "mcp__claude-code-remote__subscribe_pr_activity"
+    ]
+  }
+}
