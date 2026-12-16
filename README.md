@@ -23,7 +23,7 @@ An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, and Open
 
 ## Quick start
 
-Needs Go 1.26.11 or newer (release binaries come with v0.1).
+Needs Go 1.26.12 or newer (release binaries come with v0.1).
 
 ```sh
 go install github.com/snxwfairies/snxwboard/cmd/snxw@latest
