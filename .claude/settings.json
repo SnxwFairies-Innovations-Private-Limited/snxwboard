@@ -5,5 +5,18 @@
       "Monitor",
       "mcp__claude-code-remote__subscribe_pr_activity"
     ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/.snxw/ops.py\" --hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
   }
 }

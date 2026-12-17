@@ -120,7 +120,6 @@ describe('App lazy-loaded surfaces', () => {
     await click(boardTab!);
     await flush();
 
-    // DeliveryBoard renders the "Delivery Board" heading and kanban columns
     expect(text(mounted.container)).toContain('Delivery Board');
     expect(text(mounted.container)).toContain('Ready');
   });
@@ -140,7 +139,6 @@ describe('App lazy-loaded surfaces', () => {
 
     expect(mounted.container.querySelector('[role="dialog"][aria-label="Global Command Palette"]')).not.toBeNull();
 
-    // Close via backdrop click (dialog outer div handles onClick={onClose})
     await click(mounted.container.querySelector('[role="dialog"][aria-label="Global Command Palette"]')!);
     await flush();
 
@@ -162,7 +160,6 @@ describe('App lazy-loaded surfaces', () => {
 
     expect(mounted.container.querySelector('[role="dialog"][aria-label="Quick Capture"]')).not.toBeNull();
 
-    // Close via backdrop click (dialog outer div handles onClick={onClose})
     await click(mounted.container.querySelector('[role="dialog"][aria-label="Quick Capture"]')!);
     await flush();
 

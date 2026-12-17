@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/.snxw/ops.py\" --hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
