@@ -9,7 +9,8 @@ import type {
   ScheduleRow,
   StandardRow,
 } from "./types";
-import { CARD_STATUSES, PRESENCE_STATUSES, ROLES } from "./types";
+import { CARD_PRIORITIES, CARD_STATUSES, PRESENCE_STATUSES, ROLES } from "./types";
+import type { CardPriority } from "./types";
 import { canActFor, isPrivileged, requireAuth, sha256Hex } from "./auth";
 import {
   auditStmt,
@@ -34,7 +35,36 @@ import {
   readJsonObject,
   utf8Length,
 } from "./http";
-import { handleOpsEvent } from "./ops";
+import {
+  handleListOpsDigests,
+  handleListOpsEvents,
+  handleOpsEvent,
+  handleOpsSummary,
+  handleUpsertOpsDigest,
+} from "./ops";
+import { handleGithubWebhook } from "./github";
+import {
+  handleCreateNote,
+  handleCreateProject,
+  handleCreateTemplate,
+  handleCreateWorkLog,
+  handleDeleteNote,
+  handleDeleteProject,
+  handleDeleteShipRepo,
+  handleDeleteTemplate,
+  handleDeleteWorkLog,
+  handleListAudit,
+  handleListNotes,
+  handleListProjects,
+  handleListShipStatus,
+  handleListTemplates,
+  handleListWorkLogs,
+  handleSearch,
+  handleStandup,
+  handleUpdateNote,
+  handleUpdateProject,
+  handleUpsertShipRepo,
+} from "./workspace";
 import { handleMcp } from "./mcp";
 import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
@@ -109,6 +139,10 @@ app.use("*", corsMiddleware);
 
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
+  if (c.req.method === "POST" && c.req.path === "/v1/webhooks/github") return next();
+  if (c.req.method === "POST" && c.req.path === "/v1/ops/digests" && c.req.header("x-ops-signature")) {
+    return next();
+  }
   return requireAuth(c, next);
 });
 app.use("/mcp", requireAuth);
@@ -117,6 +151,33 @@ app.use("/mcp/*", requireAuth);
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
 
 app.post("/v1/ops/events", handleOpsEvent);
+app.get("/v1/ops/events", handleListOpsEvents);
+app.get("/v1/ops/summary", handleOpsSummary);
+app.get("/v1/ops/digests", handleListOpsDigests);
+app.post("/v1/ops/digests", handleUpsertOpsDigest);
+app.post("/v1/webhooks/github", handleGithubWebhook);
+app.post("/api/webhooks/github", handleGithubWebhook);
+app.get("/v1/ship", handleListShipStatus);
+app.put("/v1/ship/repos", handleUpsertShipRepo);
+app.delete("/v1/ship/repos/:repo", handleDeleteShipRepo);
+app.delete("/v1/ship/repos", handleDeleteShipRepo);
+app.get("/v1/projects", handleListProjects);
+app.post("/v1/projects", handleCreateProject);
+app.patch("/v1/projects/:id", handleUpdateProject);
+app.delete("/v1/projects/:id", handleDeleteProject);
+app.get("/v1/notes", handleListNotes);
+app.post("/v1/notes", handleCreateNote);
+app.patch("/v1/notes/:id", handleUpdateNote);
+app.delete("/v1/notes/:id", handleDeleteNote);
+app.get("/v1/templates", handleListTemplates);
+app.post("/v1/templates", handleCreateTemplate);
+app.delete("/v1/templates/:id", handleDeleteTemplate);
+app.get("/v1/work-logs", handleListWorkLogs);
+app.post("/v1/work-logs", handleCreateWorkLog);
+app.delete("/v1/work-logs/:id", handleDeleteWorkLog);
+app.get("/v1/standup", handleStandup);
+app.get("/v1/search", handleSearch);
+app.get("/v1/audit", handleListAudit);
 
 app.post("/v1/messages", async (c) => {
   const parsed = await readJsonObject(c);
@@ -352,11 +413,23 @@ app.post("/v1/cards", async (c) => {
   const now = nowIso();
   const cardId = newId("card");
   const leaseExpiresAt = leaseAgent ? new Date(Date.now() + 900_000).toISOString() : null;
+  const projectId = optionalString(body.project_id, 200);
+  const rawPriority = body.priority === undefined ? "medium" : String(body.priority);
+  if (!(CARD_PRIORITIES as readonly string[]).includes(rawPriority)) {
+    return jsonError(c, 400, "invalid_priority", "priority must be urgent, high, medium, or low");
+  }
+  const priority = rawPriority as CardPriority;
+  const labels = JSON.stringify(normalizeTags(body.labels));
+  const dueDate = optionalString(body.due_date, 40);
+  const estimatedMinutes =
+    body.estimated_minutes === undefined || body.estimated_minutes === null
+      ? null
+      : Math.max(0, Math.min(100_000, Math.round(Number(body.estimated_minutes) || 0)));
   const statements = [
     c.env.DB.prepare(
       `INSERT INTO cards
-         (id, title, description, status, assignee, lease_agent, lease_expires_at, snoozed_until, revision_token, version, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?)
+         (id, title, description, status, assignee, lease_agent, lease_expires_at, snoozed_until, revision_token, version, created_by, created_at, updated_at, project_id, priority, labels, due_date, estimated_minutes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING *`,
     ).bind(
       cardId,
@@ -370,6 +443,11 @@ app.post("/v1/cards", async (c) => {
       identity.handle,
       now,
       now,
+      projectId,
+      priority,
+      labels,
+      dueDate,
+      estimatedMinutes,
     ),
   ];
   if (leaseAgent) {
@@ -398,6 +476,121 @@ app.post("/v1/cards", async (c) => {
   const cardWithDeps = { ...card, blocked_by: openBlockerIds };
   await broadcast(c.env, "card", cardWithDeps);
 
+  return c.json({ card: cardWithDeps });
+});
+
+app.patch("/v1/cards/:id", async (c) => {
+  const denied = rejectObserver(c);
+  if (denied) return denied;
+  const identity = c.get("identity");
+  const cardId = c.req.param("id");
+  const parsed = await readJsonObject(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.value;
+
+  const existing = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ?")
+    .bind(cardId)
+    .first<CardRow>();
+  if (!existing) return jsonError(c, 404, "not_found", "Card not found");
+
+  if (body.version !== undefined) {
+    const expected = Number(body.version);
+    if (!Number.isInteger(expected) || expected !== existing.version) {
+      return jsonError(c, 409, "version_conflict", "Card changed before update could be applied");
+    }
+  }
+
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+
+  if (body.title !== undefined) {
+    const title = optionalString(body.title, 300);
+    if (!title) return jsonError(c, 400, "invalid_title", "title cannot be empty");
+    sets.push("title = ?");
+    binds.push(title);
+  }
+  if (body.description !== undefined) {
+    sets.push("description = ?");
+    binds.push(optionalString(body.description, 20_000));
+  }
+  if (body.status !== undefined) {
+    const nextStatus = String(body.status);
+    if (!isCardStatus(nextStatus)) return jsonError(c, 400, "invalid_status", "Unknown card status");
+    if (nextStatus === "done" && !isPrivileged(identity)) {
+      return jsonError(c, 403, "forbidden", "Only owner or admin may mark a card done");
+    }
+    sets.push("status = ?");
+    binds.push(nextStatus);
+  }
+  if (body.assignee !== undefined) {
+    const assignee = body.assignee === null ? null : normalizeHandle(body.assignee);
+    if (body.assignee !== null && !assignee) {
+      return jsonError(c, 400, "invalid_handle", "assignee is invalid");
+    }
+    sets.push("assignee = ?");
+    binds.push(assignee);
+  }
+  if (body.project_id !== undefined) {
+    sets.push("project_id = ?");
+    binds.push(optionalString(body.project_id, 200));
+  }
+  if (body.priority !== undefined) {
+    const nextPriority = String(body.priority);
+    if (!(CARD_PRIORITIES as readonly string[]).includes(nextPriority)) {
+      return jsonError(c, 400, "invalid_priority", "priority must be urgent, high, medium, or low");
+    }
+    sets.push("priority = ?");
+    binds.push(nextPriority);
+  }
+  if (body.labels !== undefined) {
+    sets.push("labels = ?");
+    binds.push(JSON.stringify(normalizeTags(body.labels)));
+  }
+  if (body.due_date !== undefined) {
+    sets.push("due_date = ?");
+    binds.push(optionalString(body.due_date, 40));
+  }
+  if (body.estimated_minutes !== undefined) {
+    sets.push("estimated_minutes = ?");
+    binds.push(
+      body.estimated_minutes === null
+        ? null
+        : Math.max(0, Math.min(100_000, Math.round(Number(body.estimated_minutes) || 0))),
+    );
+  }
+  if (sets.length === 0) return jsonError(c, 400, "no_changes", "No supported fields provided");
+
+  const now = nowIso();
+  const rev = newId("rev");
+  const nextVersion = existing.version + 1;
+  sets.push("revision_token = ?", "version = version + 1", "updated_at = ?");
+  binds.push(rev, now, cardId, existing.version);
+
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE cards SET ${sets.join(", ")} WHERE id = ? AND version = ? RETURNING *`,
+    ).bind(...binds),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'card.update', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)`,
+    ).bind(
+      newId("aud"),
+      identity.handle,
+      cardId,
+      JSON.stringify({ fields: Object.keys(body) }),
+      now,
+      cardId,
+      rev,
+      nextVersion,
+    ),
+  ]);
+
+  const updated = (results[0]?.results?.[0] ?? null) as CardRow | null;
+  if (!updated) return jsonError(c, 409, "version_conflict", "Card changed while updating");
+  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id);
+  const cardWithDeps = { ...updated, blocked_by: blockedBy };
+  await broadcast(c.env, "card", cardWithDeps);
   return c.json({ card: cardWithDeps });
 });
 

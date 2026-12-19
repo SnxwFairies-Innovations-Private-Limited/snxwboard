@@ -27,6 +27,8 @@ import {
   readCappedBody,
   utf8Length,
 } from "./http";
+import { computeFactorySummary, listNormalizedOpsEvents } from "./ops";
+import { listProjectsWithCounts, searchWorkspaceData } from "./workspace";
 
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
 
@@ -117,6 +119,66 @@ const TOOLS: ToolDefinition[] = [
         query: { type: "string", description: "Optional substring filter on title or body." },
         limit: { type: "integer", minimum: 1, maximum: 200 },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "report_ops_event",
+    description: "Record an ops event (blocked, broken, fixed, needs_you, info) on the shared board.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["blocked", "broken", "fixed", "needs_you", "info", "robot", "ci", "gate"] },
+        title: { type: "string" },
+        detail: { type: "string" },
+        repo: { type: "string" },
+        link: { type: "string" },
+        resolves: { type: "string" },
+      },
+      required: ["kind", "title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_ops_events",
+    description: "List recent ops events with optional unresolved or repo filtering.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        unresolved: { type: "boolean" },
+        repo: { type: "string" },
+        kind: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_factory_summary",
+    description: "Return the 6-stage delivery factory metrics for the workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        window_hours: { type: "integer", minimum: 1, maximum: 168 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_projects",
+    description: "List tracked projects with card status counts.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "search_workspace",
+    description: "Search across cards, ops events, projects, notes, standards, and messages.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 50 },
+      },
+      required: ["query"],
       additionalProperties: false,
     },
   },
@@ -478,6 +540,70 @@ async function readStandards(env: Env, args: Record<string, unknown>): Promise<u
   return { standards: await listActiveStandards(env.DB, query || undefined, limit) };
 }
 
+async function reportOpsEvent(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  if (identity.role === "observer") {
+    throw new McpToolError(-32003, "Observer identities cannot report ops events", 403, { status: 403 });
+  }
+  const kind = asString(args.kind);
+  const title = asString(args.title).slice(0, 200);
+  if (!kind || !title) {
+    throw new McpToolError(-32602, "kind and title are required", 200);
+  }
+  const id = newId("ops");
+  const now = nowIso();
+  const severity =
+    kind === "broken" ? "bad" : kind === "needs_you" || kind === "blocked" ? "you" : kind === "fixed" ? "ok" : "info";
+  const payload = {
+    kind,
+    severity,
+    title,
+    detail: optionalString(args.detail, 2000),
+    repo: optionalString(args.repo, 200),
+    link: optionalString(args.link, 500),
+    resolves: optionalString(args.resolves, 200),
+    actor: identity.handle,
+  };
+  await env.DB.prepare(
+    `INSERT INTO ops_events (id, type, source, payload, received_at)
+     VALUES (?, ?, ?, ?, ?)`,
+  )
+    .bind(id, kind, identity.handle, JSON.stringify(payload), now)
+    .run();
+  await broadcast(env, "ops", {
+    events: [{ id, type: kind, source: identity.handle, payload, received_at: now }],
+  });
+  return { id, type: kind, received_at: now };
+}
+
+async function listOpsEventsTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+  const limitRaw = Number(args.limit);
+  const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 200 ? limitRaw : 50;
+  const events = await listNormalizedOpsEvents(env, {
+    limit,
+    unresolved: args.unresolved === true,
+    repo: asString(args.repo) || undefined,
+    type: asString(args.kind) || undefined,
+  });
+  return { events };
+}
+
+async function getFactorySummaryTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+  const windowRaw = Number(args.window_hours);
+  const windowHours = Number.isInteger(windowRaw) && windowRaw >= 1 && windowRaw <= 168 ? windowRaw : 24;
+  return { summary: await computeFactorySummary(env, windowHours) };
+}
+
+async function listProjectsTool(env: Env): Promise<unknown> {
+  return { projects: await listProjectsWithCounts(env) };
+}
+
+async function searchWorkspaceTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+  const query = asString(args.query);
+  const limitRaw = Number(args.limit);
+  const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 50 ? limitRaw : 15;
+  return { query, results: await searchWorkspaceData(env, query, limit) };
+}
+
 const HANDLERS: Record<
   string,
   (env: Env, identity: Identity, args: Record<string, unknown>) => Promise<unknown>
@@ -487,6 +613,11 @@ const HANDLERS: Record<
   post_message: (env, identity, args) => postMessage(env, identity, args),
   submit_result: (env, identity, args) => submitResult(env, identity, args),
   read_standards: (env, _identity, args) => readStandards(env, args),
+  report_ops_event: (env, identity, args) => reportOpsEvent(env, identity, args),
+  list_ops_events: (env, _identity, args) => listOpsEventsTool(env, args),
+  get_factory_summary: (env, _identity, args) => getFactorySummaryTool(env, args),
+  list_projects: (env) => listProjectsTool(env),
+  search_workspace: (env, _identity, args) => searchWorkspaceTool(env, args),
 };
 
 async function dispatch(request: RpcRequest, identity: Identity, env: Env): Promise<DispatchResult> {

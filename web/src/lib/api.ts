@@ -2,13 +2,20 @@ import { redactSecret, sanitizeApiBaseUrl } from './security';
 import type {
   AgentPresenceStatus,
   AppStreamStatus,
+  AuditEvent,
   AuthMode,
   BoardColumnStatus,
   Card,
+  CardPriority,
+  CardTemplate,
   CreateCardPayload,
   CreateMessagePayload,
+  CreateNotePayload,
+  CreateProjectPayload,
   CreateSchedulePayload,
   CreateStandardPayload,
+  CreateTemplatePayload,
+  CreateWorkLogPayload,
   DecisionPayload,
   DecisionResponse,
   EdgeCardRecord,
@@ -21,15 +28,29 @@ import type {
   EdgeRole,
   EdgeScheduleRecord,
   EdgeStandardRecord,
+  FactorySummary,
+  Note,
+  OpsDigest,
+  OpsEvent,
+  PatchCardPayload,
   PresenceNode,
+  Project,
   PublishPresencePayload,
   ReviewerVerdict,
   Schedule,
+  ShipRepoStatus,
+  ShipStatusResponse,
   SSEEvent,
   Standard,
+  StandupSummary,
   StreamStatus,
   ThreadMessage,
+  UpdateNotePayload,
+  UpdateProjectPayload,
+  UpsertShipRepoPayload,
   WipCapState,
+  WorkLog,
+  WorkspaceSearchResults,
 } from './types';
 
 export function isStreamDisconnected(status?: AppStreamStatus): boolean {
@@ -134,15 +155,42 @@ function deriveReviewerVerdict(
   return explicitVerdict ?? lookupStatus(STATUS_TO_VERDICT, rawStatus, 'pending');
 }
 
-export type RawCardInput = Partial<Omit<EdgeCardRecord, 'status'>> &
-  Partial<Omit<Card, 'status' | 'edge_status' | 'assignee_handle' | 'lease_agent' | 'created_by'>> & {
+export type RawCardInput = Partial<Omit<EdgeCardRecord, 'status' | 'labels'>> &
+  Partial<Omit<Card, 'status' | 'edge_status' | 'assignee_handle' | 'lease_agent' | 'created_by' | 'labels'>> & {
     status?: EdgeCardStatus | BoardColumnStatus | string;
     edge_status?: EdgeCardStatus;
     assignee?: string | null;
     assignee_handle?: string;
     lease_agent?: string | null;
     created_by?: string | null;
+    labels?: string | string[];
   };
+
+function parseLabelList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (item): item is string => typeof item === 'string' && item.trim().length > 0,
+        );
+      }
+    } catch {
+      return raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  return [];
+}
+
+function normalizePriority(raw: unknown): CardPriority | undefined {
+  return raw === 'urgent' || raw === 'high' || raw === 'medium' || raw === 'low' ? raw : undefined;
+}
 
 export function mapEdgeCard(raw: RawCardInput): Card {
   const now = new Date().toISOString();
@@ -165,6 +213,14 @@ export function mapEdgeCard(raw: RawCardInput): Card {
     blocked_by: Array.isArray(raw.blocked_by)
       ? raw.blocked_by.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
       : [],
+    project_id: raw.project_id ?? null,
+    priority: normalizePriority(raw.priority) ?? 'medium',
+    labels: parseLabelList(raw.labels),
+    due_date: raw.due_date ?? null,
+    estimated_minutes:
+      typeof raw.estimated_minutes === 'number' && Number.isFinite(raw.estimated_minutes)
+        ? raw.estimated_minutes
+        : null,
     version: typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : 1,
     created_by: raw.created_by ?? null,
     reviewer_handle: raw.reviewer_handle ?? undefined,
@@ -543,6 +599,14 @@ export class SnxwBoardClient {
 
     const leaseAgent = normalizeEdgeHandle(payload.lease_agent);
     if (leaseAgent) edgeBody.lease_agent = leaseAgent;
+    if (payload.project_id !== undefined) edgeBody.project_id = payload.project_id;
+    if (payload.priority) edgeBody.priority = payload.priority;
+    if (Array.isArray(payload.labels)) edgeBody.labels = payload.labels;
+    if (payload.due_date !== undefined) edgeBody.due_date = payload.due_date;
+    if (payload.estimated_minutes !== undefined) edgeBody.estimated_minutes = payload.estimated_minutes;
+    if (Array.isArray(payload.blocked_by) && payload.blocked_by.length > 0) {
+      edgeBody.blocked_by = payload.blocked_by;
+    }
 
     const raw = await this.request<{ card?: RawCardInput }>('/v1/cards', {
       method: 'POST',
@@ -554,6 +618,24 @@ export class SnxwBoardClient {
       repo: payload.repo?.trim() || mapped.repo,
       branch: payload.branch?.trim() || mapped.branch,
     };
+  }
+
+  async patchCard(cardId: string, payload: PatchCardPayload): Promise<Card> {
+    const body: Record<string, unknown> = { ...payload };
+    if (payload.status !== undefined) {
+      body.status = mapBoardStatusToEdge(payload.status);
+    }
+    if (payload.assignee !== undefined && payload.assignee !== null) {
+      body.assignee = normalizeEdgeHandle(payload.assignee) ?? payload.assignee;
+    }
+    const raw = await this.request<{ card?: RawCardInput }>(
+      `/v1/cards/${encodeURIComponent(cardId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    );
+    return mapEdgeCard(unwrapEnvelope<RawCardInput>(raw, 'card'));
   }
 
   async decideCard(cardId: string, payload: DecisionPayload): Promise<DecisionResponse> {
@@ -694,6 +776,239 @@ export class SnxwBoardClient {
         method: 'DELETE',
       },
     );
+  }
+
+  async getOpsEvents(params?: {
+    after_seq?: number;
+    limit?: number;
+    type?: string;
+    repo?: string;
+    severity?: string;
+    unresolved?: boolean;
+  }): Promise<OpsEvent[]> {
+    const query = new URLSearchParams();
+    if (params?.after_seq) query.set('after_seq', String(params.after_seq));
+    if (params?.limit) query.set('limit', String(params.limit));
+    if (params?.type) query.set('type', params.type);
+    if (params?.repo) query.set('repo', params.repo);
+    if (params?.severity) query.set('severity', params.severity);
+    if (params?.unresolved) query.set('unresolved', '1');
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    const raw = await this.request<{ events?: OpsEvent[] }>(`/v1/ops/events${suffix}`, {
+      method: 'GET',
+    });
+    return Array.isArray(raw?.events) ? raw.events : [];
+  }
+
+  async getOpsSummary(windowHours = 24): Promise<FactorySummary | null> {
+    const raw = await this.request<{ summary?: FactorySummary }>(
+      `/v1/ops/summary?window_hours=${encodeURIComponent(String(windowHours))}`,
+      { method: 'GET' },
+    );
+    return raw?.summary ?? null;
+  }
+
+  async getOpsDigests(limit = 30): Promise<OpsDigest[]> {
+    const raw = await this.request<{ digests?: OpsDigest[] }>(
+      `/v1/ops/digests?limit=${encodeURIComponent(String(limit))}`,
+      { method: 'GET' },
+    );
+    return Array.isArray(raw?.digests) ? raw.digests : [];
+  }
+
+  async getShipStatus(): Promise<ShipStatusResponse> {
+    const raw = await this.request<Partial<ShipStatusResponse>>('/v1/ship', { method: 'GET' });
+    return {
+      repos: Array.isArray(raw?.repos) ? raw.repos : [],
+      counts: raw?.counts ?? { total: 0, ok: 0, stale: 0, never_synced: 0, error: 0 },
+    };
+  }
+
+  async upsertShipRepo(payload: UpsertShipRepoPayload): Promise<ShipRepoStatus> {
+    const raw = await this.request<{ repo: ShipRepoStatus }>('/v1/ship/repos', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    return raw.repo;
+  }
+
+  async deleteShipRepo(repo: string): Promise<void> {
+    await this.request<{ repo: string; deleted: boolean }>(
+      `/v1/ship/repos/${encodeURIComponent(repo)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async getProjects(): Promise<Project[]> {
+    const raw = await this.request<{ projects?: Project[] }>('/v1/projects', { method: 'GET' });
+    return Array.isArray(raw?.projects) ? raw.projects : [];
+  }
+
+  async createProject(payload: CreateProjectPayload): Promise<Project> {
+    const raw = await this.request<{ project: Project }>('/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return raw.project;
+  }
+
+  async updateProject(projectId: string, payload: UpdateProjectPayload): Promise<Project> {
+    const raw = await this.request<{ project: Partial<Project> }>(
+      `/v1/projects/${encodeURIComponent(projectId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ...(raw.project as Project),
+      counts: raw.project.counts ?? { total: 0, done: 0, running: 0, blocked: 0, review: 0 },
+    };
+  }
+
+  async deleteProject(projectId: string): Promise<void> {
+    await this.request<{ id: string; deleted: boolean }>(
+      `/v1/projects/${encodeURIComponent(projectId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async getNotes(params?: { project_id?: string; card_id?: string; tag?: string; q?: string }): Promise<Note[]> {
+    const query = new URLSearchParams();
+    if (params?.project_id) query.set('project_id', params.project_id);
+    if (params?.card_id) query.set('card_id', params.card_id);
+    if (params?.tag) query.set('tag', params.tag);
+    if (params?.q) query.set('q', params.q);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    const raw = await this.request<{ notes?: Array<Omit<Note, 'pinned'> & { pinned: boolean | number }> }>(
+      `/v1/notes${suffix}`,
+      { method: 'GET' },
+    );
+    return (raw?.notes ?? []).map((n) => ({
+      ...n,
+      pinned: Boolean(n.pinned),
+      tags_list: Array.isArray(n.tags_list) ? n.tags_list : [],
+    }));
+  }
+
+  async createNote(payload: CreateNotePayload): Promise<Note> {
+    const raw = await this.request<{ note: Omit<Note, 'pinned'> & { pinned: boolean | number } }>(
+      '/v1/notes',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ...raw.note,
+      pinned: Boolean(raw.note.pinned),
+      tags_list: Array.isArray(raw.note.tags_list) ? raw.note.tags_list : [],
+    };
+  }
+
+  async updateNote(noteId: string, payload: UpdateNotePayload): Promise<Note> {
+    const raw = await this.request<{ note: Omit<Note, 'pinned'> & { pinned: boolean | number } }>(
+      `/v1/notes/${encodeURIComponent(noteId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ...raw.note,
+      pinned: Boolean(raw.note.pinned),
+      tags_list: Array.isArray(raw.note.tags_list) ? raw.note.tags_list : [],
+    };
+  }
+
+  async deleteNote(noteId: string): Promise<void> {
+    await this.request<{ id: string; deleted: boolean }>(
+      `/v1/notes/${encodeURIComponent(noteId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async getTemplates(): Promise<CardTemplate[]> {
+    const raw = await this.request<{ templates?: CardTemplate[] }>('/v1/templates', {
+      method: 'GET',
+    });
+    return Array.isArray(raw?.templates) ? raw.templates : [];
+  }
+
+  async createTemplate(payload: CreateTemplatePayload): Promise<CardTemplate> {
+    const raw = await this.request<{ template: CardTemplate }>('/v1/templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return raw.template;
+  }
+
+  async deleteTemplate(templateId: string): Promise<void> {
+    await this.request<{ id: string; deleted: boolean }>(
+      `/v1/templates/${encodeURIComponent(templateId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async getWorkLogs(params?: { card_id?: string; project_id?: string; actor?: string }): Promise<{
+    work_logs: WorkLog[];
+    total_seconds: number;
+  }> {
+    const query = new URLSearchParams();
+    if (params?.card_id) query.set('card_id', params.card_id);
+    if (params?.project_id) query.set('project_id', params.project_id);
+    if (params?.actor) query.set('actor', params.actor);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    const raw = await this.request<{ work_logs?: WorkLog[]; total_seconds?: number }>(
+      `/v1/work-logs${suffix}`,
+      { method: 'GET' },
+    );
+    return {
+      work_logs: Array.isArray(raw?.work_logs) ? raw.work_logs : [],
+      total_seconds: Number(raw?.total_seconds ?? 0),
+    };
+  }
+
+  async createWorkLog(payload: CreateWorkLogPayload): Promise<WorkLog> {
+    const raw = await this.request<{ work_log: WorkLog }>('/v1/work-logs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return raw.work_log;
+  }
+
+  async deleteWorkLog(logId: string): Promise<void> {
+    await this.request<{ id: string; deleted: boolean }>(
+      `/v1/work-logs/${encodeURIComponent(logId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async getStandup(windowHours = 24): Promise<StandupSummary | null> {
+    const raw = await this.request<{ standup?: StandupSummary }>(
+      `/v1/standup?window_hours=${encodeURIComponent(String(windowHours))}`,
+      { method: 'GET' },
+    );
+    return raw?.standup ?? null;
+  }
+
+  async searchWorkspace(query: string, limit = 12): Promise<WorkspaceSearchResults> {
+    const raw = await this.request<{ results: WorkspaceSearchResults }>(
+      `/v1/search?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`,
+      { method: 'GET' },
+    );
+    return raw.results;
+  }
+
+  async getAuditEvents(params?: { after_seq?: number; limit?: number }): Promise<AuditEvent[]> {
+    const query = new URLSearchParams();
+    if (params?.after_seq) query.set('after_seq', String(params.after_seq));
+    if (params?.limit) query.set('limit', String(params.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    const raw = await this.request<{ audit_events?: AuditEvent[] }>(`/v1/audit${suffix}`, {
+      method: 'GET',
+    });
+    return Array.isArray(raw?.audit_events) ? raw.audit_events : [];
   }
 
   subscribeInboxStream(options: StreamSubscriptionOptions): {

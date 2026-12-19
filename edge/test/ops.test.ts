@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { app } from "../src/index";
-import { createTestContext, TEST_OPS_SECRET } from "./harness";
+import { createTestContext, seedIdentity, TEST_OPS_SECRET } from "./harness";
 import type { Env } from "../src/types";
 
 const encoder = new TextEncoder();
@@ -222,5 +222,105 @@ describe("ops ingest", () => {
       env,
     );
     expect(response.status).toBe(413);
+  });
+
+  it("lists ops events with unresolved filtering and computes factory summary and digests", async () => {
+    const { env, db } = createTestContext();
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const builder = await seedIdentity(db, "@builder", "builder");
+
+    const batch = bytesOf(
+      JSON.stringify({
+        events: [
+          { id: "e_broken", kind: "broken", repo: "acme/api", title: "Build failed" },
+          { id: "e_fixed", kind: "fixed", repo: "acme/api", title: "Build recovered", resolves: "e_broken" },
+          { id: "e_needs", kind: "needs_you", repo: "acme/web", title: "Approve release" },
+          { id: "e_merged", kind: "merged", repo: "acme/web", title: "Merged #42" },
+          { id: "e_robot", kind: "robot", repo: "acme/web", title: "Agent run" },
+        ],
+      }),
+    );
+    expect((await postOps(env, batch)).status).toBe(200);
+
+    const listRes = await app.request("/v1/ops/events?limit=20", {
+      headers: { authorization: `Bearer ${owner.token}` },
+    }, env);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { events: Array<{ id: string; resolved: boolean }> };
+    expect(listBody.events).toHaveLength(5);
+    expect(listBody.events.find((e) => e.id === "e_broken")?.resolved).toBe(true);
+
+    const unresolvedRes = await app.request("/v1/ops/events?unresolved=1", {
+      headers: { authorization: `Bearer ${owner.token}` },
+    }, env);
+    const unresolvedBody = (await unresolvedRes.json()) as { events: Array<{ id: string }> };
+    expect(unresolvedBody.events.map((e) => e.id)).toEqual(["e_needs"]);
+
+    const summaryRes = await app.request("/v1/ops/summary?window_hours=24", {
+      headers: { authorization: `Bearer ${owner.token}` },
+    }, env);
+    expect(summaryRes.status).toBe(200);
+    const summaryBody = (await summaryRes.json()) as {
+      summary: {
+        stages: Array<{ id: string; count: number }>;
+        merges_per_hour: number;
+        break_fix_ratio: number | null;
+        repos: Array<{ repo: string; count: number }>;
+        considered: number;
+      };
+    };
+    expect(summaryBody.summary.considered).toBe(5);
+    expect(summaryBody.summary.stages.find((s) => s.id === "merge")?.count).toBe(1);
+    expect(summaryBody.summary.stages.find((s) => s.id === "verdict")?.count).toBe(2);
+    expect(summaryBody.summary.break_fix_ratio).toBe(0.5);
+    expect(summaryBody.summary.repos[0]?.repo).toBe("acme/web");
+
+    const digestBody = bytesOf(
+      JSON.stringify({
+        id: "dig_2026_12_19",
+        date: "2026-12-19",
+        title: "Daily summary",
+        summary: "Merged 1 PR, 1 unresolved alert.",
+        items: [{ repo: "acme/web", status: "ok" }],
+      }),
+    );
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await sign(ts, digestBody);
+    const signedDigestRes = await app.request(
+      "/v1/ops/digests",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ops-timestamp": ts,
+          "x-ops-signature": `sha256=${sig}`,
+        },
+        body: digestBody,
+      },
+      env,
+    );
+    expect(signedDigestRes.status).toBe(200);
+
+    const builderDigestRes = await app.request(
+      "/v1/ops/digests",
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${builder.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ title: "Nope", summary: "Blocked" }),
+      },
+      env,
+    );
+    expect(builderDigestRes.status).toBe(403);
+
+    const getDigests = await app.request("/v1/ops/digests", {
+      headers: { authorization: `Bearer ${owner.token}` },
+    }, env);
+    expect(getDigests.status).toBe(200);
+    const digestsJson = (await getDigests.json()) as { digests: Array<{ id: string; title: string }> };
+    expect(digestsJson.digests).toHaveLength(1);
+    expect(digestsJson.digests[0]?.title).toBe("Daily summary");
   });
 });
