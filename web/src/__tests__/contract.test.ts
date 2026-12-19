@@ -13,6 +13,8 @@ import type { EdgeRole, SSEEvent } from '../lib/types';
 
 interface EdgeEnvLike {
   CORS_ALLOWED_ORIGINS?: string;
+  OPS_INGEST_SECRET?: string;
+  GITHUB_WEBHOOK_SECRET?: string;
 }
 
 interface EdgeAppModule {
@@ -296,6 +298,142 @@ describe('web <-> edge in-process contract', () => {
       expect(acked).toEqual({ id: liveMsg.id, status: 'done' });
     } finally {
       sub.close();
+      db.close();
+    }
+  });
+
+  it('reconciles ops, factory, github webhook, ship matrix, projects, card patch, notes, templates, work logs, standup, and search', async () => {
+    const { edgeApp, createTestContext, seedIdentity } = await loadRealEdge();
+    const { db, env } = createTestContext();
+    env.CORS_ALLOWED_ORIGINS = 'https://board.example.com';
+    env.OPS_INGEST_SECRET = 'test-ops-secret-contract';
+    env.GITHUB_WEBHOOK_SECRET = 'test-gh-secret-contract';
+
+    const owner = await seedIdentity(db, '@owner', 'owner');
+    const edgeFetch = createEdgeFetch(edgeApp, env, 'https://board.example.com');
+    const client = new SnxwBoardClient({
+      baseUrl: 'https://api.example.com',
+      token: owner.token,
+      fetchImpl: edgeFetch,
+    });
+
+    try {
+      const proj = await client.createProject({
+        name: 'Contract API',
+        repo: 'acme/control',
+        color: '#3D6BFF',
+      });
+      expect(proj.counts.total).toBe(0);
+
+      const card = await client.createCard({
+        title: 'Wire consolidated cockpit',
+        status: 'todo',
+        project_id: proj.id,
+        priority: 'high',
+        labels: ['cockpit'],
+        due_date: '2026-12-24',
+        estimated_minutes: 90,
+      });
+      expect(card.project_id).toBe(proj.id);
+      expect(card.priority).toBe('high');
+
+      const patched = await client.patchCard(card.id, {
+        status: 'ready',
+        version: card.version,
+      });
+      expect(patched.edge_status).toBe('ready');
+      expect(patched.version).toBe(card.version + 1);
+
+      const note = await client.createNote({
+        title: 'Deploy checklist',
+        body: 'Verify health and webhook signatures.',
+        project_id: proj.id,
+        tags: ['runbook'],
+        pinned: true,
+      });
+      expect(note.pinned).toBe(true);
+      const updatedNote = await client.updateNote(note.id, { pinned: false });
+      expect(updatedNote.pinned).toBe(false);
+
+      const tpl = await client.createTemplate({
+        name: 'Bug triage',
+        description: 'Reproduce and fix.',
+        default_status: 'ready',
+        default_priority: 'high',
+        default_labels: ['bug'],
+        checklist: ['Write test', 'Ship fix'],
+      });
+      expect(tpl.checklist).toEqual(['Write test', 'Ship fix']);
+
+      const log = await client.createWorkLog({
+        card_id: card.id,
+        project_id: proj.id,
+        duration_sec: 1800,
+        note: 'Contract integration run',
+      });
+      const logsRes = await client.getWorkLogs({ project_id: proj.id });
+      expect(logsRes.total_seconds).toBe(1800);
+      await client.deleteWorkLog(log.id);
+
+      const tracked = await client.upsertShipRepo({
+        repo: 'acme/control',
+        product: 'Control Plane',
+        deploy_target: 'workers-edge',
+      });
+      expect(tracked.repo).toBe('acme/control');
+
+      const ghBody = JSON.stringify({
+        action: 'opened',
+        repository: { full_name: 'acme/control', default_branch: 'main' },
+        pull_request: {
+          number: 7,
+          title: 'Open contract PR',
+          merged: false,
+          html_url: 'https://github.com/acme/control/pull/7',
+          head: { ref: 'feat/contract' },
+        },
+      });
+      const ghKey = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(env.GITHUB_WEBHOOK_SECRET),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign'],
+      );
+      const sigBuf = await crypto.subtle.sign('HMAC', ghKey, new TextEncoder().encode(ghBody));
+      const sigHex = [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const ghRes = await edgeFetch('https://api.example.com/api/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-github-delivery': 'contract-deliv-7',
+          'x-hub-signature-256': `sha256=${sigHex}`,
+        },
+        body: ghBody,
+      });
+      expect(ghRes.status).toBe(200);
+
+      const [opsEvents, factory, ship, standup, search, audit] = await Promise.all([
+        client.getOpsEvents({ limit: 20 }),
+        client.getOpsSummary(24),
+        client.getShipStatus(),
+        client.getStandup(24),
+        client.searchWorkspace('Contract'),
+        client.getAuditEvents({ limit: 20 }),
+      ]);
+      expect(opsEvents.length).toBeGreaterThan(0);
+      expect(factory?.stages).toHaveLength(6);
+      expect(ship.repos.some((r) => r.repo === 'acme/control')).toBe(true);
+      expect(standup?.markdown).toContain('# Standup');
+      expect(search.projects.some((p) => p.id === proj.id)).toBe(true);
+      expect(audit.length).toBeGreaterThan(0);
+
+      await client.deleteTemplate(tpl.id);
+      await client.deleteNote(note.id);
+      await client.deleteShipRepo('acme/control');
+      await client.deleteProject(proj.id);
+    } finally {
       db.close();
     }
   });

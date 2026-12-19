@@ -9,6 +9,8 @@ export type EdgeCardStatus =
   | 'review'
   | 'done';
 
+export type CardPriority = 'urgent' | 'high' | 'medium' | 'low';
+
 export type BoardColumnStatus = 'ready' | 'running' | 'blocked' | 'needs_you' | 'shipped';
 
 export type ReviewerVerdict = 'approved' | 'changes_requested' | 'warning' | 'pending';
@@ -25,7 +27,17 @@ export type SlashCommand = '/build' | '/review' | '/test' | '/ship';
 
 export type AuthMode = 'bearer' | 'cloudflare_access';
 
-export type SurfaceTab = 'inbox' | 'board' | 'fleet' | 'standards';
+export type SurfaceTab =
+  | 'inbox'
+  | 'ops'
+  | 'factory'
+  | 'ship'
+  | 'board'
+  | 'projects'
+  | 'graph'
+  | 'workspace'
+  | 'fleet'
+  | 'standards';
 
 export type ThemeMode = 'dark' | 'light';
 
@@ -54,6 +66,11 @@ export interface EdgeCardRecord {
   created_at: string;
   updated_at: string;
   blocked_by?: string[];
+  project_id?: string | null;
+  priority?: CardPriority;
+  labels?: string | string[];
+  due_date?: string | null;
+  estimated_minutes?: number | null;
 }
 
 export interface WipCapState {
@@ -148,6 +165,11 @@ export interface Card {
   lease_expires_at: string | null;
   snoozed_until: string | null;
   blocked_by: string[];
+  project_id?: string | null;
+  priority?: CardPriority;
+  labels?: string[];
+  due_date?: string | null;
+  estimated_minutes?: number | null;
   version: number;
   created_by: string | null;
   reviewer_handle?: string;
@@ -171,6 +193,25 @@ export interface CreateCardPayload {
   lease_agent?: string;
   repo?: string;
   branch?: string;
+  project_id?: string | null;
+  priority?: CardPriority;
+  labels?: string[];
+  due_date?: string | null;
+  estimated_minutes?: number | null;
+  blocked_by?: string[];
+}
+
+export interface PatchCardPayload {
+  title?: string;
+  description?: string | null;
+  status?: BoardColumnStatus | EdgeCardStatus;
+  assignee?: string | null;
+  project_id?: string | null;
+  priority?: CardPriority;
+  labels?: string[];
+  due_date?: string | null;
+  estimated_minutes?: number | null;
+  version?: number;
 }
 
 export interface DecisionPayload {
@@ -294,4 +335,272 @@ export interface ParsedQuickCapture {
   command?: SlashCommand;
   body: string;
   isCardCreation: boolean;
+}
+
+export interface OpsEvent {
+  seq: number;
+  id: string;
+  type: string;
+  kind: string;
+  severity: string;
+  repo: string | null;
+  title: string;
+  detail: string | null;
+  link: string | null;
+  resolves: string | null;
+  source: string | null;
+  received_at: string;
+  resolved: boolean;
+  payload: unknown;
+}
+
+export interface OpsDigest {
+  id: string;
+  date: string;
+  title: string;
+  summary: string;
+  items: unknown[];
+  source: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FactoryStageSummary {
+  id: 'agent' | 'landing' | 'gate' | 'merge' | 'postmerge' | 'verdict';
+  label: string;
+  hint: string;
+  kinds: string[];
+  count: number;
+  last: {
+    id: string;
+    kind: string;
+    title: string;
+    repo: string | null;
+    received_at: string;
+  } | null;
+}
+
+export interface FactoryRepoThroughput {
+  repo: string;
+  count: number;
+  last_at: string;
+  last_kind: string;
+  last_title: string;
+}
+
+export interface FactorySummary {
+  window_hours: number;
+  stages: FactoryStageSummary[];
+  merges_per_hour: number;
+  queue: {
+    needs_you: number;
+    blocked: number;
+    total: number;
+  };
+  break_fix_ratio: number | null;
+  repos: FactoryRepoThroughput[];
+  considered: number;
+  has_machine_data: boolean;
+}
+
+export type ShipRepoState = 'ok' | 'stale' | 'never-synced' | 'error';
+
+export interface ShipRepoStatus {
+  repo: string;
+  product: string | null;
+  deploy_target: string | null;
+  default_branch: string;
+  last_commit_sha: string | null;
+  last_commit_msg: string | null;
+  last_deploy_status: string | null;
+  last_event_at: string | null;
+  last_event_type?: string | null;
+  last_error: string | null;
+  open_prs: number;
+  failing_checks: number;
+  state: ShipRepoState;
+  age_minutes: number | null;
+  metadata?: unknown;
+  updated_at: string;
+}
+
+export interface ShipStatusCounts {
+  total: number;
+  ok: number;
+  stale: number;
+  never_synced: number;
+  error: number;
+}
+
+export interface ShipStatusResponse {
+  repos: ShipRepoStatus[];
+  counts: ShipStatusCounts;
+}
+
+export interface UpsertShipRepoPayload {
+  repo: string;
+  product?: string;
+  deploy_target?: string;
+  default_branch?: string;
+  open_prs?: number;
+  failing_checks?: number;
+  last_error?: string | null;
+}
+
+export type ProjectStatus = 'active' | 'paused' | 'archived';
+
+export interface ProjectCounts {
+  total: number;
+  done: number;
+  running: number;
+  blocked: number;
+  review: number;
+}
+
+export interface Project {
+  id: string;
+  slug: string;
+  name: string;
+  repo: string | null;
+  description: string | null;
+  status: ProjectStatus;
+  color: string;
+  target_date: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  counts: ProjectCounts;
+}
+
+export interface CreateProjectPayload {
+  name: string;
+  slug?: string;
+  repo?: string;
+  description?: string;
+  status?: ProjectStatus;
+  color?: string;
+  target_date?: string;
+}
+
+export interface UpdateProjectPayload {
+  name?: string;
+  repo?: string | null;
+  description?: string | null;
+  status?: ProjectStatus;
+  color?: string;
+  target_date?: string | null;
+}
+
+export interface Note {
+  id: string;
+  project_id: string | null;
+  card_id: string | null;
+  title: string;
+  body: string;
+  tags_list: string[];
+  pinned: boolean;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateNotePayload {
+  title: string;
+  body?: string;
+  project_id?: string | null;
+  card_id?: string | null;
+  tags?: string[];
+  pinned?: boolean;
+}
+
+export interface UpdateNotePayload {
+  title?: string;
+  body?: string;
+  project_id?: string | null;
+  card_id?: string | null;
+  tags?: string[];
+  pinned?: boolean;
+}
+
+export interface CardTemplate {
+  id: string;
+  name: string;
+  description: string;
+  default_status: 'triage' | 'todo' | 'ready';
+  default_priority: CardPriority;
+  labels: string[];
+  checklist: string[];
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateTemplatePayload {
+  name: string;
+  description?: string;
+  default_status?: 'triage' | 'todo' | 'ready';
+  default_priority?: CardPriority;
+  default_labels?: string[];
+  checklist?: string[];
+}
+
+export interface WorkLog {
+  id: string;
+  card_id: string | null;
+  project_id: string | null;
+  actor: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_sec: number;
+  note: string | null;
+  created_at: string;
+}
+
+export interface CreateWorkLogPayload {
+  card_id?: string | null;
+  project_id?: string | null;
+  started_at?: string;
+  ended_at?: string;
+  duration_sec: number;
+  note?: string;
+}
+
+export interface StandupCardRef {
+  id: string;
+  title: string;
+  assignee: string | null;
+  lease_agent?: string | null;
+  updated_at: string;
+}
+
+export interface StandupSummary {
+  window_hours: number;
+  generated_at: string;
+  shipped: StandupCardRef[];
+  in_flight: StandupCardRef[];
+  needs_you: StandupCardRef[];
+  blocked: StandupCardRef[];
+  merges: number;
+  incidents: number;
+  logged_seconds: number;
+  markdown: string;
+}
+
+export interface WorkspaceSearchResults {
+  cards: Array<{ id: string; title: string; status: string; assignee: string | null }>;
+  ops_events: Array<{ seq: number; id: string; type: string; received_at: string }>;
+  projects: Array<{ id: string; slug: string; name: string; repo: string | null; status: string }>;
+  notes: Array<{ id: string; title: string; pinned: number | boolean; updated_at: string }>;
+  standards: Array<{ id: string; title: string; status: string }>;
+  messages: Array<{ seq: number; id: string; from_handle: string; to_handle: string; body: string }>;
+}
+
+export interface AuditEvent {
+  seq: number;
+  id: string;
+  actor: string;
+  action: string;
+  subject: string | null;
+  detail: string | null;
+  created_at: string;
 }

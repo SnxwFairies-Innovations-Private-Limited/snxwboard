@@ -14,6 +14,7 @@ export interface Env {
   DB: D1Database;
   WORKSPACE_HUB: DurableObjectNamespace;
   OPS_INGEST_SECRET?: string;
+  GITHUB_WEBHOOK_SECRET?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
   WORKSPACE_ID?: string;
@@ -45,6 +46,15 @@ export interface MessageRow {
   updated_at: string;
 }
 
+export type CardPriority = "urgent" | "high" | "medium" | "low";
+
+export const CARD_PRIORITIES: readonly CardPriority[] = [
+  "urgent",
+  "high",
+  "medium",
+  "low",
+];
+
 export interface CardRow {
   id: string;
   title: string;
@@ -60,6 +70,107 @@ export interface CardRow {
   created_at: string;
   updated_at: string;
   blocked_by?: string[];
+  project_id?: string | null;
+  priority?: CardPriority;
+  labels?: string;
+  due_date?: string | null;
+  estimated_minutes?: number | null;
+}
+
+export interface OpsEventRow {
+  seq: number;
+  id: string;
+  type: string;
+  source: string | null;
+  payload: string;
+  received_at: string;
+}
+
+export interface OpsDigestRow {
+  id: string;
+  date: string;
+  title: string;
+  summary: string;
+  items_json: string;
+  source: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepoShipStatusRow {
+  repo: string;
+  product: string | null;
+  deploy_target: string | null;
+  default_branch: string;
+  last_event_at: string | null;
+  last_event_type: string | null;
+  last_error: string | null;
+  open_prs: number;
+  failing_checks: number;
+  metadata_json: string;
+  updated_at: string;
+}
+
+export interface ProjectRow {
+  id: string;
+  slug: string;
+  name: string;
+  repo: string | null;
+  description: string | null;
+  status: "active" | "paused" | "archived";
+  color: string;
+  target_date: string | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NoteRow {
+  id: string;
+  project_id: string | null;
+  card_id: string | null;
+  title: string;
+  body: string;
+  tags: string;
+  pinned: number;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TemplateRow {
+  id: string;
+  name: string;
+  description: string;
+  default_status: "triage" | "todo" | "ready";
+  default_priority: CardPriority;
+  default_labels: string;
+  checklist_json: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkLogRow {
+  id: string;
+  card_id: string | null;
+  project_id: string | null;
+  actor: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_sec: number;
+  note: string | null;
+  created_at: string;
+}
+
+export interface AuditEventRow {
+  seq: number;
+  id: string;
+  actor: string;
+  action: string;
+  subject: string | null;
+  detail: string;
+  created_at: string;
 }
 
 export type CardStatus =

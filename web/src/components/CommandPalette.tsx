@@ -1,11 +1,40 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Inbox, Kanban, Moon, Radio, Search, Sun, Zap } from 'lucide-react';
-import type { Card, PresenceNode, Standard, SurfaceTab, ThemeMode } from '../lib/types';
+import type { ReactNode } from 'react';
+import {
+  Activity,
+  BookOpen,
+  Factory,
+  FileText,
+  FolderKanban,
+  GitFork,
+  Inbox,
+  Kanban,
+  Layers,
+  Moon,
+  Radio,
+  Search,
+  Ship,
+  Sun,
+  Zap,
+} from 'lucide-react';
+import type {
+  Card,
+  Note,
+  OpsEvent,
+  PresenceNode,
+  Project,
+  Standard,
+  SurfaceTab,
+  ThemeMode,
+} from '../lib/types';
 
 export interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   cards: Card[];
+  opsEvents?: OpsEvent[];
+  projects?: Project[];
+  notes?: Note[];
   standards: Standard[];
   presence: PresenceNode[];
   theme: ThemeMode;
@@ -14,12 +43,27 @@ export interface CommandPaletteProps {
   onOpenQuickCapture: () => void;
 }
 
+type PaletteIcon =
+  | 'inbox'
+  | 'ops'
+  | 'factory'
+  | 'ship'
+  | 'board'
+  | 'projects'
+  | 'graph'
+  | 'workspace'
+  | 'fleet'
+  | 'standards'
+  | 'note'
+  | 'capture'
+  | 'theme';
+
 interface PaletteItem {
   id: string;
   group: string;
   label: string;
   hint?: string;
-  icon: 'inbox' | 'board' | 'fleet' | 'standards' | 'capture' | 'theme';
+  icon: PaletteIcon;
   run: () => void;
 }
 
@@ -27,6 +71,9 @@ export function CommandPalette({
   open,
   onClose,
   cards,
+  opsEvents = [],
+  projects = [],
+  notes = [],
   standards,
   presence,
   theme,
@@ -47,6 +94,11 @@ export function CommandPalette({
   }, [open]);
 
   const items = useMemo<PaletteItem[]>(() => {
+    const go = (tab: SurfaceTab) => () => {
+      onNavigate(tab);
+      onClose();
+    };
+
     const base: PaletteItem[] = [
       {
         id: 'act-capture',
@@ -69,46 +121,16 @@ export function CommandPalette({
           onClose();
         },
       },
-      {
-        id: 'nav-inbox',
-        group: 'Surfaces',
-        label: 'Go to Review Inbox',
-        icon: 'inbox',
-        run: () => {
-          onNavigate('inbox');
-          onClose();
-        },
-      },
-      {
-        id: 'nav-board',
-        group: 'Surfaces',
-        label: 'Go to Delivery Board',
-        icon: 'board',
-        run: () => {
-          onNavigate('board');
-          onClose();
-        },
-      },
-      {
-        id: 'nav-fleet',
-        group: 'Surfaces',
-        label: 'Go to Live Fleet & Schedules',
-        icon: 'fleet',
-        run: () => {
-          onNavigate('fleet');
-          onClose();
-        },
-      },
-      {
-        id: 'nav-standards',
-        group: 'Surfaces',
-        label: 'Go to Standards & Settings',
-        icon: 'standards',
-        run: () => {
-          onNavigate('standards');
-          onClose();
-        },
-      },
+      { id: 'nav-inbox', group: 'Surfaces', label: 'Go to Review Inbox', icon: 'inbox', run: go('inbox') },
+      { id: 'nav-ops', group: 'Surfaces', label: 'Go to Ops Feed', icon: 'ops', run: go('ops') },
+      { id: 'nav-factory', group: 'Surfaces', label: 'Go to Delivery Factory', icon: 'factory', run: go('factory') },
+      { id: 'nav-ship', group: 'Surfaces', label: 'Go to Ship Matrix', icon: 'ship', run: go('ship') },
+      { id: 'nav-board', group: 'Surfaces', label: 'Go to Delivery Board', icon: 'board', run: go('board') },
+      { id: 'nav-projects', group: 'Surfaces', label: 'Go to Projects & Backlog', icon: 'projects', run: go('projects') },
+      { id: 'nav-graph', group: 'Surfaces', label: 'Go to Graph & Timeline', icon: 'graph', run: go('graph') },
+      { id: 'nav-workspace', group: 'Surfaces', label: 'Go to Workspace Tools', icon: 'workspace', run: go('workspace') },
+      { id: 'nav-fleet', group: 'Surfaces', label: 'Go to Live Fleet & Schedules', icon: 'fleet', run: go('fleet') },
+      { id: 'nav-standards', group: 'Surfaces', label: 'Go to Standards & Settings', icon: 'standards', run: go('standards') },
     ];
 
     const cardItems: PaletteItem[] = cards.map((card) => ({
@@ -117,10 +139,34 @@ export function CommandPalette({
       label: card.title,
       hint: `${card.edge_status} · ${card.assignee_handle}`,
       icon: card.status === 'needs_you' ? 'inbox' : 'board',
-      run: () => {
-        onNavigate(card.status === 'needs_you' ? 'inbox' : 'board');
-        onClose();
-      },
+      run: go(card.status === 'needs_you' ? 'inbox' : 'board'),
+    }));
+
+    const opsItems: PaletteItem[] = opsEvents.slice(0, 20).map((evt) => ({
+      id: `ops-${evt.id}`,
+      group: 'Ops',
+      label: evt.title,
+      hint: `${evt.kind}${evt.repo ? ` · ${evt.repo}` : ''}`,
+      icon: 'ops',
+      run: go('ops'),
+    }));
+
+    const projectItems: PaletteItem[] = projects.map((project) => ({
+      id: `prj-${project.id}`,
+      group: 'Projects',
+      label: project.name,
+      hint: project.repo ?? project.status,
+      icon: 'projects',
+      run: go('projects'),
+    }));
+
+    const noteItems: PaletteItem[] = notes.map((note) => ({
+      id: `note-${note.id}`,
+      group: 'Notes',
+      label: note.title,
+      hint: note.tags_list.join(', '),
+      icon: 'note',
+      run: go('workspace'),
     }));
 
     const stdItems: PaletteItem[] = standards.map((std) => ({
@@ -129,10 +175,7 @@ export function CommandPalette({
       label: std.title,
       hint: std.uri,
       icon: 'standards',
-      run: () => {
-        onNavigate('standards');
-        onClose();
-      },
+      run: go('standards'),
     }));
 
     const fleetItems: PaletteItem[] = presence.map((node) => ({
@@ -141,15 +184,12 @@ export function CommandPalette({
       label: `${node.handle} on ${node.machine_name}`,
       hint: node.status,
       icon: 'fleet',
-      run: () => {
-        onNavigate('fleet');
-        onClose();
-      },
+      run: go('fleet'),
     }));
 
-    const all = [...base, ...cardItems, ...stdItems, ...fleetItems];
+    const all = [...base, ...cardItems, ...projectItems, ...opsItems, ...noteItems, ...stdItems, ...fleetItems];
     const q = query.trim().toLowerCase();
-    if (!q) return all.slice(0, 14);
+    if (!q) return all.slice(0, 16);
     return all
       .filter(
         (item) =>
@@ -157,9 +197,12 @@ export function CommandPalette({
           (item.hint?.toLowerCase().includes(q) ?? false) ||
           item.group.toLowerCase().includes(q),
       )
-      .slice(0, 14);
+      .slice(0, 16);
   }, [
     cards,
+    opsEvents,
+    projects,
+    notes,
     standards,
     presence,
     theme,
@@ -172,7 +215,7 @@ export function CommandPalette({
 
   if (!open) return null;
 
-  const renderIcon = (kind: PaletteItem['icon']) => {
+  const renderIcon = (kind: PaletteIcon) => {
     if (kind === 'theme') {
       return theme === 'dark' ? (
         <Sun className="h-4 w-4 text-[#FCD34D]" />
@@ -180,11 +223,18 @@ export function CommandPalette({
         <Moon className="text-ink-secondary h-4 w-4" />
       );
     }
-    const icons = {
+    const icons: Record<Exclude<PaletteIcon, 'theme'>, ReactNode> = {
       inbox: <Inbox className="h-4 w-4 text-[#C25E0A] dark:text-[#FCD34D]" />,
+      ops: <Activity className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
+      factory: <Factory className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
+      ship: <Ship className="h-4 w-4 text-[#065F46] dark:text-[#6EE7B7]" />,
       board: <Kanban className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
+      projects: <FolderKanban className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
+      graph: <GitFork className="h-4 w-4 text-ink-muted" />,
+      workspace: <Layers className="h-4 w-4 text-ink-muted" />,
       fleet: <Radio className="h-4 w-4 text-[#065F46] dark:text-[#6EE7B7]" />,
       standards: <BookOpen className="text-ink-muted h-4 w-4" />,
+      note: <FileText className="text-ink-muted h-4 w-4" />,
       capture: <Zap className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
     };
     return icons[kind];
@@ -227,7 +277,7 @@ export function CommandPalette({
                 onClose();
               }
             }}
-            placeholder="Search cards, standards, agents, or commands..."
+            placeholder="Search cards, ops, projects, notes, standards, or commands..."
             className="text-ink w-full bg-transparent text-sm placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           <kbd className="surface-muted text-ink-muted rounded border px-1.5 py-0.5 text-[10px]">

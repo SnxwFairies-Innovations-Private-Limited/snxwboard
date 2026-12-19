@@ -65,7 +65,18 @@ describe("MCP", () => {
     const tools = await rpc(env, owner.token, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     expect(tools.status).toBe(200);
     const names = ((tools.body as RpcEnvelope).result?.tools as Array<{ name: string }>).map((tool) => tool.name);
-    expect(names).toEqual(["whats_running", "claim_lease", "post_message", "submit_result", "read_standards"]);
+    expect(names).toEqual([
+      "whats_running",
+      "claim_lease",
+      "post_message",
+      "submit_result",
+      "read_standards",
+      "report_ops_event",
+      "list_ops_events",
+      "get_factory_summary",
+      "list_projects",
+      "search_workspace",
+    ]);
 
     const resources = await rpc(env, owner.token, { jsonrpc: "2.0", id: 3, method: "resources/list" });
     const uris = ((resources.body as RpcEnvelope).result?.resources as Array<{ uri: string }>).map((r) => r.uri);

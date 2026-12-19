@@ -1,11 +1,15 @@
 import type { Context } from "hono";
-import type { AppEnv } from "./types";
+import type { AppEnv, Env, OpsDigestRow, OpsEventRow } from "./types";
+import { isPrivileged } from "./auth";
 import { broadcast } from "./core";
 import {
   PayloadTooLargeError,
   isRecord,
   jsonError,
+  newId,
   nowIso,
+  optionalString,
+  parsePositiveInt,
   readCappedBody,
   readStreamCapped,
 } from "./http";
@@ -14,7 +18,7 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SKEW_SECONDS = 300;
 const encoder = new TextEncoder();
 
-function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
+export function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
   if (!/^[0-9a-fA-F]{64}$/.test(hex)) return null;
   const out = new Uint8Array(new ArrayBuffer(32));
   for (let i = 0; i < 32; i += 1) out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
@@ -42,6 +46,39 @@ interface NormalisedEvent {
   payload: unknown;
   receivedAt: string;
 }
+
+export interface NormalizedOpsView {
+  seq: number;
+  id: string;
+  type: string;
+  kind: string;
+  severity: string;
+  repo: string | null;
+  title: string;
+  detail: string | null;
+  link: string | null;
+  resolves: string | null;
+  source: string | null;
+  received_at: string;
+  resolved: boolean;
+  payload: unknown;
+}
+
+export interface FactoryStageSpec {
+  id: "agent" | "landing" | "gate" | "merge" | "postmerge" | "verdict";
+  label: string;
+  kinds: readonly string[];
+  hint: string;
+}
+
+export const FACTORY_STAGES: readonly FactoryStageSpec[] = [
+  { id: "agent", label: "Agent work", kinds: ["robot"], hint: "runs dispatched or finished" },
+  { id: "landing", label: "Landing", kinds: ["pr_opened"], hint: "PRs opened, waiting on checks" },
+  { id: "gate", label: "Gate", kinds: ["gate"], hint: "review and policy verdicts" },
+  { id: "merge", label: "Merge", kinds: ["merged"], hint: "merged into default branch" },
+  { id: "postmerge", label: "CI / batch", kinds: ["ci", "digest"], hint: "CI runs and daily digests" },
+  { id: "verdict", label: "Verdict", kinds: ["fixed", "broken"], hint: "landed clean or broke" },
+];
 
 async function sha256HexBytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -80,37 +117,32 @@ function normaliseEvents(parsed: unknown, seed: string): NormalisedEvent[] | nul
   return events;
 }
 
-export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
-  const secret = c.env.OPS_INGEST_SECRET;
-  if (!secret || !secret.trim()) {
-    return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
-  }
-
-  const timestamp = c.req.header("x-ops-timestamp") ?? "";
-  const signatureHeader = c.req.header("x-ops-signature") ?? "";
-  if (!/^\d+$/.test(timestamp)) {
-    return jsonError(c, 401, "unauthorized", "Invalid or missing ops signature");
+export async function verifySignedBody(
+  c: Context<AppEnv>,
+  secret: string,
+  timestampHeader: string,
+  signatureHeader: string,
+): Promise<{ ok: true; raw: Uint8Array<ArrayBuffer> } | { ok: false; response: Response }> {
+  if (!/^\d+$/.test(timestampHeader)) {
+    return { ok: false, response: jsonError(c, 401, "unauthorized", "Invalid or missing ops signature") };
   }
   const nowSeconds = Math.floor(Date.now() / 1000);
-  if (Math.abs(nowSeconds - Number(timestamp)) > MAX_SKEW_SECONDS) {
-    return jsonError(c, 401, "unauthorized", "Invalid or expired ops timestamp");
+  if (Math.abs(nowSeconds - Number(timestampHeader)) > MAX_SKEW_SECONDS) {
+    return { ok: false, response: jsonError(c, 401, "unauthorized", "Invalid or expired ops timestamp") };
   }
-
   const signature = hexToBytes(signatureHeader.replace(/^sha256=/i, ""));
   if (!signature) {
-    return jsonError(c, 401, "unauthorized", "Invalid or missing ops signature");
+    return { ok: false, response: jsonError(c, 401, "unauthorized", "Invalid or missing ops signature") };
   }
-
   let raw: Uint8Array<ArrayBuffer>;
   try {
     raw = await readCappedBody(c.req.raw, MAX_BODY_BYTES);
   } catch (error) {
     if (error instanceof PayloadTooLargeError) {
-      return jsonError(c, 413, "payload_too_large", "Ops payload exceeds 1 MB");
+      return { ok: false, response: jsonError(c, 413, "payload_too_large", "Ops payload exceeds 1 MB") };
     }
-    return jsonError(c, 400, "bad_body", "Could not read request body");
+    return { ok: false, response: jsonError(c, 400, "bad_body", "Could not read request body") };
   }
-
   const key = await crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
@@ -122,12 +154,246 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
     "HMAC",
     key,
     signature,
-    concat(encoder.encode(`${timestamp}.`) as Uint8Array<ArrayBuffer>, raw),
+    concat(encoder.encode(`${timestampHeader}.`) as Uint8Array<ArrayBuffer>, raw),
   );
   const rawSignatureValid = await crypto.subtle.verify("HMAC", key, signature, raw);
   if (!prefixedValid && !rawSignatureValid) {
-    return jsonError(c, 401, "unauthorized", "Invalid or missing ops signature");
+    return { ok: false, response: jsonError(c, 401, "unauthorized", "Invalid or missing ops signature") };
   }
+  return { ok: true, raw };
+}
+
+function safeParseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
+export function normalizeOpsRow(row: OpsEventRow, resolvedIds: ReadonlySet<string>): NormalizedOpsView {
+  const payload = safeParseJson(row.payload);
+  const rec = isRecord(payload) ? payload : {};
+  const kind =
+    typeof rec.kind === "string" && rec.kind.trim()
+      ? rec.kind.trim()
+      : row.type;
+  const severity =
+    typeof rec.severity === "string" && rec.severity.trim()
+      ? rec.severity.trim().toLowerCase()
+      : kind === "broken"
+        ? "bad"
+        : kind === "needs_you" || kind === "blocked"
+          ? "you"
+          : kind === "fixed" || kind === "merged"
+            ? "ok"
+            : "info";
+  const repo = typeof rec.repo === "string" && rec.repo.trim() ? rec.repo.trim() : null;
+  const title =
+    typeof rec.title === "string" && rec.title.trim()
+      ? rec.title.trim()
+      : typeof rec.summary === "string" && rec.summary.trim()
+        ? rec.summary.trim()
+        : `${row.type}${repo ? ` · ${repo}` : ""}`;
+  const detail =
+    typeof rec.detail === "string" && rec.detail.trim()
+      ? rec.detail.trim()
+      : typeof rec.message === "string" && rec.message.trim()
+        ? rec.message.trim()
+        : null;
+  const link = typeof rec.link === "string" && rec.link.trim() ? rec.link.trim() : null;
+  const resolves = typeof rec.resolves === "string" && rec.resolves.trim() ? rec.resolves.trim() : null;
+  return {
+    seq: row.seq,
+    id: row.id,
+    type: row.type,
+    kind,
+    severity,
+    repo,
+    title,
+    detail,
+    link,
+    resolves,
+    source: row.source,
+    received_at: row.received_at,
+    resolved: resolvedIds.has(row.id),
+    payload,
+  };
+}
+
+export async function listNormalizedOpsEvents(
+  env: Env,
+  opts: {
+    afterSeq?: number;
+    limit?: number;
+    type?: string;
+    repo?: string;
+    severity?: string;
+    unresolved?: boolean;
+  } = {},
+): Promise<NormalizedOpsView[]> {
+  const limit = opts.limit ?? 100;
+  const fetchLimit = Math.min(500, Math.max(limit * 2, 100));
+  const afterSeq = opts.afterSeq ?? 0;
+
+  const rows = await env.DB.prepare(
+    afterSeq > 0
+      ? `SELECT seq, id, type, source, payload, received_at
+           FROM ops_events
+          WHERE seq > ?
+          ORDER BY seq ASC
+          LIMIT ?`
+      : `SELECT seq, id, type, source, payload, received_at
+           FROM ops_events
+          ORDER BY seq DESC
+          LIMIT ?`,
+  )
+    .bind(...(afterSeq > 0 ? [afterSeq, fetchLimit] : [fetchLimit]))
+    .all<OpsEventRow>();
+
+  const rawRows = rows.results ?? [];
+  const resolvedIds = new Set<string>();
+  const resolverRows = await env.DB.prepare(
+    `SELECT payload FROM ops_events WHERE payload LIKE '%"resolves"%' ORDER BY seq DESC LIMIT 500`,
+  ).all<{ payload: string }>();
+  for (const r of resolverRows.results ?? []) {
+    const parsed = safeParseJson(r.payload);
+    if (isRecord(parsed) && typeof parsed.resolves === "string" && parsed.resolves.trim()) {
+      resolvedIds.add(parsed.resolves.trim());
+    }
+  }
+
+  let items = rawRows.map((row) => normalizeOpsRow(row, resolvedIds));
+  if (opts.type) {
+    const wanted = opts.type.toLowerCase();
+    items = items.filter((e) => e.type.toLowerCase() === wanted || e.kind.toLowerCase() === wanted);
+  }
+  if (opts.repo) {
+    const wanted = opts.repo.toLowerCase();
+    items = items.filter((e) => (e.repo ?? "").toLowerCase().includes(wanted));
+  }
+  if (opts.severity) {
+    const wanted = opts.severity.toLowerCase();
+    items = items.filter((e) => e.severity.toLowerCase() === wanted);
+  }
+  if (opts.unresolved) {
+    items = items.filter(
+      (e) =>
+        !e.resolved &&
+        (e.kind === "broken" || e.kind === "blocked" || e.kind === "needs_you" || e.severity === "bad" || e.severity === "you"),
+    );
+  }
+  return items.slice(0, limit);
+}
+
+export async function computeFactorySummary(env: Env, windowHours = 24) {
+  const safeWindow = Math.max(1, Math.min(168, windowHours));
+  const cutoffIso = new Date(Date.now() - safeWindow * 3_600_000).toISOString();
+
+  const recentRows = await env.DB.prepare(
+    `SELECT seq, id, type, source, payload, received_at
+       FROM ops_events
+      WHERE received_at >= ?
+      ORDER BY seq DESC
+      LIMIT 500`,
+  )
+    .bind(cutoffIso)
+    .all<OpsEventRow>();
+
+  const resolvedIds = new Set<string>();
+  const all = (recentRows.results ?? []).map((row) => {
+    const parsed = safeParseJson(row.payload);
+    if (isRecord(parsed) && typeof parsed.resolves === "string" && parsed.resolves.trim()) {
+      resolvedIds.add(parsed.resolves.trim());
+    }
+    return row;
+  });
+  const events = all.map((row) => normalizeOpsRow(row, resolvedIds));
+
+  const stages = FACTORY_STAGES.map((spec) => {
+    const matching = events.filter((e) => spec.kinds.includes(e.kind) || spec.kinds.includes(e.type));
+    const last = matching[0] ?? null;
+    return {
+      id: spec.id,
+      label: spec.label,
+      hint: spec.hint,
+      kinds: spec.kinds,
+      count: matching.length,
+      last: last
+        ? {
+            id: last.id,
+            kind: last.kind,
+            title: last.title,
+            repo: last.repo,
+            received_at: last.received_at,
+          }
+        : null,
+    };
+  });
+
+  const merges = events.filter((e) => e.kind === "merged" || e.type === "merged").length;
+  const broken = events.filter((e) => e.kind === "broken" || e.type === "broken").length;
+  const fixed = events.filter((e) => e.kind === "fixed" || e.type === "fixed").length;
+  const verified = broken + fixed;
+
+  const cardCounts = await env.DB.prepare(
+    `SELECT
+       SUM(CASE WHEN status = 'review' AND (snoozed_until IS NULL OR snoozed_until <= ?) THEN 1 ELSE 0 END) AS review_count,
+       SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS blocked_count
+     FROM cards`,
+  )
+    .bind(nowIso())
+    .first<{ review_count: number | null; blocked_count: number | null }>();
+
+  const unresolvedNeedsYou = events.filter((e) => !e.resolved && (e.kind === "needs_you" || e.severity === "you")).length;
+  const unresolvedBlocked = events.filter((e) => !e.resolved && (e.kind === "blocked" || e.kind === "broken")).length;
+
+  const needsYou = unresolvedNeedsYou + Number(cardCounts?.review_count ?? 0);
+  const blocked = unresolvedBlocked + Number(cardCounts?.blocked_count ?? 0);
+
+  const byRepo = new Map<string, { repo: string; count: number; last_at: string; last_kind: string; last_title: string }>();
+  for (const e of events) {
+    if (!e.repo) continue;
+    const prev = byRepo.get(e.repo);
+    if (!prev) {
+      byRepo.set(e.repo, {
+        repo: e.repo,
+        count: 1,
+        last_at: e.received_at,
+        last_kind: e.kind,
+        last_title: e.title,
+      });
+    } else {
+      prev.count += 1;
+    }
+  }
+
+  return {
+    window_hours: safeWindow,
+    stages,
+    merges_per_hour: Number((merges / safeWindow).toFixed(2)),
+    queue: { needs_you: needsYou, blocked, total: needsYou + blocked },
+    break_fix_ratio: verified > 0 ? Number((broken / verified).toFixed(2)) : null,
+    repos: [...byRepo.values()].sort((a, b) => b.count - a.count).slice(0, 20),
+    considered: events.length,
+    has_machine_data: events.length > 0,
+  };
+}
+
+export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
+  const secret = c.env.OPS_INGEST_SECRET;
+  if (!secret || !secret.trim()) {
+    return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
+  }
+
+  const verified = await verifySignedBody(
+    c,
+    secret,
+    c.req.header("x-ops-timestamp") ?? "",
+    c.req.header("x-ops-signature") ?? "",
+  );
+  if (!verified.ok) return verified.response;
+  const raw = verified.raw;
 
   const encoding = (c.req.header("content-encoding") ?? "identity").trim().toLowerCase() || "identity";
   let plain: Uint8Array<ArrayBuffer>;
@@ -211,4 +477,120 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
       received_at: event.receivedAt,
     })),
   });
+}
+
+export async function handleListOpsEvents(c: Context<AppEnv>): Promise<Response> {
+  const afterSeq = parsePositiveInt(c.req.query("after_seq"), 0, 0, Number.MAX_SAFE_INTEGER);
+  const limit = parsePositiveInt(c.req.query("limit"), 100, 1, 200);
+  const type = c.req.query("type") ?? c.req.query("kind");
+  const repo = c.req.query("repo");
+  const severity = c.req.query("severity");
+  const unresolved = c.req.query("unresolved") === "1" || c.req.query("unresolved") === "true";
+
+  const events = await listNormalizedOpsEvents(c.env, {
+    afterSeq,
+    limit,
+    type: type?.trim() || undefined,
+    repo: repo?.trim() || undefined,
+    severity: severity?.trim() || undefined,
+    unresolved,
+  });
+  return c.json({ events });
+}
+
+export async function handleOpsSummary(c: Context<AppEnv>): Promise<Response> {
+  const windowHours = parsePositiveInt(c.req.query("window_hours"), 24, 1, 168);
+  const summary = await computeFactorySummary(c.env, windowHours);
+  return c.json({ summary });
+}
+
+export async function handleListOpsDigests(c: Context<AppEnv>): Promise<Response> {
+  const limit = parsePositiveInt(c.req.query("limit"), 30, 1, 100);
+  const rows = await c.env.DB.prepare(
+    `SELECT * FROM ops_digests ORDER BY date DESC, updated_at DESC LIMIT ?`,
+  )
+    .bind(limit)
+    .all<OpsDigestRow>();
+  const digests = (rows.results ?? []).map((row) => ({
+    ...row,
+    items: Array.isArray(safeParseJson(row.items_json)) ? safeParseJson(row.items_json) : [],
+  }));
+  return c.json({ digests });
+}
+
+export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Response> {
+  const sigHeader = c.req.header("x-ops-signature");
+  let parsed: Record<string, unknown> | null = null;
+  let actorSource: string | null = null;
+
+  if (sigHeader) {
+    const secret = c.env.OPS_INGEST_SECRET;
+    if (!secret || !secret.trim()) {
+      return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
+    }
+    const verified = await verifySignedBody(
+      c,
+      secret,
+      c.req.header("x-ops-timestamp") ?? "",
+      sigHeader,
+    );
+    if (!verified.ok) return verified.response;
+    try {
+      const json = JSON.parse(new TextDecoder().decode(verified.raw));
+      if (!isRecord(json)) return jsonError(c, 400, "invalid_json", "Body must be a JSON object");
+      parsed = json;
+      actorSource = "ops-signed";
+    } catch {
+      return jsonError(c, 400, "invalid_json", "Body is not valid JSON");
+    }
+  } else {
+    const identity = c.get("identity");
+    if (!isPrivileged(identity)) {
+      return jsonError(c, 403, "forbidden", "Only owner or admin may post ops digests");
+    }
+    try {
+      const raw = await readCappedBody(c.req.raw, MAX_BODY_BYTES);
+      const json = JSON.parse(new TextDecoder().decode(raw));
+      if (!isRecord(json)) return jsonError(c, 400, "invalid_json", "Body must be a JSON object");
+      parsed = json;
+      actorSource = identity.handle;
+    } catch (error) {
+      if (error instanceof PayloadTooLargeError) {
+        return jsonError(c, 413, "payload_too_large", "Digest payload exceeds 1 MB");
+      }
+      return jsonError(c, 400, "invalid_json", "Body is not valid JSON");
+    }
+  }
+
+  const date = optionalString(parsed.date, 32) ?? nowIso().slice(0, 10);
+  const title = optionalString(parsed.title, 300);
+  const summary = optionalString(parsed.summary, 20_000);
+  if (!title || !summary) {
+    return jsonError(c, 400, "invalid_digest", "title and summary are required");
+  }
+  const items = Array.isArray(parsed.items) ? parsed.items.slice(0, 200) : [];
+  const source = optionalString(parsed.source, 200) ?? actorSource;
+  const id = optionalString(parsed.id, 200) ?? newId("dig");
+  const now = nowIso();
+
+  const row = await c.env.DB.prepare(
+    `INSERT INTO ops_digests (id, date, title, summary, items_json, source, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       date = excluded.date,
+       title = excluded.title,
+       summary = excluded.summary,
+       items_json = excluded.items_json,
+       source = excluded.source,
+       updated_at = excluded.updated_at
+     RETURNING *`,
+  )
+    .bind(id, date, title, summary, JSON.stringify(items), source, now, now)
+    .first<OpsDigestRow>();
+
+  const digest = row ? { ...row, items } : null;
+  if (digest) {
+    await broadcast(c.env, "ops_digest", { digest });
+  }
+  return c.json({ digest });
 }

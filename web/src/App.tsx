@@ -1,12 +1,18 @@
 import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
+  Activity,
   BookOpen,
+  Factory,
+  FolderKanban,
+  GitFork,
   Inbox,
   Kanban,
+  Layers,
   Moon,
   Radio,
   Search,
+  Ship,
   Sun,
   Zap,
 } from 'lucide-react';
@@ -63,14 +69,70 @@ const loadStandardsAndSettings = () =>
       throw err;
     }));
 
+let opsAndFactoryPromise: Promise<{ default: typeof import('./components/OpsAndFactoryView').OpsAndFactoryView }> | null = null;
+const loadOpsAndFactoryView = () =>
+  (opsAndFactoryPromise ??= import('./components/OpsAndFactoryView')
+    .then((m) => ({ default: m.OpsAndFactoryView }))
+    .catch((err) => {
+      opsAndFactoryPromise = null;
+      throw err;
+    }));
+
+let shipMatrixPromise: Promise<{ default: typeof import('./components/ShipMatrixView').ShipMatrixView }> | null = null;
+const loadShipMatrixView = () =>
+  (shipMatrixPromise ??= import('./components/ShipMatrixView')
+    .then((m) => ({ default: m.ShipMatrixView }))
+    .catch((err) => {
+      shipMatrixPromise = null;
+      throw err;
+    }));
+
+let projectsAndBacklogPromise: Promise<{ default: typeof import('./components/ProjectsAndBacklogView').ProjectsAndBacklogView }> | null = null;
+const loadProjectsAndBacklogView = () =>
+  (projectsAndBacklogPromise ??= import('./components/ProjectsAndBacklogView')
+    .then((m) => ({ default: m.ProjectsAndBacklogView }))
+    .catch((err) => {
+      projectsAndBacklogPromise = null;
+      throw err;
+    }));
+
+let graphAndTimelinePromise: Promise<{ default: typeof import('./components/GraphAndTimelineView').GraphAndTimelineView }> | null = null;
+const loadGraphAndTimelineView = () =>
+  (graphAndTimelinePromise ??= import('./components/GraphAndTimelineView')
+    .then((m) => ({ default: m.GraphAndTimelineView }))
+    .catch((err) => {
+      graphAndTimelinePromise = null;
+      throw err;
+    }));
+
+let workspaceToolsPromise: Promise<{ default: typeof import('./components/WorkspaceToolsView').WorkspaceToolsView }> | null = null;
+const loadWorkspaceToolsView = () =>
+  (workspaceToolsPromise ??= import('./components/WorkspaceToolsView')
+    .then((m) => ({ default: m.WorkspaceToolsView }))
+    .catch((err) => {
+      workspaceToolsPromise = null;
+      throw err;
+    }));
+
 const CommandPalette = lazy(loadCommandPalette);
 const DeliveryBoard = lazy(loadDeliveryBoard);
 const FleetAndSchedules = lazy(loadFleetAndSchedules);
 const QuickCaptureModal = lazy(loadQuickCaptureModal);
 const StandardsAndSettings = lazy(loadStandardsAndSettings);
+const OpsAndFactoryView = lazy(loadOpsAndFactoryView);
+const ShipMatrixView = lazy(loadShipMatrixView);
+const ProjectsAndBacklogView = lazy(loadProjectsAndBacklogView);
+const GraphAndTimelineView = lazy(loadGraphAndTimelineView);
+const WorkspaceToolsView = lazy(loadWorkspaceToolsView);
 
 const TAB_PRELOADERS: Partial<Record<SurfaceTab, () => Promise<unknown>>> = {
+  ops: loadOpsAndFactoryView,
+  factory: loadOpsAndFactoryView,
+  ship: loadShipMatrixView,
   board: loadDeliveryBoard,
+  projects: loadProjectsAndBacklogView,
+  graph: loadGraphAndTimelineView,
+  workspace: loadWorkspaceToolsView,
   fleet: loadFleetAndSchedules,
   standards: loadStandardsAndSettings,
 };
@@ -163,29 +225,55 @@ import {
 import {
   DEFAULT_CONNECTION_CONFIG,
   DEMO_CARDS,
+  DEMO_FACTORY_SUMMARY,
   DEMO_MESSAGES,
+  DEMO_NOTES,
+  DEMO_OPS_DIGESTS,
+  DEMO_OPS_EVENTS,
   DEMO_PRESENCE,
+  DEMO_PROJECTS,
   DEMO_SCHEDULES,
+  DEMO_SHIP_REPOS,
   DEMO_STANDARDS,
+  DEMO_STANDUP,
+  DEMO_TEMPLATES,
+  DEMO_WORK_LOGS,
 } from './lib/demoData';
 import { sanitizeApiBaseUrl } from './lib/security';
 import type {
   AppStreamStatus,
   Card,
+  CardTemplate,
   ConnectionConfig,
   CreateCardPayload,
   CreateMessagePayload,
+  CreateNotePayload,
+  CreateProjectPayload,
   CreateSchedulePayload,
   CreateStandardPayload,
+  CreateTemplatePayload,
+  CreateWorkLogPayload,
   DecisionPayload,
+  FactorySummary,
+  Note,
+  OpsDigest,
+  OpsEvent,
   ParsedQuickCapture,
+  PatchCardPayload,
   PresenceNode,
+  Project,
   Schedule,
+  ShipStatusResponse,
   Standard,
+  StandupSummary,
   SurfaceTab,
   ThemeMode,
   ThreadMessage,
+  UpdateNotePayload,
+  UpdateProjectPayload,
+  UpsertShipRepoPayload,
   WipCapState,
+  WorkLog,
 } from './lib/types';
 
 const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
@@ -340,6 +428,36 @@ export function App(props: AppProps) {
   const [schedules, setSchedules] = useState<Schedule[]>(() =>
     initialIsDemo ? DEMO_SCHEDULES : [],
   );
+  const [opsEvents, setOpsEvents] = useState<OpsEvent[]>(() =>
+    initialIsDemo ? DEMO_OPS_EVENTS : [],
+  );
+  const [opsDigests, setOpsDigests] = useState<OpsDigest[]>(() =>
+    initialIsDemo ? DEMO_OPS_DIGESTS : [],
+  );
+  const [factorySummary, setFactorySummary] = useState<FactorySummary | null>(() =>
+    initialIsDemo ? DEMO_FACTORY_SUMMARY : null,
+  );
+  const [shipStatus, setShipStatus] = useState<ShipStatusResponse>(() =>
+    initialIsDemo
+      ? DEMO_SHIP_REPOS
+      : { repos: [], counts: { total: 0, ok: 0, stale: 0, never_synced: 0, error: 0 } },
+  );
+  const [projects, setProjects] = useState<Project[]>(() =>
+    initialIsDemo ? DEMO_PROJECTS : [],
+  );
+  const [notes, setNotes] = useState<Note[]>(() => (initialIsDemo ? DEMO_NOTES : []));
+  const [templates, setTemplates] = useState<CardTemplate[]>(() =>
+    initialIsDemo ? DEMO_TEMPLATES : [],
+  );
+  const [workLogs, setWorkLogs] = useState<WorkLog[]>(() =>
+    initialIsDemo ? DEMO_WORK_LOGS : [],
+  );
+  const [totalWorkSeconds, setTotalWorkSeconds] = useState<number>(() =>
+    initialIsDemo ? DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0) : 0,
+  );
+  const [standup, setStandup] = useState<StandupSummary | null>(() =>
+    initialIsDemo ? DEMO_STANDUP : null,
+  );
 
   const [showOtherInboxCards, setShowOtherInboxCards] = useState(false);
   const [selectedInboxCardId, setSelectedInboxCardId] = useState<string | null>(null);
@@ -397,6 +515,16 @@ export function App(props: AppProps) {
       setPresence(DEMO_PRESENCE);
       setStandards(DEMO_STANDARDS);
       setSchedules(DEMO_SCHEDULES);
+      setOpsEvents(DEMO_OPS_EVENTS);
+      setOpsDigests(DEMO_OPS_DIGESTS);
+      setFactorySummary(DEMO_FACTORY_SUMMARY);
+      setShipStatus(DEMO_SHIP_REPOS);
+      setProjects(DEMO_PROJECTS);
+      setNotes(DEMO_NOTES);
+      setTemplates(DEMO_TEMPLATES);
+      setWorkLogs(DEMO_WORK_LOGS);
+      setTotalWorkSeconds(DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0));
+      setStandup(DEMO_STANDUP);
       return;
     }
 
@@ -407,6 +535,16 @@ export function App(props: AppProps) {
     setPresence([]);
     setStandards([]);
     setSchedules([]);
+    setOpsEvents([]);
+    setOpsDigests([]);
+    setFactorySummary(null);
+    setShipStatus({ repos: [], counts: { total: 0, ok: 0, stale: 0, never_synced: 0, error: 0 } });
+    setProjects([]);
+    setNotes([]);
+    setTemplates([]);
+    setWorkLogs([]);
+    setTotalWorkSeconds(0);
+    setStandup(null);
 
     const hasToken = sessionToken.trim().length > 0;
     if (config.authMode === 'bearer' && !hasToken) {
@@ -429,6 +567,31 @@ export function App(props: AppProps) {
         setPresence(nextPresence);
         setStandards(nextStandards);
         setSchedules(nextSchedules);
+        void Promise.allSettled([
+          client.getOpsEvents({ limit: 80 }),
+          client.getOpsDigests(20),
+          client.getOpsSummary(24),
+          client.getShipStatus(),
+          client.getProjects(),
+          client.getNotes(),
+          client.getTemplates(),
+          client.getWorkLogs(),
+          client.getStandup(24),
+        ]).then((settled) => {
+          if (cancelled) return;
+          if (settled[0].status === 'fulfilled' && Array.isArray(settled[0].value)) setOpsEvents(settled[0].value);
+          if (settled[1].status === 'fulfilled' && Array.isArray(settled[1].value)) setOpsDigests(settled[1].value);
+          if (settled[2].status === 'fulfilled' && settled[2].value) setFactorySummary(settled[2].value);
+          if (settled[3].status === 'fulfilled' && settled[3].value?.counts) setShipStatus(settled[3].value);
+          if (settled[4].status === 'fulfilled' && Array.isArray(settled[4].value)) setProjects(settled[4].value);
+          if (settled[5].status === 'fulfilled' && Array.isArray(settled[5].value)) setNotes(settled[5].value);
+          if (settled[6].status === 'fulfilled' && Array.isArray(settled[6].value)) setTemplates(settled[6].value);
+          if (settled[7].status === 'fulfilled' && Array.isArray(settled[7].value?.work_logs)) {
+            setWorkLogs(settled[7].value.work_logs);
+            setTotalWorkSeconds(settled[7].value.total_seconds);
+          }
+          if (settled[8].status === 'fulfilled' && settled[8].value) setStandup(settled[8].value);
+        });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -495,6 +658,21 @@ export function App(props: AppProps) {
               const incoming = mapEdgePresence(unwrapped);
               setPresence((prev) => upsertById(prev, incoming));
             }
+          } else if (evt.event === 'ops') {
+            void client.getOpsEvents({ limit: 80 }).then((next) => {
+              if (!cancelled) setOpsEvents(next);
+            }).catch(() => {});
+            void client.getOpsSummary(24).then((next) => {
+              if (!cancelled) setFactorySummary(next);
+            }).catch(() => {});
+          } else if (evt.event === 'ops_digest') {
+            void client.getOpsDigests(20).then((next) => {
+              if (!cancelled) setOpsDigests(next);
+            }).catch(() => {});
+          } else if (evt.event === 'ship_update') {
+            void client.getShipStatus().then((next) => {
+              if (!cancelled) setShipStatus(next);
+            }).catch(() => {});
           }
         } catch {
         }
@@ -884,8 +1062,351 @@ export function App(props: AppProps) {
     setPresence(DEMO_PRESENCE);
     setStandards(DEMO_STANDARDS);
     setSchedules(DEMO_SCHEDULES);
+    setOpsEvents(DEMO_OPS_EVENTS);
+    setOpsDigests(DEMO_OPS_DIGESTS);
+    setFactorySummary(DEMO_FACTORY_SUMMARY);
+    setShipStatus(DEMO_SHIP_REPOS);
+    setProjects(DEMO_PROJECTS);
+    setNotes(DEMO_NOTES);
+    setTemplates(DEMO_TEMPLATES);
+    setWorkLogs(DEMO_WORK_LOGS);
+    setTotalWorkSeconds(DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0));
+    setStandup(DEMO_STANDUP);
     handleClearToken();
     handleSaveConfig(DEFAULT_CONNECTION_CONFIG);
+  };
+
+  const handleRefreshOps = async (windowHours = 24) => {
+    if (!client) return;
+    try {
+      const [events, digests, summary] = await Promise.all([
+        client.getOpsEvents({ limit: 80 }),
+        client.getOpsDigests(20),
+        client.getOpsSummary(windowHours),
+      ]);
+      setOpsEvents(events);
+      setOpsDigests(digests);
+      setFactorySummary(summary);
+    } catch {
+      showToast('Failed to refresh ops telemetry.');
+    }
+  };
+
+  const handleUpsertShipRepo = async (payload: UpsertShipRepoPayload) => {
+    try {
+      if (client) {
+        await client.upsertShipRepo(payload);
+        setShipStatus(await client.getShipStatus());
+      } else {
+        const now = new Date().toISOString();
+        setShipStatus((prev) => {
+          const exists = prev.repos.some((r) => r.repo === payload.repo);
+          const nextRow = {
+            repo: payload.repo,
+            product: payload.product ?? null,
+            deploy_target: payload.deploy_target ?? null,
+            default_branch: payload.default_branch ?? 'main',
+            last_commit_sha: null,
+            last_commit_msg: null,
+            last_deploy_status: null,
+            last_event_at: null,
+            last_error: null,
+            open_prs: 0,
+            failing_checks: 0,
+            state: 'never-synced' as const,
+            age_minutes: null,
+            updated_at: now,
+          };
+          const repos = exists
+            ? prev.repos.map((r) => (r.repo === payload.repo ? { ...r, ...nextRow } : r))
+            : [nextRow, ...prev.repos];
+          return {
+            repos,
+            counts: {
+              total: repos.length,
+              ok: repos.filter((r) => r.state === 'ok').length,
+              stale: repos.filter((r) => r.state === 'stale').length,
+              never_synced: repos.filter((r) => r.state === 'never-synced').length,
+              error: repos.filter((r) => r.state === 'error').length,
+            },
+          };
+        });
+      }
+      showToast(`Tracked ${payload.repo}.`);
+    } catch {
+      showToast('Failed to save tracked repo.');
+    }
+  };
+
+  const handleDeleteShipRepo = async (repo: string) => {
+    try {
+      if (client) {
+        await client.deleteShipRepo(repo);
+        setShipStatus(await client.getShipStatus());
+      } else {
+        setShipStatus((prev) => {
+          const repos = prev.repos.filter((r) => r.repo !== repo);
+          return {
+            repos,
+            counts: {
+              total: repos.length,
+              ok: repos.filter((r) => r.state === 'ok').length,
+              stale: repos.filter((r) => r.state === 'stale').length,
+              never_synced: repos.filter((r) => r.state === 'never-synced').length,
+              error: repos.filter((r) => r.state === 'error').length,
+            },
+          };
+        });
+      }
+      showToast(`Removed ${repo}.`);
+    } catch {
+      showToast('Failed to remove tracked repo.');
+    }
+  };
+
+  const handlePatchCard = async (cardId: string, payload: PatchCardPayload) => {
+    try {
+      if (client) {
+        const updated = await client.patchCard(cardId, payload);
+        setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
+      } else {
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === cardId
+              ? {
+                  ...c,
+                  ...(payload.status
+                    ? {
+                        edge_status: mapBoardStatusToEdge(payload.status),
+                        status: payload.status === 'ready' || payload.status === 'todo' || payload.status === 'triage' ? 'ready' : c.status,
+                      }
+                    : {}),
+                  ...(payload.priority ? { priority: payload.priority } : {}),
+                  ...(payload.project_id !== undefined ? { project_id: payload.project_id } : {}),
+                  version: c.version + 1,
+                  updated_at: new Date().toISOString(),
+                }
+              : c,
+          ),
+        );
+      }
+      showToast('Card updated.');
+    } catch {
+      showToast('Failed to update card.');
+    }
+  };
+
+  const handleCreateProject = async (payload: CreateProjectPayload) => {
+    try {
+      if (client) {
+        const created = await client.createProject(payload);
+        setProjects((prev) => [created, ...prev]);
+      } else {
+        const now = new Date().toISOString();
+        setProjects((prev) => [
+          {
+            id: `prj_demo_${Date.now()}`,
+            slug: payload.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+            name: payload.name,
+            repo: payload.repo ?? null,
+            description: payload.description ?? null,
+            status: payload.status ?? 'active',
+            color: payload.color ?? '#3D6BFF',
+            target_date: payload.target_date ?? null,
+            created_by: config.ownerHandle,
+            created_at: now,
+            updated_at: now,
+            counts: { total: 0, done: 0, running: 0, blocked: 0, review: 0 },
+          },
+          ...prev,
+        ]);
+      }
+      showToast(`Project "${payload.name}" created.`);
+    } catch {
+      showToast('Failed to create project.');
+    }
+  };
+
+  const handleUpdateProject = async (id: string, payload: UpdateProjectPayload) => {
+    try {
+      if (client) {
+        await client.updateProject(id, payload);
+        setProjects(await client.getProjects());
+      } else {
+        setProjects((prev) =>
+          prev.map((p) => (p.id === id ? { ...p, ...payload, updated_at: new Date().toISOString() } : p)),
+        );
+      }
+      showToast('Project updated.');
+    } catch {
+      showToast('Failed to update project.');
+    }
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    try {
+      if (client) await client.deleteProject(id);
+      setProjects((prev) => prev.filter((p) => p.id !== id));
+      showToast('Project deleted.');
+    } catch {
+      showToast('Failed to delete project.');
+    }
+  };
+
+  const handleCreateNote = async (payload: CreateNotePayload) => {
+    try {
+      if (client) {
+        const created = await client.createNote(payload);
+        setNotes((prev) => [created, ...prev]);
+      } else {
+        const now = new Date().toISOString();
+        setNotes((prev) => [
+          {
+            id: `note_demo_${Date.now()}`,
+            project_id: payload.project_id ?? null,
+            card_id: payload.card_id ?? null,
+            title: payload.title,
+            body: payload.body ?? '',
+            tags_list: payload.tags ?? [],
+            pinned: Boolean(payload.pinned),
+            created_by: config.ownerHandle,
+            created_at: now,
+            updated_at: now,
+          },
+          ...prev,
+        ]);
+      }
+      showToast('Note saved.');
+    } catch {
+      showToast('Failed to save note.');
+    }
+  };
+
+  const handleUpdateNote = async (id: string, payload: UpdateNotePayload) => {
+    try {
+      if (client) {
+        const updated = await client.updateNote(id, payload);
+        setNotes((prev) => prev.map((n) => (n.id === id ? updated : n)));
+      } else {
+        setNotes((prev) =>
+          prev.map((n) =>
+            n.id === id
+              ? {
+                  ...n,
+                  ...payload,
+                  tags_list: payload.tags ?? n.tags_list,
+                  updated_at: new Date().toISOString(),
+                }
+              : n,
+          ),
+        );
+      }
+    } catch {
+      showToast('Failed to update note.');
+    }
+  };
+
+  const handleDeleteNote = async (id: string) => {
+    try {
+      if (client) await client.deleteNote(id);
+      setNotes((prev) => prev.filter((n) => n.id !== id));
+      showToast('Note deleted.');
+    } catch {
+      showToast('Failed to delete note.');
+    }
+  };
+
+  const handleCreateTemplate = async (payload: CreateTemplatePayload) => {
+    try {
+      if (client) {
+        const created = await client.createTemplate(payload);
+        setTemplates((prev) => [created, ...prev]);
+      } else {
+        const now = new Date().toISOString();
+        setTemplates((prev) => [
+          {
+            id: `tpl_demo_${Date.now()}`,
+            name: payload.name,
+            description: payload.description ?? '',
+            default_status: payload.default_status ?? 'ready',
+            default_priority: payload.default_priority ?? 'medium',
+            labels: payload.default_labels ?? [],
+            checklist: payload.checklist ?? [],
+            created_by: config.ownerHandle,
+            created_at: now,
+            updated_at: now,
+          },
+          ...prev,
+        ]);
+      }
+      showToast('Template saved.');
+    } catch {
+      showToast('Failed to save template.');
+    }
+  };
+
+  const handleDeleteTemplate = async (id: string) => {
+    try {
+      if (client) await client.deleteTemplate(id);
+      setTemplates((prev) => prev.filter((t) => t.id !== id));
+      showToast('Template deleted.');
+    } catch {
+      showToast('Failed to delete template.');
+    }
+  };
+
+  const handleCreateWorkLog = async (payload: CreateWorkLogPayload) => {
+    try {
+      if (client) {
+        const created = await client.createWorkLog(payload);
+        setWorkLogs((prev) => [created, ...prev]);
+        setTotalWorkSeconds((prev) => prev + created.duration_sec);
+      } else {
+        const now = new Date().toISOString();
+        const entry: WorkLog = {
+          id: `log_demo_${Date.now()}`,
+          card_id: payload.card_id ?? null,
+          project_id: payload.project_id ?? null,
+          actor: config.ownerHandle,
+          started_at: payload.started_at ?? now,
+          ended_at: payload.ended_at ?? now,
+          duration_sec: payload.duration_sec,
+          note: payload.note ?? null,
+          created_at: now,
+        };
+        setWorkLogs((prev) => [entry, ...prev]);
+        setTotalWorkSeconds((prev) => prev + entry.duration_sec);
+      }
+      showToast('Time logged.');
+    } catch {
+      showToast('Failed to log time.');
+    }
+  };
+
+  const handleDeleteWorkLog = async (id: string) => {
+    try {
+      if (client) await client.deleteWorkLog(id);
+      setWorkLogs((prev) => {
+        const target = prev.find((l) => l.id === id);
+        if (target) setTotalWorkSeconds((sum) => Math.max(0, sum - target.duration_sec));
+        return prev.filter((l) => l.id !== id);
+      });
+      showToast('Time log deleted.');
+    } catch {
+      showToast('Failed to delete time log.');
+    }
+  };
+
+  const handleRefreshStandup = async (windowHours: number) => {
+    if (!client) {
+      setStandup((prev) => (prev ? { ...prev, window_hours: windowHours } : prev));
+      return;
+    }
+    try {
+      setStandup(await client.getStandup(windowHours));
+    } catch {
+      showToast('Failed to load standup.');
+    }
   };
 
   const handleConnectEdgeFromHero = () => {
@@ -904,19 +1425,29 @@ export function App(props: AppProps) {
   const activePresenceCount = presence.filter((n) => n.status !== 'offline').length;
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
 
-  const tabs: { id: SurfaceTab; label: string; count?: number; icon: typeof Inbox }[] = [
-    { id: 'inbox', label: 'Review Inbox', count: needsYouCards.length, icon: Inbox },
-    { id: 'board', label: 'Delivery Board', count: cards.length, icon: Kanban },
-    { id: 'fleet', label: 'Fleet & Cron', count: activePresenceCount, icon: Radio },
+  const tabs: { id: SurfaceTab; label: string; shortLabel?: string; count?: number; icon: typeof Inbox }[] = [
+    { id: 'inbox', label: 'Review Inbox', shortLabel: 'Inbox', count: needsYouCards.length, icon: Inbox },
+    { id: 'ops', label: 'Ops', count: opsEvents.length, icon: Activity },
+    { id: 'factory', label: 'Factory', icon: Factory },
+    { id: 'ship', label: 'Ship', count: shipStatus?.counts?.error || undefined, icon: Ship },
+    { id: 'board', label: 'Delivery Board', shortLabel: 'Board', count: cards.length, icon: Kanban },
+    { id: 'projects', label: 'Projects', count: projects.length, icon: FolderKanban },
+    { id: 'graph', label: 'Graph', icon: GitFork },
+    { id: 'workspace', label: 'Workspace', icon: Layers },
+    { id: 'fleet', label: 'Fleet & Cron', shortLabel: 'Fleet', count: activePresenceCount, icon: Radio },
     { id: 'standards', label: 'Standards', count: standards.length, icon: BookOpen },
   ];
+
+  const mobileTabs = tabs.filter((t) =>
+    ['inbox', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
+  );
 
   return (
     <div className="altitude-canvas text-ink min-h-screen pb-20 md:pb-10">
       <div className="altitude-horizon w-full" aria-hidden="true" />
 
       <header className="surface-header sticky top-0 z-30 border-b backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-2.5">
               <span className="brand-mark inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] font-mono text-xs font-bold">
@@ -936,44 +1467,6 @@ export function App(props: AppProps) {
               {streamBadge.label}
             </span>
           </div>
-
-          <nav aria-label="Primary" className="hidden items-center gap-1.5 md:flex">
-            {tabs.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onPointerEnter={() => prefetchTab(tab.id)}
-                  onFocus={() => prefetchTab(tab.id)}
-                  onTouchStart={() => prefetchTab(tab.id)}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-                    isActive
-                      ? 'btn-secondary'
-                      : 'text-ink-secondary hover:bg-[var(--bg-surface-muted)]'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  <span>{tab.label}</span>
-                  {tab.count !== undefined && (
-                    <span
-                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                        tab.id === 'inbox' && tab.count > 0
-                          ? 'signal-needs-you border font-semibold'
-                          : isActive
-                            ? 'bg-current/15'
-                            : 'surface-muted text-ink-secondary border'
-                      }`}
-                    >
-                      {tab.count}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
 
           <div className="flex items-center gap-2">
             {isDemo && heroDismissed && (
@@ -1027,6 +1520,51 @@ export function App(props: AppProps) {
             </button>
           </div>
         </div>
+
+        <nav
+          aria-label="Primary"
+          className="border-t border-[var(--border-subtle)]"
+        >
+          <div className="mx-auto flex max-w-7xl items-center gap-1 overflow-x-auto px-4 py-1.5 sm:px-6">
+            {tabs.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onPointerEnter={() => prefetchTab(tab.id)}
+                  onFocus={() => prefetchTab(tab.id)}
+                  onTouchStart={() => prefetchTab(tab.id)}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition ${
+                    isActive
+                      ? 'btn-secondary'
+                      : 'text-ink-secondary hover:bg-[var(--bg-surface-muted)]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{tab.label}</span>
+                  {tab.count !== undefined && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                        (tab.id === 'inbox' || tab.id === 'ship') && tab.count > 0
+                          ? tab.id === 'ship'
+                            ? 'signal-failed border font-semibold'
+                            : 'signal-needs-you border font-semibold'
+                          : isActive
+                            ? 'bg-current/15'
+                            : 'surface-muted text-ink-secondary border'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-7 sm:px-6">
@@ -1092,6 +1630,48 @@ export function App(props: AppProps) {
           />
         )}
 
+        {activeTab === 'ops' && (
+          <ChunkLoadErrorBoundary label="Ops Feed">
+            <Suspense fallback={<TabSkeleton label="Loading Ops Feed…" />}>
+              <OpsAndFactoryView
+                mode="ops"
+                events={opsEvents}
+                digests={opsDigests}
+                summary={factorySummary}
+                streamStatus={streamStatus}
+                onRefresh={client ? handleRefreshOps : undefined}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+
+        {activeTab === 'factory' && (
+          <ChunkLoadErrorBoundary label="Delivery Factory">
+            <Suspense fallback={<TabSkeleton label="Loading Delivery Factory…" />}>
+              <OpsAndFactoryView
+                mode="factory"
+                events={opsEvents}
+                digests={opsDigests}
+                summary={factorySummary}
+                streamStatus={streamStatus}
+                onRefresh={client ? handleRefreshOps : undefined}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+
+        {activeTab === 'ship' && (
+          <ChunkLoadErrorBoundary label="Ship Matrix">
+            <Suspense fallback={<TabSkeleton label="Loading Ship Matrix…" />}>
+              <ShipMatrixView
+                shipStatus={shipStatus}
+                onUpsertRepo={handleUpsertShipRepo}
+                onDeleteRepo={handleDeleteShipRepo}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+
         {activeTab === 'board' && (
           <ChunkLoadErrorBoundary label="Delivery Board">
             <Suspense fallback={<TabSkeleton label="Loading Delivery Board…" />}>
@@ -1103,6 +1683,54 @@ export function App(props: AppProps) {
                 onCreateCard={handleCreateCard}
                 onPostMessage={handlePostMessage}
                 streamStatus={streamStatus}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+
+        {activeTab === 'projects' && (
+          <ChunkLoadErrorBoundary label="Projects & Backlog">
+            <Suspense fallback={<TabSkeleton label="Loading Projects & Backlog…" />}>
+              <ProjectsAndBacklogView
+                projects={projects}
+                cards={cards}
+                onCreateProject={handleCreateProject}
+                onUpdateProject={handleUpdateProject}
+                onDeleteProject={handleDeleteProject}
+                onPatchCard={handlePatchCard}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+
+        {activeTab === 'graph' && (
+          <ChunkLoadErrorBoundary label="Graph & Timeline">
+            <Suspense fallback={<TabSkeleton label="Loading Graph & Timeline…" />}>
+              <GraphAndTimelineView cards={cards} schedules={schedules} />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+
+        {activeTab === 'workspace' && (
+          <ChunkLoadErrorBoundary label="Workspace Tools">
+            <Suspense fallback={<TabSkeleton label="Loading Workspace Tools…" />}>
+              <WorkspaceToolsView
+                standup={standup}
+                notes={notes}
+                templates={templates}
+                workLogs={workLogs}
+                totalWorkSeconds={totalWorkSeconds}
+                cards={cards}
+                projects={projects}
+                onRefreshStandup={handleRefreshStandup}
+                onCreateNote={handleCreateNote}
+                onUpdateNote={handleUpdateNote}
+                onDeleteNote={handleDeleteNote}
+                onCreateTemplate={handleCreateTemplate}
+                onDeleteTemplate={handleDeleteTemplate}
+                onSpawnCard={handleCreateCard}
+                onCreateWorkLog={handleCreateWorkLog}
+                onDeleteWorkLog={handleDeleteWorkLog}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>
@@ -1144,9 +1772,9 @@ export function App(props: AppProps) {
 
       <nav
         aria-label="Mobile Navigation"
-        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t backdrop-blur-md md:hidden"
+        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t backdrop-blur-md md:hidden"
       >
-        {tabs.map((tab) => {
+        {mobileTabs.map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
           return (
@@ -1169,7 +1797,7 @@ export function App(props: AppProps) {
                   </span>
                 )}
               </div>
-              <span>{tab.label.split(' ')[0]}</span>
+              <span>{tab.shortLabel ?? tab.label}</span>
             </button>
           );
         })}
@@ -1191,6 +1819,9 @@ export function App(props: AppProps) {
               open={paletteOpen}
               onClose={() => setPaletteOpen(false)}
               cards={cards}
+              opsEvents={opsEvents}
+              projects={projects}
+              notes={notes}
               standards={standards}
               presence={presence}
               theme={theme}
