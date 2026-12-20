@@ -88,6 +88,21 @@ func (f *Folder) Get(id string) (Session, bool) {
 	return *s, true
 }
 
+func (f *Folder) Stale(cutoff int64) []Session {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []Session
+	for _, s := range f.sess {
+		switch s.Status {
+		case StatusRunning, StatusWaiting, StatusIdle:
+			if s.UpdatedAt > 0 && s.UpdatedAt < cutoff {
+				out = append(out, *s)
+			}
+		}
+	}
+	return out
+}
+
 func (f *Folder) Apply(ev store.Event) (map[string]any, bool) {
 	id := ev.Session
 	if id == "" {
@@ -109,6 +124,13 @@ func (f *Folder) Apply(ev store.Event) (map[string]any, bool) {
 		f.sess[id] = s
 	}
 
+	b := parseBody(ev.Body)
+	if ev.Kind == KindSessionEnd && exists {
+		if before, ok := b["staleBefore"].(float64); ok && s.UpdatedAt >= int64(before) {
+			return nil, false
+		}
+	}
+
 	p := make(map[string]any, 8)
 	if !exists {
 		p["source"] = s.Source
@@ -118,7 +140,6 @@ func (f *Folder) Apply(ev store.Event) (map[string]any, bool) {
 		}
 	}
 
-	b := parseBody(ev.Body)
 	setField(p, "repo", &s.Repo, field(b, "repo"))
 	setField(p, "cwd", &s.Cwd, field(b, "cwd"))
 	setField(p, "branch", &s.Branch, field(b, "branch"))

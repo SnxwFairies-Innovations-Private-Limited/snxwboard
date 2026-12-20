@@ -133,10 +133,11 @@ func runUp() error {
 	)
 
 	srv = server.New(server.Options{
-		Store:   st,
-		Token:   cfg.Token,
-		Version: version,
-		Logger:  logger,
+		Store:      st,
+		Token:      cfg.Token,
+		Version:    version,
+		Logger:     logger,
+		StaleAfter: staleAfter(logger),
 		OnFlush: func(events []store.Event, sessions []fold.Session) {
 			bridge.Enqueue(events, sessions)
 		},
@@ -254,4 +255,20 @@ func runEmit(args []string) error {
 
 func httpClient() *http.Client {
 	return &http.Client{Timeout: 10 * time.Second}
+}
+
+func staleAfter(logger *slog.Logger) time.Duration {
+	v := os.Getenv("SNXW_STALE_AFTER")
+	if v == "" {
+		return 0
+	}
+	if v == "off" {
+		return -1
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		logger.Warn("ignoring SNXW_STALE_AFTER", "value", v)
+		return 0
+	}
+	return d
 }
