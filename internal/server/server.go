@@ -36,6 +36,7 @@ type Options struct {
 	Version        string
 	Logger         *slog.Logger
 	IngestCapacity int
+	StaleAfter     time.Duration
 	OnFlush        func(events []store.Event, sessions []fold.Session)
 }
 
@@ -47,6 +48,8 @@ type Server struct {
 	ingest  chan store.Event
 	folder  *fold.Folder
 	onFlush func(events []store.Event, sessions []fold.Session)
+
+	staleAfter time.Duration
 
 	startOnce       sync.Once
 	stopOnce        sync.Once
@@ -67,17 +70,21 @@ func New(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.StaleAfter == 0 {
+		opts.StaleAfter = defaultStaleAfter
+	}
 	return &Server{
-		st:      opts.Store,
-		token:   opts.Token,
-		version: opts.Version,
-		log:     opts.Logger,
-		ingest:  make(chan store.Event, opts.IngestCapacity),
-		folder:  fold.New(),
-		onFlush: opts.OnFlush,
-		closing: make(chan struct{}),
-		done:    make(chan struct{}),
-		subs:    make(map[*subscriber]struct{}),
+		staleAfter: opts.StaleAfter,
+		st:         opts.Store,
+		token:      opts.Token,
+		version:    opts.Version,
+		log:        opts.Logger,
+		ingest:     make(chan store.Event, opts.IngestCapacity),
+		folder:     fold.New(),
+		onFlush:    opts.OnFlush,
+		closing:    make(chan struct{}),
+		done:       make(chan struct{}),
+		subs:       make(map[*subscriber]struct{}),
 	}
 }
 
@@ -115,6 +122,10 @@ func (s *Server) Start() {
 		s.loadSessions()
 		s.wg.Add(1)
 		go s.writeLoop()
+		if s.staleAfter > 0 {
+			s.wg.Add(1)
+			go s.staleLoop()
+		}
 	})
 }
 

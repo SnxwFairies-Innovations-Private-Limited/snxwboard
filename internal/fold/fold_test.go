@@ -231,3 +231,45 @@ func TestSessionUpdatePreservesStatusAndTool(t *testing.T) {
 		t.Fatalf("status after idle update = %s, want idle", s.Status)
 	}
 }
+
+func TestStaleListsOnlyOpenSilentSessions(t *testing.T) {
+	f := New()
+	ev := func(id, kind string, ts int64) {
+		f.Apply(store.Event{Seq: ts, TS: ts, Source: "claude", Session: id, Kind: kind})
+	}
+	ev("old-running", KindToolStart, 100)
+	ev("old-waiting", KindAttention, 100)
+	ev("old-idle", KindTurnEnd, 100)
+	ev("old-done", KindSessionStart, 100)
+	ev("old-done", KindSessionEnd, 100)
+	ev("fresh", KindToolStart, 900)
+
+	got := map[string]bool{}
+	for _, s := range f.Stale(500) {
+		got[s.ID] = true
+	}
+	if len(got) != 3 || !got["old-running"] || !got["old-waiting"] || !got["old-idle"] {
+		t.Fatalf("stale = %v", got)
+	}
+}
+
+func TestStaleEndIgnoredAfterNewerActivity(t *testing.T) {
+	f := New()
+	f.Apply(store.Event{Seq: 1, TS: 100, Source: "claude", Session: "s1", Kind: KindToolStart})
+	f.Apply(store.Event{Seq: 2, TS: 600, Source: "claude", Session: "s1", Kind: KindToolStart})
+
+	end := store.Event{Seq: 3, TS: 700, Source: "claude", Session: "s1", Kind: KindSessionEnd,
+		Body: json.RawMessage(`{"reason":"stale","staleBefore":500}`)}
+	if _, changed := f.Apply(end); changed {
+		t.Fatal("stale end applied to a session with newer activity")
+	}
+	if s, _ := f.Get("s1"); s.Status != StatusRunning {
+		t.Fatalf("status = %s", s.Status)
+	}
+
+	end.Body = json.RawMessage(`{"reason":"stale","staleBefore":601}`)
+	p, changed := f.Apply(end)
+	if !changed || p["status"] != StatusDone {
+		t.Fatalf("patch = %v changed = %v", p, changed)
+	}
+}

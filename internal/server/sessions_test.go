@@ -379,3 +379,45 @@ func TestFoldUndoneWhenWriteFails(t *testing.T) {
 		t.Fatal("session from a failed batch kept in memory")
 	}
 }
+
+func TestSweepEndsSilentSessions(t *testing.T) {
+	s, st := newTestServer(t, 0)
+	post(s.Handler(), testToken, `[
+		{"source":"claude","session":"dead","kind":"tool.start","body":{"tool":"Bash"}},
+		{"source":"codex","session":"quiet","kind":"turn.end","body":{}}
+	]`)
+	waitForEvents(t, st, 2)
+
+	if n := s.sweepStale(time.Now()); n != 0 {
+		t.Fatalf("swept %d fresh sessions", n)
+	}
+	if n := s.sweepStale(time.Now().Add(7 * time.Hour)); n != 2 {
+		t.Fatalf("swept %d, want 2", n)
+	}
+	evs := waitForEvents(t, st, 4)
+	for _, ev := range evs[2:] {
+		if ev.Kind != "session.end" || !strings.Contains(string(ev.Body), `"reason":"stale"`) {
+			t.Fatalf("sweep event = %+v", ev)
+		}
+	}
+
+	var snap sessionsSnapshot
+	getJSON(t, s.Handler(), "/v1/sessions", &snap)
+	for _, got := range snap.Sessions {
+		if got.Status != "done" {
+			t.Fatalf("session %s status = %s, want done", got.ID, got.Status)
+		}
+	}
+	if n := s.sweepStale(time.Now().Add(8 * time.Hour)); n != 0 {
+		t.Fatalf("re-swept %d ended sessions", n)
+	}
+
+	post(s.Handler(), testToken, `{"source":"claude","session":"dead","kind":"prompt.submit","body":{}}`)
+	waitForEvents(t, st, 5)
+	getJSON(t, s.Handler(), "/v1/sessions", &snap)
+	for _, got := range snap.Sessions {
+		if got.ID == "dead" && got.Status != "running" {
+			t.Fatalf("revived session status = %s", got.Status)
+		}
+	}
+}
