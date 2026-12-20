@@ -1,0 +1,12 @@
+schema = 1
+id = "snxwboard"
+name = "snxwboard"
+version = "0.1.0"
+description = "Your coding agents beside your shell: who needs you, what failed, what is running, from the local snxw daemon."
+icon = "brain"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "agents"
+title = "Agents"
