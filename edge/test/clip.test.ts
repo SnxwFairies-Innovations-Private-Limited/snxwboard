@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { app } from "../src/index";
 import { fetchSafeHtml, isSafePublicHttpsUrl } from "../src/clip";
-import { call, closeSse, createTestContext, readSse, seedIdentity } from "./harness";
+import { call, closeSse, createTestContext, readSse, restoreFetch, seedIdentity, stubFetch } from "./harness";
 
 const PARAGRAPHS = [
   "Our crawler used to write one row at a time, and every write paid for its own round trip to the database. Now it sends five hundred rows in a single request, which cut the median ingest latency from ninety milliseconds to four.",
@@ -28,7 +28,7 @@ function redirect(location: string): Response {
 }
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  restoreFetch();
 });
 
 describe("clip URL safety", () => {
@@ -101,7 +101,7 @@ describe("POST /v1/notes/clip", () => {
   it("extracts an article, stores and audits the note, and broadcasts it", async () => {
     const { env, db } = createTestContext();
     const builder = await seedIdentity(db, "@builder", "builder");
-    vi.stubGlobal("fetch", vi.fn(async () => html(ARTICLE_HTML)));
+    stubFetch(vi.fn(async () => html(ARTICLE_HTML)));
 
     const stream = await call(app, env, "/v1/inbox/stream?handle=@builder", { token: builder.token });
     const res = await call(app, env, "/v1/notes/clip", {
@@ -139,7 +139,7 @@ describe("POST /v1/notes/clip", () => {
     const observer = await seedIdentity(db, "@observer", "observer");
     const builder = await seedIdentity(db, "@builder", "builder");
     const fetchMock = vi.fn(async () => html("<html><body></body></html>"));
-    vi.stubGlobal("fetch", fetchMock);
+    stubFetch(fetchMock);
     const body = { url: "https://example.com/" };
 
     const denied = await call(app, env, "/v1/notes/clip", { method: "POST", token: observer.token, body });
@@ -157,7 +157,7 @@ describe("POST /v1/notes/clip", () => {
   it("serves clip_url over MCP and surfaces unsafe URLs", async () => {
     const { env, db } = createTestContext();
     const builder = await seedIdentity(db, "@builder", "builder");
-    vi.stubGlobal("fetch", vi.fn(async () => html(ARTICLE_HTML)));
+    stubFetch(vi.fn(async () => html(ARTICLE_HTML)));
     const rpc = (url: string) =>
       call(app, env, "/mcp", {
         method: "POST",

@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { app } from "../src/index";
 import { signSandboxBody } from "../src/sandbox";
-import { call, createTestContext, seedIdentity } from "./harness";
+import { call, createTestContext, restoreFetch, seedIdentity, stubFetch } from "./harness";
 
 const SANDBOX_SECRET = "test-sandbox-dispatch-secret-0123456789";
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  restoreFetch();
 });
 
 describe("sandbox dispatch and callbacks", () => {
@@ -84,20 +84,17 @@ describe("sandbox dispatch and callbacks", () => {
     const owner = await seedIdentity(db, "@owner", "owner");
 
     const captured: Array<{ url: string; headers: Headers; body: string }> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        captured.push({
-          url: String(input),
-          headers: new Headers(init?.headers),
-          body: String(init?.body ?? ""),
-        });
-        return new Response(JSON.stringify({ ok: true, sandbox_id: "sbx_test_1" }), {
-          status: 202,
-          headers: { "content-type": "application/json" },
-        });
-      }),
-    );
+    stubFetch(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured.push({
+        url: String(input),
+        headers: new Headers(init?.headers),
+        body: String(init?.body ?? ""),
+      });
+      return new Response(JSON.stringify({ ok: true, sandbox_id: "sbx_test_1" }), {
+        status: 202,
+        headers: { "content-type": "application/json" },
+      });
+    }));
 
     const cardRes = await call(app, env, "/v1/cards", {
       method: "POST",
@@ -211,10 +208,7 @@ describe("sandbox dispatch and callbacks", () => {
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
     const owner = await seedIdentity(db, "@owner", "owner");
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify({ ok: true, sandbox_id: "sbx_mcp" }), { status: 202 })),
-    );
+    stubFetch(vi.fn(async () => new Response(JSON.stringify({ ok: true, sandbox_id: "sbx_mcp" }), { status: 202 })));
 
     const cardRes = await call(app, env, "/v1/cards", {
       method: "POST",

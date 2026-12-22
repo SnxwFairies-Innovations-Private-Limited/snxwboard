@@ -183,3 +183,13 @@ export async function closeSse(reader: ReadableStreamDefaultReader<Uint8Array>):
   } catch {
   }
 }
+
+const originalFetch = globalThis.fetch;
+
+export function stubFetch(implementation: unknown): void {
+  globalThis.fetch = implementation as typeof fetch;
+}
+
+export function restoreFetch(): void {
+  globalThis.fetch = originalFetch;
+}
