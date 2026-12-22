@@ -15,6 +15,9 @@
     { "pattern": "api.snxwboard.app", "custom_domain": true },
     { "pattern": "mcp.snxwboard.app", "custom_domain": true }
   ],
+  "vars": {
+    "SANDBOX_CALLBACK_URL": "https://api.snxwboard.app/v1/sandbox/callback"
+  },
   "d1_databases": [
     {
       "binding": "DB",

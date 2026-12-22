@@ -3,12 +3,14 @@ import {
   MAX_DISK_MB,
   MAX_MEMORY_MIB,
   MAX_VCPU,
+  buildRunnerScript,
   clampDurationSec,
   clampInstance,
   executeSandboxRun,
   handleSandboxAlarm,
   postCallback,
   stopSandbox,
+  truncateUtf8,
   signSandboxBody,
   verifySandboxSignature,
   type ContainerHandle,
@@ -194,5 +196,18 @@ describe("sandbox core", () => {
     const rejected = vi.fn(async () => new Response("{}", { status: 401 }));
     await postCallback("secret-123", running, rejected as unknown as typeof fetch, [0, 0, 0]);
     expect(rejected).toHaveBeenCalledTimes(1);
+  });
+
+  it("cuts text by bytes without splitting a character", () => {
+    expect(truncateUtf8("abc", 3)).toBe("abc");
+    expect(truncateUtf8("ab\u{1F600}", 5)).toBe("ab");
+    expect(new TextEncoder().encode(truncateUtf8("\u6f22".repeat(16_000), 15_000)).byteLength).toBe(15_000);
+  });
+
+  it("limits the runner to GitHub over https", () => {
+    const script = buildRunnerScript();
+    expect(script).toContain("GIT_ALLOW_PROTOCOL=https");
+    expect(script).toContain('*://*) echo "invalid repo format" >&2; exit 2 ;;');
+    expect(script).not.toContain('REPO_URL="$RUN_REPO"');
   });
 });

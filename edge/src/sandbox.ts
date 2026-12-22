@@ -33,7 +33,6 @@ import { isSafePublicHttpsUrl, truncateUtf8 } from "./clip";
 const MAX_CALLBACK_BYTES = 256 * 1024;
 const MAX_DIFF_BYTES = 32 * 1024;
 const MAX_SKEW_SECONDS = 300;
-const DEFAULT_CALLBACK_URL = "https://api.snxwboard.app/v1/sandbox/callback";
 const encoder = new TextEncoder();
 
 export interface SandboxTierSpec {
@@ -133,22 +132,20 @@ function resolveAgent(raw: unknown): string {
   return value;
 }
 
-function resolveCallbackUrl(origin?: string): string {
-  if (!origin) return DEFAULT_CALLBACK_URL;
-  const url = new URL("/v1/sandbox/callback", origin);
-  if (url.hostname !== "localhost" && url.hostname !== "127.0.0.1") url.protocol = "https:";
-  return url.toString();
+function resolveCallbackUrl(raw: string | undefined): string | null {
+  const url = isSafePublicHttpsUrl(raw?.trim() ?? "");
+  return url ? url.toString() : null;
 }
 
 function resolveRepo(raw: unknown): string | null {
   if (raw === undefined || raw === null || raw === "") return null;
   const value = typeof raw === "string" ? raw.trim() : "";
-  if (value.length <= 300) {
-    if (/^[A-Za-z0-9_][A-Za-z0-9._-]*\/[A-Za-z0-9_.][A-Za-z0-9._-]*$/.test(value)) return value;
-    const url = isSafePublicHttpsUrl(value);
-    if (url) return url.toString();
+  const match =
+    /^(?:https:\/\/github\.com\/)?([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/.exec(value);
+  if (!match || /\/\.{1,2}$/.test(match[1]!)) {
+    throw new SandboxError(400, "invalid_repo", "repo must be a public GitHub repository as owner/name");
   }
-  throw new SandboxError(400, "invalid_repo", "repo must be owner/name or a public https:// URL without credentials");
+  return match[1]!;
 }
 
 function resolveBranch(raw: unknown): string | null {
@@ -168,7 +165,29 @@ export interface DispatchCardInput {
   prompt?: unknown;
   max_duration_sec?: unknown;
   override_wip?: unknown;
-  callback_origin?: string;
+}
+
+async function requestSandboxStop(
+  dispatchUrl: string,
+  secret: string,
+  runId: string,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  const body = JSON.stringify({ run_id: runId });
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = await signSandboxBody(secret, ts, body);
+  try {
+    await fetchImpl(`${dispatchUrl}/runs/${encodeURIComponent(runId)}/stop`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-sandbox-timestamp": ts,
+        "x-sandbox-signature": `sha256=${sig}`,
+      },
+      body,
+    });
+  } catch {
+  }
 }
 
 export async function dispatchCardSandbox(
@@ -183,11 +202,12 @@ export async function dispatchCardSandbox(
   }
   const dispatchUrl = env.SANDBOX_DISPATCH_URL?.trim().replace(/\/+$/, "") ?? "";
   const dispatchSecret = env.SANDBOX_DISPATCH_SECRET?.trim() ?? "";
-  if (!dispatchUrl || !dispatchSecret) {
+  const callbackUrl = resolveCallbackUrl(env.SANDBOX_CALLBACK_URL);
+  if (!dispatchUrl || !dispatchSecret || !callbackUrl) {
     throw new SandboxError(
       501,
       "sandbox_not_configured",
-      "Cloud sandbox dispatch is not configured (set SANDBOX_DISPATCH_URL and SANDBOX_DISPATCH_SECRET)",
+      "Cloud sandbox dispatch is not configured (set SANDBOX_DISPATCH_URL, SANDBOX_DISPATCH_SECRET and SANDBOX_CALLBACK_URL)",
     );
   }
 
@@ -234,7 +254,6 @@ export async function dispatchCardSandbox(
   const repo = resolveRepo(input.repo);
   const branch = resolveBranch(input.branch);
   const prompt = optionalString(input.prompt, 16_000) ?? card.description ?? card.title;
-  const callbackUrl = resolveCallbackUrl(input.callback_origin);
 
   const runId = newId("run");
   const dispatchPayload = JSON.stringify({
@@ -354,6 +373,7 @@ export async function dispatchCardSandbox(
   const updatedCard = (results[0]?.results?.[0] ?? null) as CardRow | null;
   const createdRun = (results[1]?.results?.[0] ?? null) as SandboxRunRow | null;
   if (!updatedCard || !createdRun) {
+    await requestSandboxStop(dispatchUrl, dispatchSecret, runId, fetchImpl);
     throw new SandboxError(409, "version_conflict", "Card changed while dispatching sandbox");
   }
 
@@ -410,21 +430,7 @@ export async function stopSandboxRun(
   const dispatchUrl = env.SANDBOX_DISPATCH_URL?.trim().replace(/\/+$/, "") ?? "";
   const dispatchSecret = env.SANDBOX_DISPATCH_SECRET?.trim() ?? "";
   if (dispatchUrl && dispatchSecret) {
-    const body = JSON.stringify({ run_id: runId });
-    const ts = String(Math.floor(Date.now() / 1000));
-    const sig = await signSandboxBody(dispatchSecret, ts, body);
-    try {
-      await fetchImpl(`${dispatchUrl}/runs/${encodeURIComponent(runId)}/stop`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-sandbox-timestamp": ts,
-          "x-sandbox-signature": `sha256=${sig}`,
-        },
-        body,
-      });
-    } catch {
-    }
+    await requestSandboxStop(dispatchUrl, dispatchSecret, runId, fetchImpl);
   }
 
   const now = nowIso();
@@ -472,11 +478,12 @@ export async function handleDispatchCard(c: Context<AppEnv>): Promise<Response> 
   const parsed = await readJsonObject(c);
   if (!parsed.ok) return parsed.response;
   try {
-    const origin = new URL(c.req.url).origin;
-    const result = await dispatchCardSandbox(c.env, c.get("identity"), c.req.param("id") ?? "", {
-      ...parsed.value,
-      callback_origin: origin,
-    });
+    const result = await dispatchCardSandbox(
+      c.env,
+      c.get("identity"),
+      c.req.param("id") ?? "",
+      parsed.value,
+    );
     return c.json(result, 201);
   } catch (err) {
     if (err instanceof SandboxError) {

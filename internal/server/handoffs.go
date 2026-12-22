@@ -55,12 +55,12 @@ func redactText(s string) string {
 	}
 	encoded, err := json.Marshal(s)
 	if err != nil {
-		return s
+		return "[redacted]"
 	}
 	redacted := redact.Redact(encoded)
 	var out string
 	if err := json.Unmarshal(redacted, &out); err != nil {
-		return s
+		return "[redacted]"
 	}
 	return out
 }

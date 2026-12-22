@@ -8,9 +8,18 @@ export const MIN_DURATION_SEC = 60;
 export const MAX_DURATION_SEC = 1800;
 export const MAX_DIFF_BYTES = 32 * 1024;
 export const MAX_SKEW_SECONDS = 300;
+const MAX_PROMPT_BYTES = 15_000;
 const CALLBACK_RETRY_DELAYS_MS = [1_000, 4_000, 10_000];
 
 const encoder = new TextEncoder();
+
+export function truncateUtf8(value: string, maxBytes: number): string {
+  const bytes = encoder.encode(value);
+  if (bytes.byteLength <= maxBytes) return value;
+  let end = maxBytes;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return new TextDecoder().decode(bytes.subarray(0, end));
+}
 
 export interface InstanceSpec {
   vcpu: number;
@@ -152,11 +161,11 @@ export async function verifySandboxSignature(
 export function buildRunnerScript(): string {
   return [
     "set -euo pipefail",
-    "export GIT_TERMINAL_PROMPT=0",
+    "export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https",
     "echo \"snxwboard-sandbox start agent=${RUN_AGENT} tier=${RUN_TIER}\"",
     "if [ -n \"${RUN_REPO:-}\" ]; then",
     "  case \"$RUN_REPO\" in",
-    "    https://*) REPO_URL=\"$RUN_REPO\" ;;",
+    "    *://*) echo \"invalid repo format\" >&2; exit 2 ;;",
     "    */*) REPO_URL=\"https://github.com/${RUN_REPO}.git\" ;;",
     "    *) echo \"invalid repo format\" >&2; exit 2 ;;",
     "  esac",
@@ -254,8 +263,8 @@ export async function executeSandboxRun(
         RUN_TIER: dispatch.tier,
         RUN_REPO: dispatch.repo ?? "",
         RUN_BRANCH: dispatch.branch ?? "",
-        RUN_TITLE: dispatch.title.slice(0, 300),
-        RUN_PROMPT: dispatch.prompt.slice(0, 16_000),
+        RUN_TITLE: truncateUtf8(dispatch.title, 1_000),
+        RUN_PROMPT: truncateUtf8(dispatch.prompt, MAX_PROMPT_BYTES),
       },
     });
     const out = await proc.output();
@@ -270,8 +279,8 @@ export async function executeSandboxRun(
     const finalState: RunState = {
       ...state,
       status: out.exitCode === 0 ? "completed" : "failed",
-      summary: summaryRaw.trim().slice(0, 4000) || `Exited with code ${out.exitCode}`,
-      diff_excerpt: diffRaw.trim().slice(0, MAX_DIFF_BYTES) || undefined,
+      summary: truncateUtf8(summaryRaw.trim(), 4000) || `Exited with code ${out.exitCode}`,
+      diff_excerpt: truncateUtf8(diffRaw.trim(), MAX_DIFF_BYTES) || undefined,
       exit_code: out.exitCode,
       finished_at: new Date().toISOString(),
     };

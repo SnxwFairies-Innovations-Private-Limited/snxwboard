@@ -192,7 +192,11 @@ bunx wrangler secret put SANDBOX_DISPATCH_SECRET
 bunx wrangler secret put SANDBOX_DISPATCH_URL
 ```
 
-Until both values are set on `edge/`, dispatch answers `501 sandbox_not_configured`.
+`SANDBOX_CALLBACK_URL` in [`edge/wrangler.jsonc`](edge/wrangler.jsonc) is where the runner reports back. If you host your
+own edge, change it to `https://<your-edge-host>/v1/sandbox/callback`. Until all three values are set on `edge/`,
+dispatch answers `501 sandbox_not_configured`.
+
+`repo` must be a public GitHub repository, as `owner/name` or its `https://github.com/` address.
 
 ## How it works
 
