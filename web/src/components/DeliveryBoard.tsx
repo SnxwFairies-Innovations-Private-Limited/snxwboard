@@ -3,13 +3,16 @@ import { GitBranch, Link2, MessageSquare, Plus, Send } from 'lucide-react';
 import { isStreamDisconnected } from '../lib/api';
 import { getComposerSuggestions, KNOWN_HANDLES, parseQuickCapture } from '../lib/quickCapture';
 import { SafeText } from './SafeText';
+import { SandboxPanel } from './SandboxPanel';
 import type {
   AppStreamStatus,
   BoardColumnStatus,
   Card,
   CreateCardPayload,
   CreateMessagePayload,
+  DispatchSandboxPayload,
   EdgeCardStatus,
+  SandboxRun,
   ThreadMessage,
 } from '../lib/types';
 
@@ -21,6 +24,9 @@ export interface DeliveryBoardProps {
   onCreateCard: (payload: CreateCardPayload) => Promise<void>;
   onPostMessage: (payload: CreateMessagePayload) => Promise<void>;
   streamStatus?: AppStreamStatus;
+  runs?: SandboxRun[];
+  onDispatchCard?: (cardId: string, payload: DispatchSandboxPayload) => Promise<void>;
+  onStopRun?: (runId: string) => Promise<void>;
 }
 
 const COLUMNS: {
@@ -43,6 +49,9 @@ export function DeliveryBoard({
   onCreateCard,
   onPostMessage,
   streamStatus,
+  runs = [],
+  onDispatchCard,
+  onStopRun,
 }: DeliveryBoardProps) {
   const [selectedCardId, setSelectedCardId] = useState<string>(cards[0]?.id ?? '');
   const [composerText, setComposerText] = useState('');
@@ -277,6 +286,16 @@ export function DeliveryBoard({
             </span>
           )}
         </div>
+
+        {activeCard && (
+          <SandboxPanel
+            key={activeCard.id}
+            card={activeCard}
+            runs={runs}
+            onDispatchCard={onDispatchCard}
+            onStopRun={onStopRun}
+          />
+        )}
 
         <div className="max-h-72 space-y-3 overflow-y-auto p-5">
           {threadMessages.length === 0 ? (

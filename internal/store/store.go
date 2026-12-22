@@ -38,6 +38,30 @@ CREATE TABLE IF NOT EXISTS sessions (
 	data        BLOB    NOT NULL,
 	updated_seq INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS handoffs (
+	id               TEXT    PRIMARY KEY,
+	repo             TEXT    NOT NULL,
+	branch           TEXT    NOT NULL DEFAULT '',
+	title            TEXT    NOT NULL,
+	status           TEXT    NOT NULL DEFAULT 'open' CHECK(status IN ('open','claimed','done')),
+	from_agent       TEXT    NOT NULL DEFAULT '',
+	from_session     TEXT    NOT NULL DEFAULT '',
+	to_agent         TEXT    NOT NULL DEFAULT '',
+	lease_agent      TEXT    NOT NULL DEFAULT '',
+	lease_expires_at INTEGER NOT NULL DEFAULT 0,
+	version          INTEGER NOT NULL DEFAULT 1,
+	git_head         TEXT    NOT NULL DEFAULT '',
+	summary          TEXT    NOT NULL DEFAULT '',
+	remaining        TEXT    NOT NULL DEFAULT '',
+	rejected         TEXT    NOT NULL DEFAULT '',
+	verification     TEXT    NOT NULL DEFAULT '',
+	files_json       TEXT    NOT NULL DEFAULT '[]',
+	markdown_path    TEXT    NOT NULL DEFAULT '',
+	created_at       INTEGER NOT NULL,
+	updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS handoffs_status ON handoffs(status, updated_at);
+CREATE INDEX IF NOT EXISTS handoffs_repo ON handoffs(repo, status, updated_at);
 `
 
 type SessionRow struct {

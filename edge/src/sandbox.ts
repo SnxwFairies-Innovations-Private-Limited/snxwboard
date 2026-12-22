@@ -1,0 +1,649 @@
+import type { D1Database } from "@cloudflare/workers-types";
+import type { Context } from "hono";
+import type {
+  AppEnv,
+  CardRow,
+  CardStatus,
+  Env,
+  Identity,
+  SandboxRunRow,
+  SandboxRunStatus,
+  SandboxTier,
+} from "./types";
+import { isPrivileged } from "./auth";
+import {
+  auditStmt,
+  broadcast,
+  getOpenBlockersForCard,
+  getWipCapState,
+} from "./core";
+import {
+  PayloadTooLargeError,
+  isRecord,
+  jsonError,
+  newId,
+  nowIso,
+  optionalString,
+  parsePositiveInt,
+  readCappedBody,
+  readJsonObject,
+} from "./http";
+import { hexToBytes } from "./ops";
+
+const MAX_CALLBACK_BYTES = 256 * 1024;
+const MAX_DIFF_BYTES = 32 * 1024;
+const MAX_SKEW_SECONDS = 300;
+const encoder = new TextEncoder();
+
+export interface SandboxTierSpec {
+  vcpu: number;
+  memory_mib: number;
+  disk_mb: number;
+  default_max_duration_sec: number;
+}
+
+export const SANDBOX_TIERS: Record<SandboxTier, SandboxTierSpec> = {
+  lite: { vcpu: 1, memory_mib: 2048, disk_mb: 8000, default_max_duration_sec: 600 },
+  standard: { vcpu: 4, memory_mib: 8192, disk_mb: 20000, default_max_duration_sec: 900 },
+  heavy: { vcpu: 8, memory_mib: 24576, disk_mb: 40000, default_max_duration_sec: 1200 },
+};
+
+const ALLOWED_AGENTS = new Set(["opencode", "claude", "codex", "custom"]);
+const TERMINAL_STATUSES = new Set<SandboxRunStatus>(["completed", "failed", "stopped", "timed_out"]);
+
+export class SandboxError extends Error {
+  constructor(
+    readonly status: 400 | 403 | 404 | 409 | 429 | 501 | 502,
+    readonly code: string,
+    message: string,
+    readonly detail?: unknown,
+  ) {
+    super(message);
+    this.name = "SandboxError";
+  }
+}
+
+export async function signSandboxBody(
+  secret: string,
+  timestamp: string,
+  body: string,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(`${timestamp}.${body}`));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function verifySandboxSignature(
+  secret: string,
+  timestamp: string | undefined,
+  signatureHeader: string | undefined,
+  rawBody: Uint8Array<ArrayBuffer>,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  if (!secret || !timestamp || !signatureHeader) return false;
+  if (!/^\d{1,12}$/.test(timestamp)) return false;
+  const parsedTs = Number(timestamp);
+  if (!Number.isFinite(parsedTs) || Math.abs(nowSec - parsedTs) > MAX_SKEW_SECONDS) return false;
+  const match = /^sha256=([0-9a-fA-F]{64})$/.exec(signatureHeader.trim());
+  if (!match) return false;
+  const provided = hexToBytes(match[1]);
+  if (!provided) return false;
+  const prefix = encoder.encode(`${timestamp}.`);
+  const payload = new Uint8Array(prefix.byteLength + rawBody.byteLength);
+  payload.set(prefix, 0);
+  payload.set(rawBody, prefix.byteLength);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  return crypto.subtle.verify("HMAC", key, provided, payload);
+}
+
+function clampDuration(raw: unknown, fallback: number): number {
+  const n = typeof raw === "number" ? Math.round(raw) : fallback;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(60, Math.min(1800, n));
+}
+
+function resolveTier(raw: unknown): SandboxTier {
+  if (raw === "lite" || raw === "standard" || raw === "heavy") return raw;
+  if (raw === undefined || raw === null || raw === "") return "standard";
+  throw new SandboxError(400, "invalid_tier", "tier must be lite, standard, or heavy");
+}
+
+function resolveAgent(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === "") return "opencode";
+  if (typeof raw !== "string") {
+    throw new SandboxError(400, "invalid_agent", "agent must be opencode, claude, codex, or custom");
+  }
+  const value = raw.trim().toLowerCase();
+  if (!ALLOWED_AGENTS.has(value)) {
+    throw new SandboxError(400, "invalid_agent", "agent must be opencode, claude, codex, or custom");
+  }
+  return value;
+}
+
+function resolveSafeCallbackUrl(raw: unknown, fallbackOrigin?: string): string | null {
+  const candidate =
+    typeof raw === "string" && raw.trim()
+      ? raw.trim()
+      : fallbackOrigin
+        ? `${fallbackOrigin.replace(/\/+$/, "")}/v1/sandbox/callback`
+        : "https://api.snxwboard.app/v1/sandbox/callback";
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+export interface DispatchCardInput {
+  tier?: unknown;
+  agent?: unknown;
+  repo?: unknown;
+  branch?: unknown;
+  prompt?: unknown;
+  max_duration_sec?: unknown;
+  override_wip?: unknown;
+  callback_url?: unknown;
+  callback_origin?: string;
+}
+
+export async function dispatchCardSandbox(
+  env: Env,
+  identity: Identity,
+  cardId: string,
+  input: DispatchCardInput,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ run: SandboxRunRow; card: CardRow & { blocked_by: string[] } }> {
+  if (!isPrivileged(identity)) {
+    throw new SandboxError(403, "forbidden", "Only owner or admin may dispatch a sandbox run");
+  }
+  const dispatchUrl = env.SANDBOX_DISPATCH_URL?.trim().replace(/\/+$/, "") ?? "";
+  const dispatchSecret = env.SANDBOX_DISPATCH_SECRET?.trim() ?? "";
+  if (!dispatchUrl || !dispatchSecret) {
+    throw new SandboxError(
+      501,
+      "sandbox_not_configured",
+      "Cloud sandbox dispatch is not configured (set SANDBOX_DISPATCH_URL and SANDBOX_DISPATCH_SECRET)",
+    );
+  }
+
+  const card = await env.DB.prepare("SELECT * FROM cards WHERE id = ?")
+    .bind(cardId)
+    .first<CardRow>();
+  if (!card) {
+    throw new SandboxError(404, "not_found", "Card not found");
+  }
+  if (card.status === "running" || card.status === "done") {
+    throw new SandboxError(
+      409,
+      "invalid_status",
+      `Card cannot be dispatched from status "${card.status}"`,
+    );
+  }
+
+  const blockers = await getOpenBlockersForCard(env.DB, cardId);
+  if (blockers.length > 0) {
+    throw new SandboxError(
+      409,
+      "blocked_by_dependencies",
+      "Card is blocked by unfinished dependencies",
+      { blockers },
+    );
+  }
+
+  if (input.override_wip !== true) {
+    const wipCap = await getWipCapState(env);
+    if (wipCap.paused) {
+      throw new SandboxError(
+        429,
+        "wip_cap_reached",
+        "Human review queue is at WIP cap; clear Needs You items or set override_wip=true",
+        wipCap,
+      );
+    }
+  }
+
+  const tier = resolveTier(input.tier);
+  const spec = SANDBOX_TIERS[tier];
+  const agent = resolveAgent(input.agent);
+  const maxDurationSec = clampDuration(input.max_duration_sec, spec.default_max_duration_sec);
+  const repo = optionalString(input.repo, 300);
+  const branch = optionalString(input.branch, 200);
+  const prompt = optionalString(input.prompt, 16_000) ?? card.description ?? card.title;
+  const callbackUrl = resolveSafeCallbackUrl(input.callback_url, input.callback_origin);
+  if (!callbackUrl) {
+    throw new SandboxError(400, "invalid_callback_url", "callback_url must be a valid HTTP(S) URL");
+  }
+
+  const runId = newId("run");
+  const dispatchPayload = JSON.stringify({
+    run_id: runId,
+    card_id: card.id,
+    title: card.title,
+    description: card.description ?? "",
+    prompt,
+    repo,
+    branch,
+    agent,
+    tier,
+    instance: {
+      vcpu: spec.vcpu,
+      memoryMib: spec.memory_mib,
+      diskMb: spec.disk_mb,
+    },
+    max_duration_sec: maxDurationSec,
+    callback_url: callbackUrl,
+  });
+
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = await signSandboxBody(dispatchSecret, ts, dispatchPayload);
+  let upstream: Response;
+  try {
+    upstream = await fetchImpl(`${dispatchUrl}/dispatch`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-sandbox-timestamp": ts,
+        "x-sandbox-signature": `sha256=${sig}`,
+      },
+      body: dispatchPayload,
+    });
+  } catch (err) {
+    throw new SandboxError(
+      502,
+      "sandbox_dispatch_failed",
+      `Failed to reach sandbox runner: ${err instanceof Error ? err.message : "network error"}`,
+    );
+  }
+  if (!upstream.ok) {
+    const errText = await upstream.text().catch(() => "");
+    throw new SandboxError(
+      502,
+      "sandbox_dispatch_failed",
+      `Sandbox runner returned HTTP ${upstream.status}: ${errText.slice(0, 300)}`,
+    );
+  }
+
+  let sandboxId = runId;
+  try {
+    const json = (await upstream.json()) as { sandbox_id?: unknown };
+    if (typeof json.sandbox_id === "string" && json.sandbox_id.trim()) {
+      sandboxId = json.sandbox_id.trim().slice(0, 200);
+    }
+  } catch {
+  }
+
+  const now = nowIso();
+  const leaseAgent = `@sandbox-${agent}`;
+  const leaseExpiresAt = new Date(Date.now() + maxDurationSec * 1000).toISOString();
+  const revision = newId("rev");
+  const nextVersion = card.version + 1;
+
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE cards
+          SET status = 'running', lease_agent = ?, lease_expires_at = ?,
+              revision_token = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND version = ?
+        RETURNING *`,
+    ).bind(leaseAgent, leaseExpiresAt, revision, now, card.id, card.version),
+    env.DB.prepare(
+      `INSERT INTO sandbox_runs
+         (id, card_id, actor, agent, repo, branch, tier, vcpu, memory_mib, disk_mb,
+          max_duration_sec, status, sandbox_id, prompt, started_at, updated_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)
+       RETURNING *`,
+    ).bind(
+      runId,
+      card.id,
+      identity.handle,
+      agent,
+      repo,
+      branch,
+      tier,
+      spec.vcpu,
+      spec.memory_mib,
+      spec.disk_mb,
+      maxDurationSec,
+      sandboxId,
+      prompt,
+      now,
+      now,
+      card.id,
+      revision,
+      nextVersion,
+    ),
+    env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'sandbox.dispatch', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)`,
+    ).bind(
+      newId("aud"),
+      identity.handle,
+      card.id,
+      JSON.stringify({ run_id: runId, tier, agent, max_duration_sec: maxDurationSec }),
+      now,
+      card.id,
+      revision,
+      nextVersion,
+    ),
+  ]);
+
+  const updatedCard = (results[0]?.results?.[0] ?? null) as CardRow | null;
+  const createdRun = (results[1]?.results?.[0] ?? null) as SandboxRunRow | null;
+  if (!updatedCard || !createdRun) {
+    throw new SandboxError(409, "version_conflict", "Card changed while dispatching sandbox");
+  }
+
+  const cardWithDeps = { ...updatedCard, blocked_by: blockers };
+  await broadcast(env, "card", cardWithDeps);
+  await broadcast(env, "sandbox_run", createdRun);
+  return { run: createdRun, card: cardWithDeps };
+}
+
+export async function listSandboxRuns(
+  db: D1Database,
+  opts: { card_id?: string; status?: string; limit?: number } = {},
+): Promise<SandboxRunRow[]> {
+  const limit = parsePositiveInt(opts.limit, 50, 1, 200);
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+  if (opts.card_id) {
+    clauses.push("card_id = ?");
+    binds.push(opts.card_id);
+  }
+  if (opts.status) {
+    clauses.push("status = ?");
+    binds.push(opts.status);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = await db
+    .prepare(`SELECT * FROM sandbox_runs ${where} ORDER BY started_at DESC LIMIT ?`)
+    .bind(...binds, limit)
+    .all<SandboxRunRow>();
+  return rows.results ?? [];
+}
+
+export async function getSandboxRun(db: D1Database, runId: string): Promise<SandboxRunRow | null> {
+  return db.prepare("SELECT * FROM sandbox_runs WHERE id = ?").bind(runId).first<SandboxRunRow>();
+}
+
+export async function stopSandboxRun(
+  env: Env,
+  identity: Identity,
+  runId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ run: SandboxRunRow; card: (CardRow & { blocked_by: string[] }) | null }> {
+  if (!isPrivileged(identity)) {
+    throw new SandboxError(403, "forbidden", "Only owner or admin may stop a sandbox run");
+  }
+  const run = await getSandboxRun(env.DB, runId);
+  if (!run) {
+    throw new SandboxError(404, "not_found", "Sandbox run not found");
+  }
+  if (TERMINAL_STATUSES.has(run.status)) {
+    return { run, card: null };
+  }
+
+  const dispatchUrl = env.SANDBOX_DISPATCH_URL?.trim().replace(/\/+$/, "") ?? "";
+  const dispatchSecret = env.SANDBOX_DISPATCH_SECRET?.trim() ?? "";
+  if (dispatchUrl && dispatchSecret) {
+    const body = JSON.stringify({ run_id: runId });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await signSandboxBody(dispatchSecret, ts, body);
+    try {
+      await fetchImpl(`${dispatchUrl}/runs/${encodeURIComponent(runId)}/stop`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-sandbox-timestamp": ts,
+          "x-sandbox-signature": `sha256=${sig}`,
+        },
+        body,
+      });
+    } catch {
+    }
+  }
+
+  const now = nowIso();
+  const leaseAgent = `@sandbox-${run.agent}`;
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE sandbox_runs
+          SET status = 'stopped', finished_at = COALESCE(finished_at, ?), updated_at = ?
+        WHERE id = ?
+        RETURNING *`,
+    ).bind(now, now, runId),
+    env.DB.prepare(
+      `UPDATE cards
+          SET status = 'ready', lease_agent = NULL, lease_expires_at = NULL,
+              revision_token = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND status = 'running' AND lease_agent = ?
+        RETURNING *`,
+    ).bind(newId("rev"), now, run.card_id, leaseAgent),
+    auditStmt(env.DB, {
+      actor: identity.handle,
+      action: "sandbox.stop",
+      subject: run.card_id,
+      detail: { run_id: runId },
+    }),
+  ]);
+
+  const updatedRun = (results[0]?.results?.[0] ?? run) as SandboxRunRow;
+  const updatedCardRaw = (results[1]?.results?.[0] ?? null) as CardRow | null;
+  let cardWithDeps: (CardRow & { blocked_by: string[] }) | null = null;
+  if (updatedCardRaw) {
+    cardWithDeps = {
+      ...updatedCardRaw,
+      blocked_by: await getOpenBlockersForCard(env.DB, updatedCardRaw.id),
+    };
+    await broadcast(env, "card", cardWithDeps);
+  }
+  await broadcast(env, "sandbox_run", updatedRun);
+  return { run: updatedRun, card: cardWithDeps };
+}
+
+export async function handleDispatchCard(c: Context<AppEnv>): Promise<Response> {
+  const parsed = await readJsonObject(c);
+  if (!parsed.ok) return parsed.response;
+  try {
+    const origin = new URL(c.req.url).origin;
+    const result = await dispatchCardSandbox(c.env, c.get("identity"), c.req.param("id") ?? "", {
+      ...parsed.value,
+      callback_origin: origin,
+    });
+    return c.json(result, 201);
+  } catch (err) {
+    if (err instanceof SandboxError) {
+      return c.json(
+        {
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.detail === undefined ? {} : { detail: err.detail }),
+          },
+        },
+        err.status,
+      );
+    }
+    throw err;
+  }
+}
+
+export async function handleListRuns(c: Context<AppEnv>): Promise<Response> {
+  const runs = await listSandboxRuns(c.env.DB, {
+    card_id: c.req.query("card_id") || undefined,
+    status: c.req.query("status") || undefined,
+    limit: c.req.query("limit") ? Number(c.req.query("limit")) : undefined,
+  });
+  return c.json({ runs });
+}
+
+export async function handleGetRun(c: Context<AppEnv>): Promise<Response> {
+  const run = await getSandboxRun(c.env.DB, c.req.param("id") ?? "");
+  if (!run) return jsonError(c, 404, "not_found", "Sandbox run not found");
+  return c.json({ run });
+}
+
+export async function handleStopRun(c: Context<AppEnv>): Promise<Response> {
+  try {
+    const result = await stopSandboxRun(c.env, c.get("identity"), c.req.param("id") ?? "");
+    return c.json(result);
+  } catch (err) {
+    if (err instanceof SandboxError) {
+      return jsonError(c, err.status, err.code, err.message);
+    }
+    throw err;
+  }
+}
+
+function nextCardStatusForRun(runStatus: SandboxRunStatus): CardStatus {
+  switch (runStatus) {
+    case "completed":
+      return "review";
+    case "stopped":
+      return "ready";
+    default:
+      return "blocked";
+  }
+}
+
+export async function handleSandboxCallback(c: Context<AppEnv>): Promise<Response> {
+  const secret = c.env.SANDBOX_DISPATCH_SECRET?.trim() ?? "";
+  if (!secret) {
+    return jsonError(c, 501, "sandbox_not_configured", "SANDBOX_DISPATCH_SECRET is not configured");
+  }
+
+  let raw: Uint8Array<ArrayBuffer>;
+  try {
+    raw = await readCappedBody(c.req.raw, MAX_CALLBACK_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return jsonError(c, 413, "payload_too_large", "Callback payload too large");
+    }
+    return jsonError(c, 400, "bad_body", "Could not read callback body");
+  }
+
+  const ok = await verifySandboxSignature(
+    secret,
+    c.req.header("x-sandbox-timestamp"),
+    c.req.header("x-sandbox-signature"),
+    raw,
+  );
+  if (!ok) {
+    return jsonError(c, 401, "invalid_signature", "Invalid sandbox callback signature");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return jsonError(c, 400, "invalid_json", "Body is not valid JSON");
+  }
+  if (!isRecord(parsed)) {
+    return jsonError(c, 400, "invalid_json", "Body must be a JSON object");
+  }
+
+  const runId = optionalString(parsed.run_id, 200);
+  const rawStatus = parsed.status;
+  if (
+    !runId ||
+    (rawStatus !== "completed" &&
+      rawStatus !== "failed" &&
+      rawStatus !== "stopped" &&
+      rawStatus !== "timed_out")
+  ) {
+    return jsonError(c, 400, "invalid_callback", "run_id and terminal status are required");
+  }
+  const status: SandboxRunStatus = rawStatus;
+
+  const existing = await getSandboxRun(c.env.DB, runId);
+  if (!existing) return jsonError(c, 404, "not_found", "Sandbox run not found");
+  if (TERMINAL_STATUSES.has(existing.status)) {
+    return c.json({ run: existing, card: null, duplicate: true });
+  }
+
+  const summary = optionalString(parsed.summary, 4000);
+  const rawDiff = typeof parsed.diff_excerpt === "string" ? parsed.diff_excerpt : null;
+  const diffExcerpt = rawDiff ? rawDiff.slice(0, MAX_DIFF_BYTES) : null;
+  const exitCode =
+    typeof parsed.exit_code === "number" && Number.isInteger(parsed.exit_code)
+      ? parsed.exit_code
+      : null;
+  const errorMsg = optionalString(parsed.error, 2000);
+  const now = nowIso();
+  const nextCardStatus = nextCardStatusForRun(status);
+  const leaseAgent = `@sandbox-${existing.agent}`;
+  const opsId = newId("ops");
+  const opsKind = status === "completed" ? "needs_you" : status === "stopped" ? "info" : "broken";
+  const opsPayload = {
+    kind: opsKind,
+    severity: status === "completed" ? "you" : status === "stopped" ? "info" : "bad",
+    repo: existing.repo,
+    title: `Sandbox ${status}: ${existing.card_id} (${existing.tier})`,
+    detail: summary ?? errorMsg,
+    run_id: runId,
+    card_id: existing.card_id,
+  };
+
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE sandbox_runs
+          SET status = ?, summary = COALESCE(?, summary), diff_excerpt = COALESCE(?, diff_excerpt),
+              exit_code = COALESCE(?, exit_code), error = COALESCE(?, error),
+              finished_at = ?, updated_at = ?
+        WHERE id = ?
+        RETURNING *`,
+    ).bind(status, summary, diffExcerpt, exitCode, errorMsg, now, now, runId),
+    c.env.DB.prepare(
+      `UPDATE cards
+          SET status = ?,
+              lease_agent = CASE WHEN ? = 'review' THEN lease_agent ELSE NULL END,
+              lease_expires_at = CASE WHEN ? = 'review' THEN lease_expires_at ELSE NULL END,
+              revision_token = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND status = 'running' AND lease_agent = ?
+        RETURNING *`,
+    ).bind(nextCardStatus, nextCardStatus, nextCardStatus, newId("rev"), now, existing.card_id, leaseAgent),
+    c.env.DB.prepare(
+      `INSERT INTO ops_events (id, type, source, payload, received_at)
+       VALUES (?, ?, 'sandbox', ?, ?)`,
+    ).bind(opsId, opsKind, JSON.stringify(opsPayload), now),
+    auditStmt(c.env.DB, {
+      actor: leaseAgent,
+      action: "sandbox.callback",
+      subject: existing.card_id,
+      detail: { run_id: runId, status, exit_code: exitCode },
+    }),
+  ]);
+
+  const updatedRun = (results[0]?.results?.[0] ?? existing) as SandboxRunRow;
+  const updatedCardRaw = (results[1]?.results?.[0] ?? null) as CardRow | null;
+  let cardWithDeps: (CardRow & { blocked_by: string[] }) | null = null;
+  if (updatedCardRaw) {
+    cardWithDeps = {
+      ...updatedCardRaw,
+      blocked_by: await getOpenBlockersForCard(c.env.DB, updatedCardRaw.id),
+    };
+    await broadcast(c.env, "card", cardWithDeps);
+  }
+  await broadcast(c.env, "sandbox_run", updatedRun);
+  await broadcast(c.env, "ops", {
+    events: [{ id: opsId, type: opsKind, source: "sandbox", payload: opsPayload, received_at: now }],
+  });
+
+  return c.json({ run: updatedRun, card: cardWithDeps });
+}

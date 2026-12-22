@@ -1,0 +1,55 @@
+name: deploy-web
+
+on:
+  push:
+    branches: [main]
+    paths: ["web/**", ".github/workflows/deploy-web.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-web-snxwboard
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: vars.EDGE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - name: Build
+        run: |
+          set -euo pipefail
+          bun install --cwd web --frozen-lockfile
+          bun install --cwd edge --frozen-lockfile
+          sh -n web/public/install.sh
+          bun run --cwd web build
+      - name: Deploy Pages
+        run: edge/node_modules/.bin/wrangler pages deploy web/dist --project-name snxwboard --branch main --commit-dirty=true
+      - name: Smoke check
+        run: |
+          set -euo pipefail
+          asset=$(grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' web/dist/index.html | head -n 1)
+          test -n "$asset"
+          for _ in $(seq 1 24); do
+            if curl -fsS --max-time 10 https://snxwboard.app/ | grep -qF "$asset" &&
+              curl -fsS --max-time 10 https://snxwboard.app/install.sh | cmp -s - web/public/install.sh; then
+              echo "live: $asset"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::snxwboard.app does not serve $asset and install.sh"
+          exit 1

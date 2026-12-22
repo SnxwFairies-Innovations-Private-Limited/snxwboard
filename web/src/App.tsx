@@ -212,14 +212,17 @@ function ModalLoadingOverlay({ label }: { label: string }) {
 }
 import {
   ApiError,
+  getApiErrorMessage,
   mapBoardStatusToEdge,
   mapEdgeCard,
   mapEdgeMessage,
+  mapEdgeNote,
   mapEdgePresence,
   SnxwBoardClient,
   unwrapEnvelope,
   type RawCardInput,
   type RawMessageInput,
+  type RawNoteInput,
   type RawPresenceInput,
 } from './lib/api';
 import {
@@ -232,6 +235,7 @@ import {
   DEMO_OPS_EVENTS,
   DEMO_PRESENCE,
   DEMO_PROJECTS,
+  DEMO_SANDBOX_RUNS,
   DEMO_SCHEDULES,
   DEMO_SHIP_REPOS,
   DEMO_STANDARDS,
@@ -244,6 +248,7 @@ import type {
   AppStreamStatus,
   Card,
   CardTemplate,
+  ClipNotePayload,
   ConnectionConfig,
   CreateCardPayload,
   CreateMessagePayload,
@@ -254,6 +259,7 @@ import type {
   CreateTemplatePayload,
   CreateWorkLogPayload,
   DecisionPayload,
+  DispatchSandboxPayload,
   FactorySummary,
   Note,
   OpsDigest,
@@ -262,6 +268,8 @@ import type {
   PatchCardPayload,
   PresenceNode,
   Project,
+  SandboxRun,
+  SandboxTier,
   Schedule,
   ShipStatusResponse,
   Standard,
@@ -275,6 +283,15 @@ import type {
   WipCapState,
   WorkLog,
 } from './lib/types';
+
+const DEMO_SANDBOX_TIERS: Record<
+  SandboxTier,
+  Pick<SandboxRun, 'vcpu' | 'memory_mib' | 'disk_mb' | 'max_duration_sec'>
+> = {
+  lite: { vcpu: 1, memory_mib: 2048, disk_mb: 8000, max_duration_sec: 600 },
+  standard: { vcpu: 4, memory_mib: 8192, disk_mb: 20000, max_duration_sec: 900 },
+  heavy: { vcpu: 8, memory_mib: 24576, disk_mb: 40000, max_duration_sec: 1200 },
+};
 
 const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
 const TOKEN_SESSION_KEY = 'snxwboard.session.token.v1';
@@ -446,6 +463,7 @@ export function App(props: AppProps) {
     initialIsDemo ? DEMO_PROJECTS : [],
   );
   const [notes, setNotes] = useState<Note[]>(() => (initialIsDemo ? DEMO_NOTES : []));
+  const [runs, setRuns] = useState<SandboxRun[]>(() => (initialIsDemo ? DEMO_SANDBOX_RUNS : []));
   const [templates, setTemplates] = useState<CardTemplate[]>(() =>
     initialIsDemo ? DEMO_TEMPLATES : [],
   );
@@ -521,6 +539,7 @@ export function App(props: AppProps) {
       setShipStatus(DEMO_SHIP_REPOS);
       setProjects(DEMO_PROJECTS);
       setNotes(DEMO_NOTES);
+      setRuns(DEMO_SANDBOX_RUNS);
       setTemplates(DEMO_TEMPLATES);
       setWorkLogs(DEMO_WORK_LOGS);
       setTotalWorkSeconds(DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0));
@@ -541,6 +560,7 @@ export function App(props: AppProps) {
     setShipStatus({ repos: [], counts: { total: 0, ok: 0, stale: 0, never_synced: 0, error: 0 } });
     setProjects([]);
     setNotes([]);
+    setRuns([]);
     setTemplates([]);
     setWorkLogs([]);
     setTotalWorkSeconds(0);
@@ -577,6 +597,7 @@ export function App(props: AppProps) {
           client.getTemplates(),
           client.getWorkLogs(),
           client.getStandup(24),
+          client.listRuns({ limit: 100 }),
         ]).then((settled) => {
           if (cancelled) return;
           if (settled[0].status === 'fulfilled' && Array.isArray(settled[0].value)) setOpsEvents(settled[0].value);
@@ -591,6 +612,7 @@ export function App(props: AppProps) {
             setTotalWorkSeconds(settled[7].value.total_seconds);
           }
           if (settled[8].status === 'fulfilled' && settled[8].value) setStandup(settled[8].value);
+          if (settled[9].status === 'fulfilled' && Array.isArray(settled[9].value)) setRuns(settled[9].value);
         });
       })
       .catch((err: unknown) => {
@@ -658,6 +680,12 @@ export function App(props: AppProps) {
               const incoming = mapEdgePresence(unwrapped);
               setPresence((prev) => upsertById(prev, incoming));
             }
+          } else if (evt.event === 'sandbox_run') {
+            const incoming = unwrapEnvelope<SandboxRun>(JSON.parse(evt.data), 'run');
+            setRuns((prev) => upsertById(prev, incoming, true));
+          } else if (evt.event === 'note') {
+            const incoming = mapEdgeNote(unwrapEnvelope<RawNoteInput>(JSON.parse(evt.data), 'note'));
+            setNotes((prev) => upsertById(prev, incoming, true));
           } else if (evt.event === 'ops') {
             void client.getOpsEvents({ limit: 80 }).then((next) => {
               if (!cancelled) setOpsEvents(next);
@@ -1068,6 +1096,7 @@ export function App(props: AppProps) {
     setShipStatus(DEMO_SHIP_REPOS);
     setProjects(DEMO_PROJECTS);
     setNotes(DEMO_NOTES);
+    setRuns(DEMO_SANDBOX_RUNS);
     setTemplates(DEMO_TEMPLATES);
     setWorkLogs(DEMO_WORK_LOGS);
     setTotalWorkSeconds(DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0));
@@ -1279,6 +1308,139 @@ export function App(props: AppProps) {
       showToast('Note saved.');
     } catch {
       showToast('Failed to save note.');
+    }
+  };
+
+  const handleClipNote = async (payload: ClipNotePayload): Promise<boolean> => {
+    try {
+      if (client) {
+        const { note } = await client.clipNote(payload);
+        setNotes((prev) => upsertById(prev, note, true));
+        showToast(`Clipped "${note.title}".`);
+        return true;
+      }
+      const parsed = URL.canParse(payload.url) ? new URL(payload.url) : null;
+      if (parsed?.protocol !== 'https:') {
+        showToast('Enter a public https:// URL.');
+        return false;
+      }
+      const now = new Date().toISOString();
+      setNotes((prev) => [
+        {
+          id: `note_demo_${Date.now()}`,
+          project_id: payload.project_id ?? null,
+          card_id: payload.card_id ?? null,
+          title: `Clip from ${parsed.hostname}`,
+          body: `Source: ${parsed.toString()}\n\nSample clip. Connect a board to extract the article text.`,
+          tags_list: [...new Set(['web-clip', ...(payload.tags ?? [])])],
+          pinned: Boolean(payload.pinned),
+          created_by: config.ownerHandle,
+          created_at: now,
+          updated_at: now,
+        },
+        ...prev,
+      ]);
+      showToast('Sample clip added.');
+      return true;
+    } catch (err: unknown) {
+      showToast(getApiErrorMessage(err) ?? 'Could not clip that page.');
+      return false;
+    }
+  };
+
+  const handleDispatchCard = async (cardId: string, payload: DispatchSandboxPayload) => {
+    try {
+      if (client) {
+        const { run, card } = await client.dispatchCard(cardId, payload);
+        setRuns((prev) => upsertById(prev, run, true));
+        setCards((prev) => upsertById(prev, card, true));
+        showToast('Sandbox started.');
+        return;
+      }
+      const now = new Date().toISOString();
+      const tier = payload.tier ?? 'standard';
+      const agent = payload.agent ?? 'opencode';
+      const id = `run_demo_${Date.now()}`;
+      setRuns((prev) => [
+        {
+          id,
+          card_id: cardId,
+          actor: config.ownerHandle,
+          agent,
+          repo: payload.repo ?? null,
+          branch: payload.branch ?? null,
+          tier,
+          ...DEMO_SANDBOX_TIERS[tier],
+          status: 'running',
+          sandbox_id: id,
+          prompt: payload.prompt ?? '',
+          summary: 'Simulated in Demo Mode. No container was started.',
+          diff_excerpt: null,
+          exit_code: null,
+          error: null,
+          started_at: now,
+          finished_at: null,
+          updated_at: now,
+        },
+        ...prev,
+      ]);
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === cardId
+            ? {
+                ...c,
+                status: 'running',
+                edge_status: 'running',
+                lease_agent: `@sandbox-${agent}`,
+                version: c.version + 1,
+                updated_at: now,
+              }
+            : c,
+        ),
+      );
+      showToast('Simulated sandbox started.');
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 501) {
+        showToast('No sandbox runner is configured for this board. See sandbox setup in the README.');
+      } else {
+        showToast(getApiErrorMessage(err) ?? 'Could not start the sandbox.');
+      }
+    }
+  };
+
+  const handleStopRun = async (runId: string) => {
+    try {
+      if (client) {
+        const { run, card } = await client.stopRun(runId);
+        setRuns((prev) => upsertById(prev, run, true));
+        if (card) setCards((prev) => upsertById(prev, card, true));
+      } else {
+        const now = new Date().toISOString();
+        const cardId = runs.find((run) => run.id === runId)?.card_id;
+        setRuns((prev) =>
+          prev.map((run) =>
+            run.id === runId ? { ...run, status: 'stopped', finished_at: now, updated_at: now } : run,
+          ),
+        );
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === cardId
+              ? {
+                  ...c,
+                  status: 'ready',
+                  edge_status: 'ready',
+                  lease_agent: null,
+                  lease_expires_at: null,
+                  version: c.version + 1,
+                  updated_at: now,
+                }
+              : c,
+          ),
+        );
+      }
+      showToast('Sandbox stopped.');
+    } catch (err: unknown) {
+      showToast(getApiErrorMessage(err) ?? 'Could not stop the sandbox.');
     }
   };
 
@@ -1683,6 +1845,9 @@ export function App(props: AppProps) {
                 onCreateCard={handleCreateCard}
                 onPostMessage={handlePostMessage}
                 streamStatus={streamStatus}
+                runs={runs}
+                onDispatchCard={handleDispatchCard}
+                onStopRun={handleStopRun}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>
@@ -1731,6 +1896,7 @@ export function App(props: AppProps) {
                 onSpawnCard={handleCreateCard}
                 onCreateWorkLog={handleCreateWorkLog}
                 onDeleteWorkLog={handleDeleteWorkLog}
+                onClipNote={handleClipNote}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>

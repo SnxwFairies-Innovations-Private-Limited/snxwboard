@@ -106,6 +106,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /", web.Handler())
 	mux.Handle("GET /v1/sessions", s.auth(http.HandlerFunc(s.handleSessions)))
 	mux.Handle("GET /v1/stream", s.auth(http.HandlerFunc(s.handleStream)))
+	mux.Handle("GET /v1/handoffs", s.auth(http.HandlerFunc(s.handleListHandoffs)))
+	mux.Handle("POST /v1/handoffs", s.auth(http.HandlerFunc(s.handleCreateHandoff)))
+	mux.Handle("GET /v1/handoffs/{id}", s.auth(http.HandlerFunc(s.handleGetHandoff)))
+	mux.Handle("POST /v1/handoffs/{id}/pickup", s.auth(http.HandlerFunc(s.handlePickupHandoff)))
+	mux.Handle("POST /v1/handoffs/{id}/complete", s.auth(http.HandlerFunc(s.handleCompleteHandoff)))
 	mux.Handle("POST /mcp", s.auth(mcpboard.New(&localMCPBackend{srv: s})))
 	return s.loopbackGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/mcp" && r.Method != http.MethodPost {

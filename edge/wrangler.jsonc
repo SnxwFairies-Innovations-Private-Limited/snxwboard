@@ -3,6 +3,13 @@
   "name": "snxwboard-edge",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "define": {
+    "import.meta.url": "\"file:///worker.js\""
+  },
+  "alias": {
+    "node:fs": "./src/shims/webxtract-fs.ts"
+  },
   "workers_dev": false,
   "routes": [
     { "pattern": "api.snxwboard.app", "custom_domain": true },

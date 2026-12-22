@@ -8,6 +8,7 @@ const PAGE = 200;
 const state = {
   token: "",
   sessions: new Map(),
+  handoffs: [],
   selected: "",
   filter: "",
   hideDone: localStorage.getItem("snxw.hideDone") === "1",
@@ -182,8 +183,47 @@ function render() {
 
 function draw() {
   drawSummary();
+  drawHandoffs();
   drawList();
   drawDetail();
+}
+
+function drawHandoffs() {
+  const bar = $("handoffs");
+  if (!bar) return;
+  const active = (state.handoffs || []).filter((h) => h.status === "open" || h.status === "claimed");
+  if (!active.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  const children = [el("span", "hlabel", "handoffs " + active.length)];
+  for (const h of active.slice(0, 6)) {
+    const label = (h.status === "claimed" ? "● " : "○ ") + h.repo + ": " + h.title;
+    const btn = el("button", "hchip " + h.status, label, el("code", null, h.id));
+    btn.type = "button";
+    btn.title = "Copy handoff id " + h.id + (h.lease_agent ? " (leased by " + h.lease_agent + ")" : "");
+    btn.dataset.handoffId = h.id;
+    children.push(btn);
+  }
+  bar.replaceChildren(...children);
+}
+
+async function refreshHandoffs() {
+  if (!state.token) return;
+  try {
+    const [openRes, claimedRes] = await Promise.all([
+      api("/v1/handoffs?status=open&limit=10"),
+      api("/v1/handoffs?status=claimed&limit=10"),
+    ]);
+    if (!openRes.ok || !claimedRes.ok) return;
+    const openData = await openRes.json();
+    const claimedData = await claimedRes.json();
+    state.handoffs = [...(openData.handoffs || []), ...(claimedData.handoffs || [])];
+    render();
+  } catch {
+  }
 }
 
 function drawSummary() {
@@ -478,6 +518,10 @@ $("detail").addEventListener("click", (e) => {
   if (e.target.closest("[data-action=older]")) loadOlder();
   else if (e.target.closest(".copy")) copyCwd();
 });
+$("handoffs").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-handoff-id]");
+  if (chip && navigator.clipboard) navigator.clipboard.writeText(chip.dataset.handoffId).catch(() => {});
+});
 $("notify").addEventListener("click", toggleNotify);
 $("helpbtn").addEventListener("click", () => toggleHelp());
 $("help").addEventListener("click", (e) => { if (e.target === $("help")) toggleHelp(false); });
@@ -492,7 +536,9 @@ $("gateform").addEventListener("submit", (e) => {
 });
 
 setInterval(render, 5000);
+setInterval(refreshHandoffs, 10000);
 loadToken();
 setLive(false);
 render();
 connect();
+refreshHandoffs();

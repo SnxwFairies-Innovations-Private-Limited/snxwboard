@@ -37,7 +37,7 @@ export function errorBody(code: string, message: string, extra?: unknown) {
 
 export function jsonError(
   c: Context<AppEnv>,
-  status: 400 | 401 | 403 | 404 | 405 | 409 | 413 | 415 | 429 | 500 | 503,
+  status: 400 | 401 | 403 | 404 | 405 | 409 | 413 | 415 | 429 | 500 | 501 | 502 | 503,
   code: string,
   message: string,
 ): Response {

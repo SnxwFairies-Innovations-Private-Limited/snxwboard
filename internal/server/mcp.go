@@ -84,3 +84,107 @@ func (b *localMCPBackend) Ingest(_ context.Context, ev mcpboard.IngestEvent) err
 	}
 	return nil
 }
+
+func toMCPHandoff(h store.Handoff) mcpboard.Handoff {
+	return mcpboard.Handoff{
+		ID:             h.ID,
+		Repo:           h.Repo,
+		Branch:         h.Branch,
+		Title:          h.Title,
+		Status:         h.Status,
+		FromAgent:      h.FromAgent,
+		FromSession:    h.FromSession,
+		ToAgent:        h.ToAgent,
+		LeaseAgent:     h.LeaseAgent,
+		LeaseExpiresAt: h.LeaseExpiresAt,
+		Version:        h.Version,
+		GitHead:        h.GitHead,
+		Summary:        h.Summary,
+		Remaining:      h.Remaining,
+		Rejected:       h.Rejected,
+		Verification:   h.Verification,
+		Files:          h.Files,
+		MarkdownPath:   h.MarkdownPath,
+		CreatedAt:      h.CreatedAt,
+		UpdatedAt:      h.UpdatedAt,
+	}
+}
+
+func toMCPEvents(evs []store.Event) []mcpboard.Event {
+	out := make([]mcpboard.Event, len(evs))
+	for i, ev := range evs {
+		out[i] = mcpboard.Event{
+			Seq:     ev.Seq,
+			TS:      ev.TS,
+			Source:  ev.Source,
+			Session: ev.Session,
+			Kind:    ev.Kind,
+			Body:    ev.Body,
+		}
+	}
+	return out
+}
+
+func (b *localMCPBackend) CreateHandoff(ctx context.Context, req mcpboard.CreateHandoffRequest) (mcpboard.Handoff, error) {
+	h, err := b.srv.createHandoff(ctx, createHandoffBody{
+		Repo:         req.Repo,
+		Branch:       req.Branch,
+		Title:        req.Title,
+		FromAgent:    req.FromAgent,
+		FromSession:  req.FromSession,
+		ToAgent:      req.ToAgent,
+		GitHead:      req.GitHead,
+		Summary:      req.Summary,
+		Remaining:    req.Remaining,
+		Rejected:     req.Rejected,
+		Verification: req.Verification,
+		Files:        req.Files,
+		MirrorDir:    req.MirrorDir,
+	})
+	if err != nil {
+		return mcpboard.Handoff{}, err
+	}
+	return toMCPHandoff(h), nil
+}
+
+func (b *localMCPBackend) ListHandoffs(ctx context.Context, status, repo string, limit int) ([]mcpboard.Handoff, error) {
+	items, err := b.srv.st.ListHandoffs(ctx, status, repo, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcpboard.Handoff, len(items))
+	for i, h := range items {
+		out[i] = toMCPHandoff(h)
+	}
+	return out, nil
+}
+
+func (b *localMCPBackend) PickupHandoff(ctx context.Context, req mcpboard.PickupHandoffRequest) (mcpboard.HandoffWithContext, error) {
+	h, err := b.srv.st.PickupHandoff(ctx, store.PickupHandoffInput{
+		ID:         req.ID,
+		Agent:      redactText(req.Agent),
+		Version:    req.Version,
+		TTLSeconds: req.TTLSeconds,
+	})
+	if err != nil {
+		return mcpboard.HandoffWithContext{}, err
+	}
+	return mcpboard.HandoffWithContext{
+		Handoff:       toMCPHandoff(h),
+		SessionEvents: toMCPEvents(b.srv.handoffSessionEvents(ctx, h.FromSession)),
+	}, nil
+}
+
+func (b *localMCPBackend) CompleteHandoff(ctx context.Context, req mcpboard.CompleteHandoffRequest) (mcpboard.Handoff, error) {
+	h, err := b.srv.st.CompleteHandoff(ctx, store.CompleteHandoffInput{
+		ID:           req.ID,
+		Agent:        redactText(req.Agent),
+		Summary:      redactText(req.Summary),
+		Verification: redactText(req.Verification),
+		Force:        req.Force,
+	})
+	if err != nil {
+		return mcpboard.Handoff{}, err
+	}
+	return toMCPHandoff(h), nil
+}

@@ -522,6 +522,81 @@ export interface UpdateNotePayload {
   pinned?: boolean;
 }
 
+export interface ClipNotePayload {
+  url: string;
+  project_id?: string | null;
+  card_id?: string | null;
+  tags?: string[];
+  pinned?: boolean;
+}
+
+export interface ClipNoteResponse {
+  note: Note;
+  extracted: {
+    url: string;
+    title: string;
+    authors: string[];
+    published_at: string | null;
+    chars: number;
+  };
+}
+
+export type SandboxTier = 'lite' | 'standard' | 'heavy';
+
+export type SandboxAgent = 'opencode' | 'claude' | 'codex';
+
+export type SandboxRunStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'stopped'
+  | 'timed_out';
+
+export interface SandboxRun {
+  id: string;
+  card_id: string;
+  actor: string;
+  agent: string;
+  repo: string | null;
+  branch: string | null;
+  tier: SandboxTier;
+  vcpu: number;
+  memory_mib: number;
+  disk_mb: number;
+  max_duration_sec: number;
+  status: SandboxRunStatus;
+  sandbox_id: string | null;
+  prompt: string;
+  summary: string | null;
+  diff_excerpt: string | null;
+  exit_code: number | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export interface DispatchSandboxPayload {
+  tier?: SandboxTier;
+  agent?: SandboxAgent;
+  repo?: string;
+  branch?: string;
+  prompt?: string;
+  max_duration_sec?: number;
+  override_wip?: boolean;
+}
+
+export interface DispatchSandboxResponse {
+  run: SandboxRun;
+  card: Card;
+}
+
+export interface StopSandboxResponse {
+  run: SandboxRun;
+  card: Card | null;
+}
+
 export interface CardTemplate {
   id: string;
   name: string;

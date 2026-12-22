@@ -2,13 +2,16 @@ import { useState } from 'react';
 import {
   ArrowRight,
   Check,
+  Cloud,
   Copy,
   ExternalLink,
   Layers,
+  Link2,
   PauseCircle,
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Waypoints,
   X,
 } from 'lucide-react';
 
@@ -19,14 +22,15 @@ export interface CockpitHeroProps {
 }
 
 const QUICK_START_SCRIPT = [
-  'go install github.com/snxwfairies/snxwboard/cmd/snxw@latest',
-  'snxw up                           # 127.0.0.1 loopback + outbound-only sync',
-  'snxw connect claude && snxw connect codex',
+  'curl -fsSL https://snxwboard.app/install.sh | sh',
+  'snxw up    # leave it running, then in a new terminal:',
+  'snxw connect claude && snxw connect codex && snxw connect cursor',
 ].join('\n');
 
 const AGENTS = [
   { name: 'Claude Code', cmd: 'snxw connect claude' },
   { name: 'Codex CLI', cmd: 'snxw connect codex' },
+  { name: 'Cursor', cmd: 'snxw connect cursor' },
   { name: 'OpenCode', cmd: 'snxw connect opencode' },
   { name: 'Antigravity', cmd: 'POST /mcp' },
 ] as const;
@@ -55,6 +59,24 @@ const PILLARS = [
     title: '1-click Promote -> Standards',
     detail:
       'Turn "no, because" revision feedback into permanent MCP rules every agent reads.',
+  },
+  {
+    icon: Waypoints,
+    title: 'Local agent handoffs',
+    detail:
+      'One session leaves structured, redacted context; another picks it up over MCP. No nested agents.',
+  },
+  {
+    icon: Cloud,
+    title: 'Optional cloud sandboxes',
+    detail:
+      'Bring your own Cloudflare account for isolated repo checkouts, up to 8 vCPU and 24 GiB, with a hard time limit.',
+  },
+  {
+    icon: Link2,
+    title: 'Clip a URL to a note',
+    detail:
+      'webxtract pulls the title, authors, date, and clean text from an article without calling an LLM.',
   },
 ] as const;
 
@@ -108,7 +130,7 @@ export function CockpitHero({ onExploreDemo, onConnectEdge, onDismiss }: Cockpit
             Keep the decisions. Delegate the grind.
           </h2>
           <p className="text-ink-secondary max-w-2xl text-sm leading-relaxed">
-            An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, and OpenCode —
+            An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, Cursor, and OpenCode —
             protecting human attention, blocking self-approving agents (403), and turning your exact
             taste into permanent MCP standards.
           </p>
@@ -132,7 +154,7 @@ export function CockpitHero({ onExploreDemo, onConnectEdge, onDismiss }: Cockpit
             </button>
 
             <a
-              href="https://github.com/snxwfairies/snxwboard"
+              href="https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard"
               target="_blank"
               rel="noopener noreferrer"
               className="surface-muted text-ink-secondary inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition hover:opacity-90"

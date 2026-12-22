@@ -43,10 +43,73 @@ type IngestEvent struct {
 	Body    json.RawMessage `json:"body,omitempty"`
 }
 
+type Handoff struct {
+	ID             string   `json:"id"`
+	Repo           string   `json:"repo"`
+	Branch         string   `json:"branch,omitempty"`
+	Title          string   `json:"title"`
+	Status         string   `json:"status"`
+	FromAgent      string   `json:"from_agent,omitempty"`
+	FromSession    string   `json:"from_session,omitempty"`
+	ToAgent        string   `json:"to_agent,omitempty"`
+	LeaseAgent     string   `json:"lease_agent,omitempty"`
+	LeaseExpiresAt int64    `json:"lease_expires_at,omitempty"`
+	Version        int      `json:"version"`
+	GitHead        string   `json:"git_head,omitempty"`
+	Summary        string   `json:"summary,omitempty"`
+	Remaining      string   `json:"remaining,omitempty"`
+	Rejected       string   `json:"rejected,omitempty"`
+	Verification   string   `json:"verification,omitempty"`
+	Files          []string `json:"files,omitempty"`
+	MarkdownPath   string   `json:"markdown_path,omitempty"`
+	CreatedAt      int64    `json:"created_at"`
+	UpdatedAt      int64    `json:"updated_at"`
+}
+
+type CreateHandoffRequest struct {
+	Repo         string   `json:"repo"`
+	Branch       string   `json:"branch,omitempty"`
+	Title        string   `json:"title"`
+	FromAgent    string   `json:"from_agent,omitempty"`
+	FromSession  string   `json:"from_session,omitempty"`
+	ToAgent      string   `json:"to_agent,omitempty"`
+	GitHead      string   `json:"git_head,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+	Remaining    string   `json:"remaining,omitempty"`
+	Rejected     string   `json:"rejected,omitempty"`
+	Verification string   `json:"verification,omitempty"`
+	Files        []string `json:"files,omitempty"`
+	MirrorDir    string   `json:"mirror_dir,omitempty"`
+}
+
+type PickupHandoffRequest struct {
+	ID         string `json:"id"`
+	Agent      string `json:"agent"`
+	Version    int    `json:"version,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+}
+
+type CompleteHandoffRequest struct {
+	ID           string `json:"id"`
+	Agent        string `json:"agent"`
+	Summary      string `json:"summary,omitempty"`
+	Verification string `json:"verification,omitempty"`
+	Force        bool   `json:"force,omitempty"`
+}
+
+type HandoffWithContext struct {
+	Handoff       Handoff `json:"handoff"`
+	SessionEvents []Event `json:"session_events"`
+}
+
 type Backend interface {
 	Sessions(ctx context.Context) ([]Session, error)
 	History(ctx context.Context, session string, limit int) ([]Event, error)
 	Ingest(ctx context.Context, ev IngestEvent) error
+	CreateHandoff(ctx context.Context, req CreateHandoffRequest) (Handoff, error)
+	ListHandoffs(ctx context.Context, status, repo string, limit int) ([]Handoff, error)
+	PickupHandoff(ctx context.Context, req PickupHandoffRequest) (HandoffWithContext, error)
+	CompleteHandoff(ctx context.Context, req CompleteHandoffRequest) (Handoff, error)
 }
 
 type Server struct {
@@ -292,6 +355,55 @@ func tools() []tool {
 				"body":    map[string]any{"type": "object", "description": "Optional event payload, stored as compact JSON."},
 			}, "kind"),
 		},
+		{
+			Name:        "create_handoff",
+			Description: "Create a structured, secret-redacted handoff packet anchored to a session id and optional git-readable markdown mirror.",
+			InputSchema: object(map[string]any{
+				"repo":         str("Repository name."),
+				"title":        str("Short handoff title."),
+				"branch":       str("Active git branch."),
+				"from_agent":   str("Outgoing agent name."),
+				"from_session": str("Outgoing session id for pull-based event retrieval."),
+				"to_agent":     str("Intended incoming agent name."),
+				"git_head":     str("Current git commit SHA."),
+				"summary":      str("Concise ground-truth summary of what is done."),
+				"remaining":    str("Remaining tasks for the next agent."),
+				"rejected":     str("Approaches tried and rejected."),
+				"verification": str("Commands and results already verified."),
+				"files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Relevant repository paths."},
+				"mirror_dir":   str("Optional existing repo directory to write .snxw/handoffs/<id>.md."),
+			}, "repo", "title"),
+		},
+		{
+			Name:        "list_handoffs",
+			Description: "List local handoffs ordered by open and claimed first.",
+			InputSchema: object(map[string]any{
+				"status": str("Optional filter: open, claimed, or done."),
+				"repo":   str("Optional case-insensitive repo substring filter."),
+				"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
+			}),
+		},
+		{
+			Name:        "pickup_handoff",
+			Description: "Atomically claim a handoff lease and return the handoff plus recent raw events from from_session.",
+			InputSchema: object(map[string]any{
+				"id":          str("Handoff id."),
+				"agent":       str("Claiming agent name."),
+				"version":     map[string]any{"type": "integer", "minimum": 1, "description": "Optional expected version for optimistic concurrency."},
+				"ttl_seconds": map[string]any{"type": "integer", "minimum": 30, "maximum": 86400, "description": "Lease duration in seconds (default 900)."},
+			}, "id", "agent"),
+		},
+		{
+			Name:        "complete_handoff",
+			Description: "Mark a handoff done and release its lease.",
+			InputSchema: object(map[string]any{
+				"id":           str("Handoff id."),
+				"agent":        str("Completing agent name."),
+				"summary":      str("Optional updated summary."),
+				"verification": str("Optional verification commands and results."),
+				"force":        map[string]any{"type": "boolean", "description": "Complete even if leased by another agent."},
+			}, "id", "agent"),
+		},
 	}
 }
 
@@ -410,6 +522,63 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			return "", err
 		}
 		return jsonText(map[string]any{"accepted": true, "kind": k})
+	case "create_handoff":
+		var in CreateHandoffRequest
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", fmt.Errorf("invalid create_handoff arguments: %w", err)
+		}
+		if strings.TrimSpace(in.Repo) == "" || strings.TrimSpace(in.Title) == "" {
+			return "", fmt.Errorf("repo and title are required")
+		}
+		h, err := s.backend.CreateHandoff(ctx, in)
+		if err != nil {
+			return "", err
+		}
+		return jsonText(map[string]any{"handoff": h})
+	case "list_handoffs":
+		var in struct {
+			Status string `json:"status"`
+			Repo   string `json:"repo"`
+			Limit  int    `json:"limit"`
+		}
+		_ = json.Unmarshal(args, &in)
+		items, err := s.backend.ListHandoffs(ctx, in.Status, in.Repo, in.Limit)
+		if err != nil {
+			return "", err
+		}
+		if items == nil {
+			items = []Handoff{}
+		}
+		return jsonText(map[string]any{"handoffs": items, "count": len(items)})
+	case "pickup_handoff":
+		var in PickupHandoffRequest
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", fmt.Errorf("invalid pickup_handoff arguments: %w", err)
+		}
+		if strings.TrimSpace(in.ID) == "" || strings.TrimSpace(in.Agent) == "" {
+			return "", fmt.Errorf("id and agent are required")
+		}
+		out, err := s.backend.PickupHandoff(ctx, in)
+		if err != nil {
+			return "", err
+		}
+		if out.SessionEvents == nil {
+			out.SessionEvents = []Event{}
+		}
+		return jsonText(out)
+	case "complete_handoff":
+		var in CompleteHandoffRequest
+		if err := json.Unmarshal(args, &in); err != nil {
+			return "", fmt.Errorf("invalid complete_handoff arguments: %w", err)
+		}
+		if strings.TrimSpace(in.ID) == "" || strings.TrimSpace(in.Agent) == "" {
+			return "", fmt.Errorf("id and agent are required")
+		}
+		h, err := s.backend.CompleteHandoff(ctx, in)
+		if err != nil {
+			return "", err
+		}
+		return jsonText(map[string]any{"handoff": h})
 	default:
 		return "", unknownTool{name: name}
 	}

@@ -52,8 +52,12 @@ usage:
                            register POST /mcp in Codex config.toml (MCP tools only; does not auto-push events)
   snxw connect opencode [--config-dir DIR]
                            register POST /mcp in opencode.json (MCP tools only; set OPENCODE_SERVER_URL for live SSE sessions)
-  snxw disconnect <claude|codex|opencode> [--project DIR] [--config-dir DIR]
+  snxw connect cursor [--project DIR] [--config-dir DIR]
+                           register POST /mcp in Cursor mcp.json (MCP tools and handoffs)
+  snxw disconnect <claude|codex|opencode|cursor> [--project DIR] [--config-dir DIR]
                            remove snxwboard from the agent config
+  snxw handoff create|list|pickup|complete
+                           manage local structured handoffs and leases
   snxw version             print the version
 
 environment:
@@ -106,6 +110,8 @@ func run(args []string) error {
 		return runConnect(args[1:], true)
 	case "disconnect":
 		return runConnect(args[1:], false)
+	case "handoff":
+		return runHandoff(args[1:])
 	case "version", "--version", "-v":
 		fmt.Println(version)
 		return nil

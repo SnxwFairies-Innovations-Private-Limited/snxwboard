@@ -5,7 +5,7 @@ into per-session state, and streams small deltas to the UIs (web, TUI, CLI) and 
 
 ```
  Claude Code ──HTTP hook POST──┐
- Codex ───────MCP tool hook────┤                 ┌── web UI (SSE)
+ Codex, Cursor ──MCP tools─────┤                 ┌── web UI (SSE)
  OpenCode ────SSE /event───────┼──► snxw daemon ─┼── TUI (SSE)
  any script ──snxw emit / HTTP─┤   ingest → log  ├── CLI (HTTP, --json)
  GitHub ──GraphQL + ETag poll──┤   fold → state  └── MCP server (stdio + streamable HTTP)
@@ -24,7 +24,7 @@ into per-session state, and streams small deltas to the UIs (web, TUI, CLI) and 
    high-entropy strings) are redacted at ingest, before storage or optional cloud forwarding. Prompt text and file
    contents are off by default and kept only if the user opts in per source.
 3. **Push, never poll, between our own processes.** UIs and MCP clients hold one SSE stream each.
-4. **Measured, not claimed.** Every budget below has a benchmark in CI that fails the build when exceeded.
+4. **Measured, not claimed.** The budgets below are targets. CI benchmarks that enforce them are still on the roadmap.
 
 ## Runtime
 
@@ -47,6 +47,8 @@ into per-session state, and streams small deltas to the UIs (web, TUI, CLI) and 
   (`running | waiting_for_you | idle | done | failed`), current tool, counts, model, tokens and cost if reported,
   linked PR and CI state, `updated_seq`.
 - `prs`, `checks`: GitHub state, keyed by `repo#number` and head SHA, with the ETag of the last fetch.
+- `handoffs`: structured records passed between agents: repo, title, summary, remaining and rejected work, verification,
+  files, `from_session`, status (`open | claimed | done`), lease holder and expiry, `version`.
 - Retention: raw high-frequency events (every tool call) are compacted after 7 days into per-session
   summaries. Folded state is kept until the user deletes it.
 
@@ -56,6 +58,7 @@ into per-session state, and streams small deltas to the UIs (web, TUI, CLI) and 
 |---|---|---|
 | Claude Code | `type: "http"` hooks POST the hook JSON to `http://127.0.0.1:7766/v1/hooks/claude`: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Notification, Stop, SubagentStop, SessionEnd. Supports multiple profiles via `--config-dir` or `CLAUDE_CONFIG_DIR`, or per-project via `--project`. | none |
 | Codex | `snxw connect codex [--config-dir DIR]` (or `CODEX_HOME`) merges `[mcp_servers.snxwboard]` pointing at `POST /mcp` into `config.toml` with one-time backup and `0600` atomic writes. Registers MCP tools (including `snxw_ingest`); does not push session lifecycle hooks automatically. | none |
+| Cursor | `snxw connect cursor [--project DIR \| --config-dir DIR]` merges `mcpServers.snxwboard` pointing at `POST /mcp` into `mcp.json`. Registers MCP tools; does not push session lifecycle events. | none |
 | OpenCode | `snxw connect opencode [--config-dir DIR]` (or `XDG_CONFIG_HOME`) merges `mcp.snxwboard` into `opencode.json` for MCP tools. Live OpenCode sessions stream automatically only when `OPENCODE_SERVER_URL` (and optional `OPENCODE_SERVER_PASSWORD`) is set, subscribing to `GET /event` (SSE) with exponential backoff and folding bus events asynchronously. | none |
 | Anything else | `snxw emit` CLI, or `POST /v1/events` | caller's choice |
 | GitHub | *(planned)* GraphQL batch per repo for PRs + check rollups, REST events with `If-None-Match`; honours `X-Poll-Interval`; webhooks when self-hosted with a public URL | n/a |
@@ -90,9 +93,21 @@ Both `snxw mcp` (stdio) and `POST /mcp` (Streamable HTTP, behind the daemon bear
   notifications (`202 Accepted` with empty body), and returning `MCP-Protocol-Version` on every response.
 
 Tools: `snxw_ingest`, `list_sessions`, `get_session`, `search_feed`, `notify_me` (an agent can ask for the human's
-attention), and `whats_running` (summary for an agent deciding whether to touch a repo another agent is editing).
+attention), `whats_running` (summary for an agent deciding whether to touch a repo another agent is editing), and
+`create_handoff`, `list_handoffs`, `pickup_handoff` and `complete_handoff`.
 
-## Performance budgets (CI-enforced)
+## Local handoffs
+
+Agents exchange context through the daemon instead of starting each other. `internal/store/handoffs.go` holds the records
+and `internal/server/handoffs.go` serves them at `/v1/handoffs`, over MCP and to `snxw handoff`.
+
+- **Leases:** a pickup is one update conditional on `version`. Two agents racing for a
+  handoff get one success and one conflict. An expired lease can be claimed again.
+- **Pull, not push:** a handoff stores `from_session`, not a transcript. Pickup returns that session's recent events.
+- **Redaction:** fields pass through `internal/redact` before they reach SQLite or the Markdown mirror
+  (`.snxw/handoffs/<id>.md`, written atomically and only when `mirror_dir` is given).
+
+## Performance budgets
 
 | Budget | Target |
 |---|---|
@@ -127,3 +142,18 @@ D1 + Durable Object deployment). It is **completely disabled by default** unless
   failures (including failed halves of split batches), distinct handling for permanent 4xx rejections (split on 413,
   drop with a counted warning on 400/single-event 413), bounded in-memory queue dropping oldest first with a
   rate-limited counted warning; bearer tokens and HMAC secrets are never logged.
+
+## Cloud control plane
+
+`edge/` is one Worker (Hono) with D1 and a `WorkspaceHub` Durable Object for SSE and presence. It stays deployable on the
+Cloudflare Free plan, so it has no `containers` binding. `web/` is a static React app on Cloudflare Pages.
+
+- **URL clipping (`edge/src/clip.ts`):** validates the address and every redirect, allows two redirects, eight seconds and
+  1 MiB, then extracts text with `webxtract`. The package reads its model file through `node:fs`, which a Worker does not
+  have. `edge/wrangler.jsonc` maps that import to `edge/src/shims/webxtract-fs.ts`, which returns the bundled file. The
+  package is loaded on first use, so a failure there cannot stop the Worker from starting.
+- **Sandbox dispatch (`edge/src/sandbox.ts`):** an owner or admin moves a card to `running` and creates a `sandbox_runs`
+  row. The signed callback moves the card to `review`, `ready` or `blocked`. A finished run ignores repeated callbacks.
+- **Sandbox runner (`sandbox/`):** a separate Worker with one `AgentSandbox` Durable Object and container per run. The
+  container is destroyed when the run ends, when it is stopped, or by an alarm at its time limit (30 minutes at most).
+  In v0.1.0 it clones the repository and reports back; it does not start an agent.

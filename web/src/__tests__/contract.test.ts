@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildDecisionPayload } from '../components/ReviewInbox';
 import {
+  getApiErrorMessage,
   mapEdgeCard,
   mapEdgeMessage,
   mapEdgePresence,
@@ -15,6 +16,8 @@ interface EdgeEnvLike {
   CORS_ALLOWED_ORIGINS?: string;
   OPS_INGEST_SECRET?: string;
   GITHUB_WEBHOOK_SECRET?: string;
+  SANDBOX_DISPATCH_URL?: string;
+  SANDBOX_DISPATCH_SECRET?: string;
 }
 
 interface EdgeAppModule {
@@ -82,6 +85,10 @@ async function waitForCondition(
     await new Promise((resolve) => setTimeout(resolve, stepMs));
   }
 }
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe('web <-> edge in-process contract', () => {
   it('reconciles cards, decisions, standards, schedules, presence, messages, and SSE against real edge', async () => {
@@ -434,6 +441,84 @@ describe('web <-> edge in-process contract', () => {
       await client.deleteShipRepo('acme/control');
       await client.deleteProject(proj.id);
     } finally {
+      db.close();
+    }
+  });
+
+  it('reconciles sandbox runs and URL clipping, including SSE frames', async () => {
+    const { edgeApp, createTestContext, seedIdentity } = await loadRealEdge();
+    const { db, env } = createTestContext();
+    const owner = await seedIdentity(db, '@owner', 'owner');
+    const client = new SnxwBoardClient({
+      baseUrl: 'https://api.example.com',
+      token: owner.token,
+      fetchImpl: createEdgeFetch(edgeApp, env),
+    });
+    const paragraph =
+      'The time limit matters as much as the size limit. Without it, a quiet period would leave rows sitting in memory, and a restart would lose them. With it, the longest delay any reader can notice is shorter than a single animation frame on a slow display.';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        String(input).startsWith('https://sandbox.example.com/')
+          ? Response.json({ ok: true, sandbox_id: 'sbx_contract' }, { status: 202 })
+          : new Response(
+              `<html><head><title>Batching writes</title></head><body><article><h1>Batching writes</h1>${`<p>${paragraph}</p>`.repeat(6)}</article></body></html>`,
+              { headers: { 'content-type': 'text/html' } },
+            ),
+      ),
+    );
+
+    const events: SSEEvent[] = [];
+    let connected = false;
+    const sub = client.subscribeInboxStream({
+      handle: '@owner',
+      maxRetries: 0,
+      onStatusChange: (status) => {
+        if (status === 'connected') connected = true;
+      },
+      onEvent: (evt) => events.push(evt),
+    });
+
+    try {
+      await waitForCondition(() => connected);
+      const card = await client.createCard({ title: 'Sandbox contract', status: 'ready' });
+      await expect(client.dispatchCard(card.id, { tier: 'heavy' })).rejects.toMatchObject({
+        status: 501,
+      });
+
+      env.SANDBOX_DISPATCH_URL = 'https://sandbox.example.com';
+      env.SANDBOX_DISPATCH_SECRET = 'test-sandbox-secret-contract';
+      const dispatched = await client.dispatchCard(card.id, {
+        tier: 'heavy',
+        agent: 'codex',
+        repo: 'acme/control',
+      });
+      expect(dispatched.run).toMatchObject({ status: 'running', vcpu: 8, memory_mib: 24576 });
+      expect(dispatched.card.status).toBe('running');
+      expect((await client.listRuns({ card_id: card.id })).map((r) => r.id)).toEqual([
+        dispatched.run.id,
+      ]);
+
+      const stopped = await client.stopRun(dispatched.run.id);
+      expect(stopped.run.status).toBe('stopped');
+      expect(stopped.card?.edge_status).toBe('ready');
+
+      const clip = await client.clipNote({ url: 'https://example.com/post', tags: ['perf'] });
+      expect(clip.note.pinned).toBe(false);
+      expect(clip.note.tags_list).toEqual(['web-clip', 'perf']);
+      expect(clip.note.body).toContain('Source: https://example.com/post');
+      expect((await client.getNotes()).map((n) => n.id)).toEqual([clip.note.id]);
+
+      const refused = await client.clipNote({ url: 'http://example.com' }).catch((err) => err);
+      expect(getApiErrorMessage(refused)).toContain('https://');
+
+      await waitForCondition(
+        () =>
+          events.filter((e) => e.event === 'sandbox_run').length === 2 &&
+          events.some((e) => e.event === 'note'),
+      );
+    } finally {
+      sub.close();
       db.close();
     }
   });

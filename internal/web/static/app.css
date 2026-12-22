@@ -224,6 +224,34 @@ button { font: inherit; color: inherit; }
 .keys dt { font: 600 12px var(--mono); color: var(--text); }
 .keys dd { margin: 0; color: var(--dim); }
 
+.handoffs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  overflow-x: auto;
+  font: 12px var(--mono);
+}
+.handoffs[hidden] { display: none; }
+.hlabel { color: var(--dim); font-weight: 600; white-space: nowrap; }
+.hchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px var(--mono);
+  cursor: copy;
+  white-space: nowrap;
+}
+.hchip.claimed { border-color: var(--wait); color: var(--wait); }
+.hchip code { color: var(--dim); font-size: 11px; }
+
 @media (max-width: 760px) {
   .main { grid-template-columns: 1fr; }
   .detail { display: none; }

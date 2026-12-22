@@ -205,3 +205,39 @@ func TestHTTPBackendGetErrors(t *testing.T) {
 type errorTransport struct{ err error }
 
 func (e errorTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
+
+func TestHTTPBackendHandoffs(t *testing.T) {
+	b := newHTTPTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/handoffs":
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"handoff":{"id":"hoff_1","repo":"snxwboard","title":"t","status":"open","version":1}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/handoffs":
+			io.WriteString(w, `{"handoffs":[{"id":"hoff_1","repo":"snxwboard","title":"t","status":"open","version":1}]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/handoffs/hoff_1/pickup":
+			io.WriteString(w, `{"handoff":{"id":"hoff_1","status":"claimed","lease_agent":"cursor","version":2},"session_events":[]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/handoffs/hoff_1/complete":
+			io.WriteString(w, `{"handoff":{"id":"hoff_1","status":"done","version":3}}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	h, err := b.CreateHandoff(context.Background(), CreateHandoffRequest{Repo: "snxwboard", Title: "t"})
+	if err != nil || h.ID != "hoff_1" {
+		t.Fatalf("create: %+v err=%v", h, err)
+	}
+	list, err := b.ListHandoffs(context.Background(), "open", "snxwboard", 10)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list: %+v err=%v", list, err)
+	}
+	picked, err := b.PickupHandoff(context.Background(), PickupHandoffRequest{ID: "hoff_1", Agent: "cursor"})
+	if err != nil || picked.Handoff.Status != "claimed" {
+		t.Fatalf("pickup: %+v err=%v", picked, err)
+	}
+	done, err := b.CompleteHandoff(context.Background(), CompleteHandoffRequest{ID: "hoff_1", Agent: "cursor"})
+	if err != nil || done.Status != "done" {
+		t.Fatalf("complete: %+v err=%v", done, err)
+	}
+}

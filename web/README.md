@@ -13,7 +13,7 @@ and TypeScript. Talks directly to the hosted control plane in [`edge/`](../edge/
   `blocked`, `review`, `done`), paired with an `@handle` and `/command` (`/build`, `/review`,
   `/test`, `/ship`) thread composer.
 - **Live Fleet & Schedules:** Real-time presence grid for connected machines and agent handles
-  (such as `@builder-1`, `@reviewer`, or adapters for Claude Code, Codex, and OpenCode) with stale
+  (such as `@builder-1`, `@reviewer`, or adapters for Claude Code, Codex, Cursor, and OpenCode) with stale
   detection, plus a five-field UTC Cron-as-Message schedule manager.
 - **Standards & Settings:** Browse, add, and export `snxw://standards` (CSV/JSON), configure the
   edge API URL, bearer token or Cloudflare Access cookie mode, optional local daemon URL, or run in
