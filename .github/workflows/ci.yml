@@ -41,6 +41,7 @@ jobs:
               - 'web/**'
             edge:
               - 'edge/**'
+              - 'sandbox/**'
             release:
               - '.goreleaser*'
             workflows:
@@ -166,6 +167,12 @@ jobs:
           bunx --cwd edge vitest run --maxWorkers=4
           bun run --cwd edge deploy:dry
           bun run --cwd web test:contract
+      - name: Sandbox typecheck, test and deploy dry run
+        run: |
+          bun install --cwd sandbox --frozen-lockfile
+          bun run --cwd sandbox typecheck
+          bun run --cwd sandbox test
+          bun run --cwd sandbox deploy:dry
 
   release-config:
     name: Release Config Check

@@ -65,10 +65,14 @@ func redactText(s string) string {
 	return out
 }
 
+func redactLine(s string) string {
+	return strings.Join(strings.Fields(redactText(s)), " ")
+}
+
 func sanitizeHandoffFiles(files []string) []string {
 	out := make([]string, 0, len(files))
 	for _, f := range files {
-		cleaned := strings.TrimSpace(redactText(f))
+		cleaned := redactLine(f)
 		if cleaned == "" {
 			continue
 		}
@@ -191,8 +195,8 @@ func writeHandoffMirror(repoDir string, h store.Handoff) (string, error) {
 }
 
 func (s *Server) createHandoff(ctx context.Context, in createHandoffBody) (store.Handoff, error) {
-	repo := strings.TrimSpace(redactText(in.Repo))
-	title := strings.TrimSpace(redactText(in.Title))
+	repo := redactLine(in.Repo)
+	title := redactLine(in.Title)
 	if repo == "" {
 		return store.Handoff{}, errors.New("repo is required")
 	}
@@ -215,12 +219,12 @@ func (s *Server) createHandoff(ctx context.Context, in createHandoffBody) (store
 
 	h, err := s.st.CreateHandoff(ctx, store.CreateHandoffInput{
 		Repo:         repo,
-		Branch:       redactText(in.Branch),
+		Branch:       redactLine(in.Branch),
 		Title:        title,
-		FromAgent:    redactText(in.FromAgent),
-		FromSession:  redactText(in.FromSession),
-		ToAgent:      redactText(in.ToAgent),
-		GitHead:      redactText(in.GitHead),
+		FromAgent:    redactLine(in.FromAgent),
+		FromSession:  redactLine(in.FromSession),
+		ToAgent:      redactLine(in.ToAgent),
+		GitHead:      redactLine(in.GitHead),
 		Summary:      redactText(in.Summary),
 		Remaining:    redactText(in.Remaining),
 		Rejected:     redactText(in.Rejected),
