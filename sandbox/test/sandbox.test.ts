@@ -7,9 +7,12 @@ import {
   clampInstance,
   executeSandboxRun,
   handleSandboxAlarm,
+  postCallback,
+  stopSandbox,
   signSandboxBody,
   verifySandboxSignature,
   type ContainerHandle,
+  type RunState,
   type StorageLike,
 } from "../src/core";
 
@@ -152,5 +155,44 @@ describe("sandbox core", () => {
     expect(container.destroyed).toBe(true);
     expect((await storage.get<{ status: string }>("run"))?.status).toBe("timed_out");
     expect(fakeFetch).toHaveBeenCalledTimes(1);
+  });
+
+  const running: RunState = {
+    run_id: "run_x",
+    card_id: "card_x",
+    status: "running",
+    instance: { vcpu: 1, memoryMib: 2048, diskMb: 8000 },
+    max_duration_sec: 600,
+    callback_url: "https://api.example.com/v1/sandbox/callback",
+    started_at: "2026-01-01T00:00:00.000Z",
+  };
+
+  it("records stopped and timed_out before the container is destroyed", async () => {
+    for (const [expected, act] of [
+      ["stopped", stopSandbox],
+      ["timed_out", (c: ContainerHandle, s: StorageLike) =>
+        handleSandboxAlarm(c, s, "secret-123", (async () => new Response("{}")) as unknown as typeof fetch)],
+    ] as const) {
+      const storage = createFakeStorage();
+      await storage.put("run", running);
+      const container = createFakeContainer("", 0);
+      let statusAtDestroy = "";
+      container.destroy = async () => {
+        statusAtDestroy = (storage.data.get("run") as RunState).status;
+      };
+      await act(container, storage);
+      expect(statusAtDestroy).toBe(expected);
+    }
+  });
+
+  it("retries a callback the edge cannot accept yet and stops once it is accepted", async () => {
+    const answers = [404, 503, 200, 200];
+    const fakeFetch = vi.fn(async () => new Response("{}", { status: answers.shift() }));
+    await postCallback("secret-123", running, fakeFetch as unknown as typeof fetch, [0, 0, 0]);
+    expect(fakeFetch).toHaveBeenCalledTimes(3);
+
+    const rejected = vi.fn(async () => new Response("{}", { status: 401 }));
+    await postCallback("secret-123", running, rejected as unknown as typeof fetch, [0, 0, 0]);
+    expect(rejected).toHaveBeenCalledTimes(1);
   });
 });

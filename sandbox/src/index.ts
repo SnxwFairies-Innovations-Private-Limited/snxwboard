@@ -8,6 +8,7 @@ import {
   clampInstance,
   executeSandboxRun,
   handleSandboxAlarm,
+  stopSandbox,
   verifySandboxSignature,
   type ContainerHandle,
   type DispatchPayload,
@@ -51,21 +52,7 @@ export class AgentSandbox extends DurableObject<SandboxEnv> {
     }
 
     if (request.method === "POST" && url.pathname === "/stop") {
-      const current = await storage.get<RunState>("run");
-      await storage.deleteAlarm().catch(() => undefined);
-      if (container) {
-        await container.destroy().catch(() => undefined);
-      }
-      if (current && current.status === "running") {
-        const stopped: RunState = {
-          ...current,
-          status: "stopped",
-          finished_at: new Date().toISOString(),
-        };
-        await storage.put("run", stopped);
-        return jsonResponse({ ok: true, run: stopped });
-      }
-      return jsonResponse({ ok: true, run: current ?? null });
+      return jsonResponse({ ok: true, run: await stopSandbox(container, storage) });
     }
 
     if (request.method === "POST" && url.pathname === "/start") {
@@ -74,7 +61,9 @@ export class AgentSandbox extends DurableObject<SandboxEnv> {
       }
       const dispatch = (await request.json()) as DispatchPayload;
       const secret = this.env.SANDBOX_DISPATCH_SECRET?.trim() ?? "";
-      this.doState.waitUntil(executeSandboxRun(container, storage, secret, dispatch));
+      if (!(await storage.get<RunState>("run"))) {
+        this.doState.waitUntil(executeSandboxRun(container, storage, secret, dispatch));
+      }
       return jsonResponse(
         {
           ok: true,

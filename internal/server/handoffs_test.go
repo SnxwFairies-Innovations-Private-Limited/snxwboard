@@ -123,4 +123,26 @@ func TestHandoffsHTTPRedactionMirrorAndPullContext(t *testing.T) {
 	if doneRec.Code != http.StatusOK {
 		t.Fatalf("complete status = %d, want 200 (body=%s)", doneRec.Code, doneRec.Body.String())
 	}
+	mdBytes, err = os.ReadFile(hoff.MarkdownPath)
+	if err != nil || !strings.Contains(string(mdBytes), "status: done") {
+		t.Fatalf("mirror was not refreshed on completion (err=%v): %s", err, mdBytes)
+	}
+}
+
+func TestHandoffMirrorFailureKeepsHandoffAndNamesIt(t *testing.T) {
+	s, st := newTestServer(t, 0)
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, ".snxw"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{"repo": "snxwboard", "title": "t", "mirror_dir": repoDir})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, handoffReq(http.MethodPost, "/v1/handoffs", testToken, string(body)))
+	items, err := st.ListHandoffs(context.Background(), "", "", 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("handoffs = %v, err = %v, want one saved handoff", items, err)
+	}
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), items[0].ID) {
+		t.Fatalf("status = %d body = %s, want 500 naming %s", rec.Code, rec.Body.String(), items[0].ID)
+	}
 }
