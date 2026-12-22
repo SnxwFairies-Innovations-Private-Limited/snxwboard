@@ -8,6 +8,7 @@ export const MIN_DURATION_SEC = 60;
 export const MAX_DURATION_SEC = 1800;
 export const MAX_DIFF_BYTES = 32 * 1024;
 export const MAX_SKEW_SECONDS = 300;
+const CALLBACK_RETRY_DELAYS_MS = [1_000, 4_000, 10_000];
 
 const encoder = new TextEncoder();
 
@@ -151,17 +152,18 @@ export async function verifySandboxSignature(
 export function buildRunnerScript(): string {
   return [
     "set -euo pipefail",
+    "export GIT_TERMINAL_PROMPT=0",
     "echo \"snxwboard-sandbox start agent=${RUN_AGENT} tier=${RUN_TIER}\"",
     "if [ -n \"${RUN_REPO:-}\" ]; then",
     "  case \"$RUN_REPO\" in",
-    "    https://*|http://*) REPO_URL=\"$RUN_REPO\" ;;",
+    "    https://*) REPO_URL=\"$RUN_REPO\" ;;",
     "    */*) REPO_URL=\"https://github.com/${RUN_REPO}.git\" ;;",
     "    *) echo \"invalid repo format\" >&2; exit 2 ;;",
     "  esac",
     "  if [ -n \"${RUN_BRANCH:-}\" ]; then",
-    "    git clone --depth=1 --branch \"$RUN_BRANCH\" \"$REPO_URL\" repo",
+    "    git clone --depth=1 --branch=\"$RUN_BRANCH\" -- \"$REPO_URL\" repo",
     "  else",
-    "    git clone --depth=1 \"$REPO_URL\" repo",
+    "    git clone --depth=1 -- \"$REPO_URL\" repo",
     "  fi",
     "  cd repo",
     "  git status --short",
@@ -180,6 +182,7 @@ export async function postCallback(
   secret: string,
   state: RunState,
   fetchImpl: typeof fetch = fetch,
+  retryDelaysMs: readonly number[] = CALLBACK_RETRY_DELAYS_MS,
 ): Promise<void> {
   if (!secret || !state.callback_url) return;
   const payload = JSON.stringify({
@@ -190,17 +193,25 @@ export async function postCallback(
     exit_code: state.exit_code,
     error: state.error,
   });
-  const ts = String(Math.floor(Date.now() / 1000));
-  const sig = await signSandboxBody(secret, ts, payload);
-  await fetchImpl(state.callback_url, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-sandbox-timestamp": ts,
-      "x-sandbox-signature": `sha256=${sig}`,
-    },
-    body: payload,
-  });
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt - 1]));
+    }
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await signSandboxBody(secret, ts, payload);
+    const response = await fetchImpl(state.callback_url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-sandbox-timestamp": ts,
+        "x-sandbox-signature": `sha256=${sig}`,
+      },
+      body: payload,
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => null);
+    await response?.body?.cancel().catch(() => undefined);
+    if (response && response.status !== 404 && response.status !== 429 && response.status < 500) return;
+  }
 }
 
 export async function executeSandboxRun(
@@ -265,6 +276,7 @@ export async function executeSandboxRun(
       finished_at: new Date().toISOString(),
     };
     await storage.put("run", finalState);
+    await container.destroy().catch(() => undefined);
     await postCallback(secret, finalState, fetchImpl).catch(() => undefined);
     return finalState;
   } catch (err) {
@@ -279,12 +291,29 @@ export async function executeSandboxRun(
       finished_at: new Date().toISOString(),
     };
     await storage.put("run", failedState);
+    await container.destroy().catch(() => undefined);
     await postCallback(secret, failedState, fetchImpl).catch(() => undefined);
     return failedState;
   } finally {
     await storage.deleteAlarm().catch(() => undefined);
     await container.destroy().catch(() => undefined);
   }
+}
+
+export async function stopSandbox(
+  container: ContainerHandle | undefined,
+  storage: StorageLike,
+): Promise<RunState | null> {
+  let current = (await storage.get<RunState>("run")) ?? null;
+  if (current?.status === "running") {
+    current = { ...current, status: "stopped", finished_at: new Date().toISOString() };
+    await storage.put("run", current);
+  }
+  await storage.deleteAlarm().catch(() => undefined);
+  if (container) {
+    await container.destroy().catch(() => undefined);
+  }
+  return current;
 }
 
 export async function handleSandboxAlarm(
@@ -295,9 +324,6 @@ export async function handleSandboxAlarm(
 ): Promise<void> {
   const current = await storage.get<RunState>("run");
   if (!current || current.status !== "running") return;
-  if (container) {
-    await container.destroy().catch(() => undefined);
-  }
   const timedOut: RunState = {
     ...current,
     status: "timed_out",
@@ -305,5 +331,8 @@ export async function handleSandboxAlarm(
     finished_at: new Date().toISOString(),
   };
   await storage.put("run", timedOut);
+  if (container) {
+    await container.destroy().catch(() => undefined);
+  }
   await postCallback(secret, timedOut, fetchImpl).catch(() => undefined);
 }

@@ -18,6 +18,8 @@ import (
 
 const handoffContextEventsLimit = 40
 
+var errHandoffMirror = errors.New("handoff saved but its Markdown mirror was not written")
+
 type createHandoffBody struct {
 	Repo         string   `json:"repo"`
 	Branch       string   `json:"branch"`
@@ -71,7 +73,7 @@ func sanitizeHandoffFiles(files []string) []string {
 			continue
 		}
 		if len(cleaned) > 512 {
-			cleaned = cleaned[:512]
+			cleaned = strings.ToValidUTF8(cleaned[:512], "")
 		}
 		out = append(out, cleaned)
 		if len(out) >= 100 {
@@ -229,12 +231,12 @@ func (s *Server) createHandoff(ctx context.Context, in createHandoffBody) (store
 		return store.Handoff{}, err
 	}
 
+	var mirrorErr error
 	if mirrorDir := strings.TrimSpace(in.MirrorDir); mirrorDir != "" {
 		mdPath, err := writeHandoffMirror(mirrorDir, h)
 		if err != nil {
-			return h, err
-		}
-		if updated, err := s.st.SetHandoffMarkdownPath(ctx, h.ID, mdPath); err == nil {
+			mirrorErr = fmt.Errorf("%w (id %s): %w", errHandoffMirror, h.ID, err)
+		} else if updated, err := s.st.SetHandoffMarkdownPath(ctx, h.ID, mdPath); err == nil {
 			h = updated
 		}
 	}
@@ -252,7 +254,40 @@ func (s *Server) createHandoff(ctx context.Context, in createHandoffBody) (store
 		Kind:    "handoff.create",
 		Body:    evBody,
 	})})
+	return h, mirrorErr
+}
+
+func (s *Server) refreshHandoffMirror(h store.Handoff) {
+	if h.MarkdownPath == "" {
+		return
+	}
+	repoDir := filepath.Dir(filepath.Dir(filepath.Dir(h.MarkdownPath)))
+	_, _ = writeHandoffMirror(repoDir, h)
+}
+
+func (s *Server) pickupHandoff(ctx context.Context, in store.PickupHandoffInput) (store.Handoff, error) {
+	h, err := s.st.PickupHandoff(ctx, in)
+	if err != nil {
+		return store.Handoff{}, err
+	}
+	s.refreshHandoffMirror(h)
+	s.enqueueHandoffEvent("handoff.pickup", h, h.LeaseAgent)
 	return h, nil
+}
+
+func (s *Server) completeHandoff(ctx context.Context, in store.CompleteHandoffInput) (store.Handoff, error) {
+	h, err := s.st.CompleteHandoff(ctx, in)
+	if err != nil {
+		return store.Handoff{}, err
+	}
+	s.refreshHandoffMirror(h)
+	s.enqueueHandoffEvent("handoff.complete", h, in.Agent)
+	return h, nil
+}
+
+func (s *Server) enqueueHandoffEvent(kind string, h store.Handoff, agent string) {
+	body, _ := json.Marshal(map[string]any{"handoff_id": h.ID, "repo": h.Repo, "agent": agent, "version": h.Version})
+	s.enqueue([]store.Event{normalizeEvent(store.Event{Source: "handoff", Session: h.FromSession, Kind: kind, Body: body})})
 }
 
 func (s *Server) handoffSessionEvents(ctx context.Context, fromSession string) []store.Event {
@@ -302,7 +337,11 @@ func (s *Server) handleCreateHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	h, err := s.createHandoff(r.Context(), body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, errHandoffMirror) {
+			status = http.StatusInternalServerError
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"handoff": h})
@@ -346,7 +385,7 @@ func (s *Server) handlePickupHandoff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "agent is required")
 		return
 	}
-	h, err := s.st.PickupHandoff(r.Context(), store.PickupHandoffInput{
+	h, err := s.pickupHandoff(r.Context(), store.PickupHandoffInput{
 		ID:         id,
 		Agent:      agent,
 		Version:    body.Version,
@@ -363,8 +402,6 @@ func (s *Server) handlePickupHandoff(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	evBody, _ := json.Marshal(map[string]any{"handoff_id": h.ID, "repo": h.Repo, "agent": h.LeaseAgent, "version": h.Version})
-	s.enqueue([]store.Event{normalizeEvent(store.Event{Source: "handoff", Session: h.FromSession, Kind: "handoff.pickup", Body: evBody})})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"handoff":        h,
 		"session_events": s.handoffSessionEvents(r.Context(), h.FromSession),
@@ -388,7 +425,7 @@ func (s *Server) handleCompleteHandoff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "agent is required")
 		return
 	}
-	h, err := s.st.CompleteHandoff(r.Context(), store.CompleteHandoffInput{
+	h, err := s.completeHandoff(r.Context(), store.CompleteHandoffInput{
 		ID:           id,
 		Agent:        agent,
 		Summary:      redactText(body.Summary),
@@ -406,7 +443,5 @@ func (s *Server) handleCompleteHandoff(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	evBody, _ := json.Marshal(map[string]any{"handoff_id": h.ID, "repo": h.Repo, "agent": agent, "version": h.Version})
-	s.enqueue([]store.Event{normalizeEvent(store.Event{Source: "handoff", Session: h.FromSession, Kind: "handoff.complete", Body: evBody})})
 	writeJSON(w, http.StatusOK, map[string]any{"handoff": h})
 }

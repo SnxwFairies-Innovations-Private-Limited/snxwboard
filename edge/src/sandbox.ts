@@ -12,7 +12,6 @@ import type {
 } from "./types";
 import { isPrivileged } from "./auth";
 import {
-  auditStmt,
   broadcast,
   getOpenBlockersForCard,
   getWipCapState,
@@ -29,10 +28,12 @@ import {
   readJsonObject,
 } from "./http";
 import { hexToBytes } from "./ops";
+import { isSafePublicHttpsUrl, truncateUtf8 } from "./clip";
 
 const MAX_CALLBACK_BYTES = 256 * 1024;
 const MAX_DIFF_BYTES = 32 * 1024;
 const MAX_SKEW_SECONDS = 300;
+const DEFAULT_CALLBACK_URL = "https://api.snxwboard.app/v1/sandbox/callback";
 const encoder = new TextEncoder();
 
 export interface SandboxTierSpec {
@@ -132,20 +133,31 @@ function resolveAgent(raw: unknown): string {
   return value;
 }
 
-function resolveSafeCallbackUrl(raw: unknown, fallbackOrigin?: string): string | null {
-  const candidate =
-    typeof raw === "string" && raw.trim()
-      ? raw.trim()
-      : fallbackOrigin
-        ? `${fallbackOrigin.replace(/\/+$/, "")}/v1/sandbox/callback`
-        : "https://api.snxwboard.app/v1/sandbox/callback";
-  try {
-    const u = new URL(candidate);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
-    return u.toString();
-  } catch {
-    return null;
+function resolveCallbackUrl(origin?: string): string {
+  if (!origin) return DEFAULT_CALLBACK_URL;
+  const url = new URL("/v1/sandbox/callback", origin);
+  if (url.hostname !== "localhost" && url.hostname !== "127.0.0.1") url.protocol = "https:";
+  return url.toString();
+}
+
+function resolveRepo(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (value.length <= 300) {
+    if (/^[A-Za-z0-9_][A-Za-z0-9._-]*\/[A-Za-z0-9_.][A-Za-z0-9._-]*$/.test(value)) return value;
+    const url = isSafePublicHttpsUrl(value);
+    if (url) return url.toString();
   }
+  throw new SandboxError(400, "invalid_repo", "repo must be owner/name or a public https:// URL without credentials");
+}
+
+function resolveBranch(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (value.length > 200 || value.includes("..") || !/^[A-Za-z0-9_][A-Za-z0-9._/+@#-]*$/.test(value)) {
+    throw new SandboxError(400, "invalid_branch", "branch must be a plain Git branch or tag name");
+  }
+  return value;
 }
 
 export interface DispatchCardInput {
@@ -156,7 +168,6 @@ export interface DispatchCardInput {
   prompt?: unknown;
   max_duration_sec?: unknown;
   override_wip?: unknown;
-  callback_url?: unknown;
   callback_origin?: string;
 }
 
@@ -220,13 +231,10 @@ export async function dispatchCardSandbox(
   const spec = SANDBOX_TIERS[tier];
   const agent = resolveAgent(input.agent);
   const maxDurationSec = clampDuration(input.max_duration_sec, spec.default_max_duration_sec);
-  const repo = optionalString(input.repo, 300);
-  const branch = optionalString(input.branch, 200);
+  const repo = resolveRepo(input.repo);
+  const branch = resolveBranch(input.branch);
   const prompt = optionalString(input.prompt, 16_000) ?? card.description ?? card.title;
-  const callbackUrl = resolveSafeCallbackUrl(input.callback_url, input.callback_origin);
-  if (!callbackUrl) {
-    throw new SandboxError(400, "invalid_callback_url", "callback_url must be a valid HTTP(S) URL");
-  }
+  const callbackUrl = resolveCallbackUrl(input.callback_origin);
 
   const runId = newId("run");
   const dispatchPayload = JSON.stringify({
@@ -423,28 +431,31 @@ export async function stopSandboxRun(
   const leaseAgent = `@sandbox-${run.agent}`;
   const results = await env.DB.batch([
     env.DB.prepare(
-      `UPDATE sandbox_runs
-          SET status = 'stopped', finished_at = COALESCE(finished_at, ?), updated_at = ?
-        WHERE id = ?
-        RETURNING *`,
-    ).bind(now, now, runId),
-    env.DB.prepare(
       `UPDATE cards
           SET status = 'ready', lease_agent = NULL, lease_expires_at = NULL,
               revision_token = ?, version = version + 1, updated_at = ?
         WHERE id = ? AND status = 'running' AND lease_agent = ?
+          AND EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))
         RETURNING *`,
-    ).bind(newId("rev"), now, run.card_id, leaseAgent),
-    auditStmt(env.DB, {
-      actor: identity.handle,
-      action: "sandbox.stop",
-      subject: run.card_id,
-      detail: { run_id: runId },
-    }),
+    ).bind(newId("rev"), now, run.card_id, leaseAgent, runId),
+    env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'sandbox.stop', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))`,
+    ).bind(newId("aud"), identity.handle, run.card_id, JSON.stringify({ run_id: runId }), now, runId),
+    env.DB.prepare(
+      `UPDATE sandbox_runs
+          SET status = 'stopped', finished_at = ?, updated_at = ?
+        WHERE id = ? AND status IN ('queued', 'running')
+        RETURNING *`,
+    ).bind(now, now, runId),
   ]);
 
-  const updatedRun = (results[0]?.results?.[0] ?? run) as SandboxRunRow;
-  const updatedCardRaw = (results[1]?.results?.[0] ?? null) as CardRow | null;
+  const updatedRun = (results[2]?.results?.[0] ?? null) as SandboxRunRow | null;
+  if (!updatedRun) {
+    return { run: (await getSandboxRun(env.DB, runId)) ?? run, card: null };
+  }
+  const updatedCardRaw = (results[0]?.results?.[0] ?? null) as CardRow | null;
   let cardWithDeps: (CardRow & { blocked_by: string[] }) | null = null;
   if (updatedCardRaw) {
     cardWithDeps = {
@@ -579,7 +590,7 @@ export async function handleSandboxCallback(c: Context<AppEnv>): Promise<Respons
 
   const summary = optionalString(parsed.summary, 4000);
   const rawDiff = typeof parsed.diff_excerpt === "string" ? parsed.diff_excerpt : null;
-  const diffExcerpt = rawDiff ? rawDiff.slice(0, MAX_DIFF_BYTES) : null;
+  const diffExcerpt = rawDiff ? truncateUtf8(rawDiff, MAX_DIFF_BYTES) : null;
   const exitCode =
     typeof parsed.exit_code === "number" && Number.isInteger(parsed.exit_code)
       ? parsed.exit_code
@@ -602,36 +613,57 @@ export async function handleSandboxCallback(c: Context<AppEnv>): Promise<Respons
 
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
-      `UPDATE sandbox_runs
-          SET status = ?, summary = COALESCE(?, summary), diff_excerpt = COALESCE(?, diff_excerpt),
-              exit_code = COALESCE(?, exit_code), error = COALESCE(?, error),
-              finished_at = ?, updated_at = ?
-        WHERE id = ?
-        RETURNING *`,
-    ).bind(status, summary, diffExcerpt, exitCode, errorMsg, now, now, runId),
-    c.env.DB.prepare(
       `UPDATE cards
           SET status = ?,
               lease_agent = CASE WHEN ? = 'review' THEN lease_agent ELSE NULL END,
               lease_expires_at = CASE WHEN ? = 'review' THEN lease_expires_at ELSE NULL END,
               revision_token = ?, version = version + 1, updated_at = ?
         WHERE id = ? AND status = 'running' AND lease_agent = ?
+          AND EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))
         RETURNING *`,
-    ).bind(nextCardStatus, nextCardStatus, nextCardStatus, newId("rev"), now, existing.card_id, leaseAgent),
+    ).bind(
+      nextCardStatus,
+      nextCardStatus,
+      nextCardStatus,
+      newId("rev"),
+      now,
+      existing.card_id,
+      leaseAgent,
+      runId,
+    ),
     c.env.DB.prepare(
       `INSERT INTO ops_events (id, type, source, payload, received_at)
-       VALUES (?, ?, 'sandbox', ?, ?)`,
-    ).bind(opsId, opsKind, JSON.stringify(opsPayload), now),
-    auditStmt(c.env.DB, {
-      actor: leaseAgent,
-      action: "sandbox.callback",
-      subject: existing.card_id,
-      detail: { run_id: runId, status, exit_code: exitCode },
-    }),
+       SELECT ?, ?, 'sandbox', ?, ?
+        WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))`,
+    ).bind(opsId, opsKind, JSON.stringify(opsPayload), now, runId),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, 'sandbox.callback', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))`,
+    ).bind(
+      newId("aud"),
+      leaseAgent,
+      existing.card_id,
+      JSON.stringify({ run_id: runId, status, exit_code: exitCode }),
+      now,
+      runId,
+    ),
+    c.env.DB.prepare(
+      `UPDATE sandbox_runs
+          SET status = ?, summary = COALESCE(?, summary), diff_excerpt = COALESCE(?, diff_excerpt),
+              exit_code = COALESCE(?, exit_code), error = COALESCE(?, error),
+              finished_at = ?, updated_at = ?
+        WHERE id = ? AND status IN ('queued', 'running')
+        RETURNING *`,
+    ).bind(status, summary, diffExcerpt, exitCode, errorMsg, now, now, runId),
   ]);
 
-  const updatedRun = (results[0]?.results?.[0] ?? existing) as SandboxRunRow;
-  const updatedCardRaw = (results[1]?.results?.[0] ?? null) as CardRow | null;
+  const updatedRun = (results[3]?.results?.[0] ?? null) as SandboxRunRow | null;
+  if (!updatedRun) {
+    const settled = (await getSandboxRun(c.env.DB, runId)) ?? existing;
+    return c.json({ run: settled, card: null, duplicate: true });
+  }
+  const updatedCardRaw = (results[0]?.results?.[0] ?? null) as CardRow | null;
   let cardWithDeps: (CardRow & { blocked_by: string[] }) | null = null;
   if (updatedCardRaw) {
     cardWithDeps = {
