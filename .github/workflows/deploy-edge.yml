@@ -49,6 +49,7 @@ jobs:
             fi
             sleep 5
           done
+          curl -sS --max-time 10 -o /dev/null -D - https://api.snxwboard.app/health | grep -iE '^(HTTP|server|cf-ray|cf-mitigated|content-type)' || true
           echo "::error::api.snxwboard.app/health failed after deploy"; exit 1
       - name: Roll back on failed smoke check
         if: failure() && steps.smoke.outcome == 'failure'
