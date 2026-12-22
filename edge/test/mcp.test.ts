@@ -76,6 +76,10 @@ describe("MCP", () => {
       "get_factory_summary",
       "list_projects",
       "search_workspace",
+      "dispatch_card",
+      "list_runs",
+      "stop_run",
+      "clip_url",
     ]);
 
     const resources = await rpc(env, owner.token, { jsonrpc: "2.0", id: 3, method: "resources/list" });

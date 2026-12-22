@@ -91,6 +91,90 @@ func (b *HTTPBackend) Ingest(ctx context.Context, ev IngestEvent) error {
 	return nil
 }
 
+func (b *HTTPBackend) CreateHandoff(ctx context.Context, req CreateHandoffRequest) (Handoff, error) {
+	var out struct {
+		Handoff Handoff `json:"handoff"`
+	}
+	if err := b.postJSON(ctx, "/v1/handoffs", req, http.StatusCreated, &out); err != nil {
+		return Handoff{}, err
+	}
+	return out.Handoff, nil
+}
+
+func (b *HTTPBackend) ListHandoffs(ctx context.Context, status, repo string, limit int) ([]Handoff, error) {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if repo != "" {
+		q.Set("repo", repo)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out struct {
+		Handoffs []Handoff `json:"handoffs"`
+	}
+	if err := b.get(ctx, "/v1/handoffs", q, &out); err != nil {
+		return nil, err
+	}
+	if out.Handoffs == nil {
+		out.Handoffs = []Handoff{}
+	}
+	return out.Handoffs, nil
+}
+
+func (b *HTTPBackend) PickupHandoff(ctx context.Context, req PickupHandoffRequest) (HandoffWithContext, error) {
+	var out HandoffWithContext
+	path := "/v1/handoffs/" + url.PathEscape(req.ID) + "/pickup"
+	if err := b.postJSON(ctx, path, req, http.StatusOK, &out); err != nil {
+		return HandoffWithContext{}, err
+	}
+	if out.SessionEvents == nil {
+		out.SessionEvents = []Event{}
+	}
+	return out, nil
+}
+
+func (b *HTTPBackend) CompleteHandoff(ctx context.Context, req CompleteHandoffRequest) (Handoff, error) {
+	var out struct {
+		Handoff Handoff `json:"handoff"`
+	}
+	path := "/v1/handoffs/" + url.PathEscape(req.ID) + "/complete"
+	if err := b.postJSON(ctx, path, req, http.StatusOK, &out); err != nil {
+		return Handoff{}, err
+	}
+	return out.Handoff, nil
+}
+
+func (b *HTTPBackend) postJSON(ctx context.Context, path string, in any, wantStatus int, out any) error {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url(path, nil), bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	b.authorise(req)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("daemon not reachable at %s: %w", b.addr, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != wantStatus {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<12))
+		return fmt.Errorf("%s: %s: %s", path, resp.Status, bytes.TrimSpace(msg))
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return fmt.Errorf("%s: decode: %w", path, err)
+		}
+	}
+	return nil
+}
+
 func (b *HTTPBackend) get(ctx context.Context, path string, q url.Values, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.url(path, q), nil)
 	if err != nil {

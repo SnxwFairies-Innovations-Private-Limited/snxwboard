@@ -1,7 +1,9 @@
 /** @vitest-environment happy-dom */
-import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
+import { DeliveryBoard } from '../components/DeliveryBoard';
 import { GraphAndTimelineView } from '../components/GraphAndTimelineView';
 import { OpsAndFactoryView } from '../components/OpsAndFactoryView';
 import { ProjectsAndBacklogView } from '../components/ProjectsAndBacklogView';
@@ -14,6 +16,7 @@ import {
   DEMO_OPS_DIGESTS,
   DEMO_OPS_EVENTS,
   DEMO_PROJECTS,
+  DEMO_SANDBOX_RUNS,
   DEMO_SCHEDULES,
   DEMO_SHIP_REPOS,
   DEMO_STANDUP,
@@ -137,5 +140,125 @@ describe('consolidated cockpit views', () => {
     expect(workspaceHtml).toContain('Workspace');
     expect(workspaceHtml).toContain('# Standup');
     expect(workspaceHtml).not.toContain('<script>');
+  });
+
+  it('dispatches and stops sandboxes and renders runner output as inert text', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const readyCard = DEMO_CARDS.find((c) => c.status === 'ready' && c.blocked_by.length === 0)!;
+    const blockedCard = DEMO_CARDS.find((c) => c.status === 'ready' && c.blocked_by.length > 0)!;
+    const onDispatchCard = vi.fn(async () => undefined);
+    const onStopRun = vi.fn(async () => undefined);
+    const hostileRun = {
+      ...DEMO_SANDBOX_RUNS[0]!,
+      id: 'run_hostile',
+      card_id: readyCard.id,
+      summary: '<img src=x onerror=alert(1)> javascript:alert(1)',
+      diff_excerpt: '<script>alert(2)</script>',
+    };
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const render = (cards: typeof DEMO_CARDS) =>
+      act(async () => {
+        root.render(
+          createElement(DeliveryBoard, {
+            key: cards[0]!.id,
+            cards,
+            messages: [],
+            ownerHandle: '@owner',
+            availableHandles: [],
+            onCreateCard: vi.fn(async () => undefined),
+            onPostMessage: vi.fn(async () => undefined),
+            runs: [hostileRun],
+            onDispatchCard,
+            onStopRun,
+          }),
+        );
+      });
+    const button = (label: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === label)!;
+
+    await render([readyCard]);
+    expect(container.textContent).toContain('8 vCPU / 24 GiB');
+    expect(container.textContent).toContain('<script>alert(2)</script>');
+    expect(container.querySelector('script, img')).toBeNull();
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+
+    await act(async () => button('Dispatch Sandbox').click());
+    expect(onDispatchCard).toHaveBeenCalledWith(readyCard.id, {
+      tier: 'standard',
+      agent: 'opencode',
+      repo: readyCard.repo,
+      prompt: undefined,
+    });
+    await act(async () => button('Stop').click());
+    expect(onStopRun).toHaveBeenCalledWith('run_hostile');
+
+    await render([blockedCard]);
+    expect(button('Dispatch Sandbox').disabled).toBe(true);
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('clips a URL from the notes view and keeps hostile note text inert', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const onClipNote = vi.fn(async () => true);
+    const noop = vi.fn(async () => undefined);
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        createElement(WorkspaceToolsView, {
+          standup: DEMO_STANDUP,
+          notes: [
+            {
+              ...DEMO_NOTES[0]!,
+              title: '<img src=x onerror=alert(1)>',
+              body: 'Source: https://example.com/post\n\n<script>alert(1)</script> javascript:alert(1)',
+            },
+          ],
+          templates: [],
+          workLogs: [],
+          totalWorkSeconds: 0,
+          cards: [],
+          projects: [],
+          onCreateNote: noop,
+          onUpdateNote: noop,
+          onDeleteNote: noop,
+          onCreateTemplate: noop,
+          onDeleteTemplate: noop,
+          onSpawnCard: noop,
+          onCreateWorkLog: noop,
+          onDeleteWorkLog: noop,
+          onClipNote,
+        }),
+      );
+    });
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((b) => b.textContent?.includes('Notes & Runbooks'))!
+        .click();
+    });
+    expect(container.querySelector('script, img')).toBeNull();
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Article URL"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(input, 'https://example.com/post');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      input.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onClipNote).toHaveBeenCalledWith({
+      url: 'https://example.com/post',
+      tags: [],
+      project_id: null,
+    });
+    expect(input.value).toBe('');
+    await act(async () => root.unmount());
+    container.remove();
   });
 });

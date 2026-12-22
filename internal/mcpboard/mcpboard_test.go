@@ -15,6 +15,7 @@ type fakeBackend struct {
 	sessions []Session
 	events   []Event
 	ingested []IngestEvent
+	handoffs []Handoff
 	err      error
 }
 
@@ -32,6 +33,82 @@ func (f *fakeBackend) Ingest(_ context.Context, ev IngestEvent) error {
 	}
 	f.ingested = append(f.ingested, ev)
 	return nil
+}
+
+func (f *fakeBackend) CreateHandoff(_ context.Context, req CreateHandoffRequest) (Handoff, error) {
+	if f.err != nil {
+		return Handoff{}, f.err
+	}
+	h := Handoff{
+		ID:          "hoff_fake1",
+		Repo:        req.Repo,
+		Branch:      req.Branch,
+		Title:       req.Title,
+		Status:      "open",
+		FromAgent:   req.FromAgent,
+		FromSession: req.FromSession,
+		ToAgent:     req.ToAgent,
+		Version:     1,
+		Summary:     req.Summary,
+		Remaining:   req.Remaining,
+		Rejected:    req.Rejected,
+		Files:       req.Files,
+	}
+	f.handoffs = append(f.handoffs, h)
+	return h, nil
+}
+
+func (f *fakeBackend) ListHandoffs(_ context.Context, status, repo string, _ int) ([]Handoff, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make([]Handoff, 0, len(f.handoffs))
+	for _, h := range f.handoffs {
+		if status != "" && h.Status != status {
+			continue
+		}
+		if repo != "" && !strings.Contains(strings.ToLower(h.Repo), strings.ToLower(repo)) {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
+func (f *fakeBackend) PickupHandoff(_ context.Context, req PickupHandoffRequest) (HandoffWithContext, error) {
+	if f.err != nil {
+		return HandoffWithContext{}, f.err
+	}
+	for i := range f.handoffs {
+		if f.handoffs[i].ID == req.ID {
+			if f.handoffs[i].Status == "claimed" && f.handoffs[i].LeaseAgent != "" && f.handoffs[i].LeaseAgent != req.Agent {
+				return HandoffWithContext{}, errors.New("handoff conflict")
+			}
+			f.handoffs[i].Status = "claimed"
+			f.handoffs[i].LeaseAgent = req.Agent
+			f.handoffs[i].Version++
+			return HandoffWithContext{Handoff: f.handoffs[i], SessionEvents: f.events}, nil
+		}
+	}
+	return HandoffWithContext{}, errors.New("handoff not found")
+}
+
+func (f *fakeBackend) CompleteHandoff(_ context.Context, req CompleteHandoffRequest) (Handoff, error) {
+	if f.err != nil {
+		return Handoff{}, f.err
+	}
+	for i := range f.handoffs {
+		if f.handoffs[i].ID == req.ID {
+			f.handoffs[i].Status = "done"
+			f.handoffs[i].LeaseAgent = ""
+			f.handoffs[i].Version++
+			if req.Summary != "" {
+				f.handoffs[i].Summary = req.Summary
+			}
+			return f.handoffs[i], nil
+		}
+	}
+	return Handoff{}, errors.New("handoff not found")
 }
 
 func seeded() (*fakeBackend, []Session) {
@@ -141,7 +218,10 @@ func TestToolsListCoversEveryTool(t *testing.T) {
 	b, _ := seeded()
 	resps := serve(t, b, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	tools := resps[0]["result"].(map[string]any)["tools"].([]any)
-	want := []string{"whats_running", "list_sessions", "get_session", "search_feed", "notify_me", "snxw_ingest"}
+	want := []string{
+		"whats_running", "list_sessions", "get_session", "search_feed", "notify_me", "snxw_ingest",
+		"create_handoff", "list_handoffs", "pickup_handoff", "complete_handoff",
+	}
 	seen := map[string]bool{}
 	for _, raw := range tools {
 		tool := raw.(map[string]any)
@@ -340,5 +420,41 @@ func TestBackendFailureIsAnErrorResult(t *testing.T) {
 	resp := serve(t, b, call("18", "whats_running", `{}`))[0]
 	if resp["result"].(map[string]any)["isError"] != true {
 		t.Errorf("a backend failure must be an error result the model can read, got %v", resp)
+	}
+}
+
+func TestHandoffToolsWorkflow(t *testing.T) {
+	b, _ := seeded()
+	b.events = []Event{{Seq: 9, Kind: "tool.end", Session: "calm", Body: json.RawMessage(`{"ok":true}`)}}
+
+	created := toolJSON(t, serve(t, b, call("19", "create_handoff", `{"repo":"snxwboard","title":"Pass baton","from_agent":"claude","from_session":"calm","to_agent":"cursor"}`))[0])
+	hoff := created["handoff"].(map[string]any)
+	id := hoff["id"].(string)
+	if id != "hoff_fake1" || hoff["status"] != "open" {
+		t.Fatalf("unexpected created handoff: %v", hoff)
+	}
+
+	listed := toolJSON(t, serve(t, b, call("20", "list_handoffs", `{"status":"open","repo":"SNXW"}`))[0])
+	if listed["count"].(float64) != 1 {
+		t.Fatalf("list_handoffs count = %v, want 1", listed["count"])
+	}
+
+	picked := toolJSON(t, serve(t, b, call("21", "pickup_handoff", `{"id":"hoff_fake1","agent":"cursor"}`))[0])
+	pickedHoff := picked["handoff"].(map[string]any)
+	if pickedHoff["status"] != "claimed" || pickedHoff["lease_agent"] != "cursor" {
+		t.Fatalf("unexpected picked handoff: %v", pickedHoff)
+	}
+	if len(picked["session_events"].([]any)) != 1 {
+		t.Fatalf("expected session_events in pickup response: %v", picked)
+	}
+
+	conflict := serve(t, b, call("22", "pickup_handoff", `{"id":"hoff_fake1","agent":"codex"}`))[0]
+	if conflict["result"].(map[string]any)["isError"] != true {
+		t.Fatalf("expected lease conflict error result: %v", conflict)
+	}
+
+	completed := toolJSON(t, serve(t, b, call("23", "complete_handoff", `{"id":"hoff_fake1","agent":"cursor","summary":"finished"}`))[0])
+	if completed["handoff"].(map[string]any)["status"] != "done" {
+		t.Fatalf("expected done status: %v", completed)
 	}
 }

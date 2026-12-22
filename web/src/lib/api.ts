@@ -8,6 +8,8 @@ import type {
   Card,
   CardPriority,
   CardTemplate,
+  ClipNotePayload,
+  ClipNoteResponse,
   CreateCardPayload,
   CreateMessagePayload,
   CreateNotePayload,
@@ -18,6 +20,8 @@ import type {
   CreateWorkLogPayload,
   DecisionPayload,
   DecisionResponse,
+  DispatchSandboxPayload,
+  DispatchSandboxResponse,
   EdgeCardRecord,
   EdgeCardStatus,
   EdgeDecisionResponse,
@@ -37,12 +41,14 @@ import type {
   Project,
   PublishPresencePayload,
   ReviewerVerdict,
+  SandboxRun,
   Schedule,
   ShipRepoStatus,
   ShipStatusResponse,
   SSEEvent,
   Standard,
   StandupSummary,
+  StopSandboxResponse,
   StreamStatus,
   ThreadMessage,
   UpdateNotePayload,
@@ -362,6 +368,27 @@ export function mapEdgeMessage(
     status: raw.status ?? undefined,
     created_at: raw.created_at || new Date().toISOString(),
   };
+}
+
+export type RawNoteInput = Omit<Note, 'pinned'> & { pinned: boolean | number };
+
+export function mapEdgeNote(raw: RawNoteInput): Note {
+  return {
+    ...raw,
+    pinned: Boolean(raw.pinned),
+    tags_list: Array.isArray(raw.tags_list) ? raw.tags_list : [],
+  };
+}
+
+export function getApiErrorMessage(err: unknown): string | null {
+  if (!(err instanceof ApiError)) return null;
+  try {
+    const parsed: unknown = JSON.parse(err.body);
+    const detail = isRecord(parsed) && isRecord(parsed.error) ? parsed.error.message : null;
+    return typeof detail === 'string' && detail ? detail : null;
+  } catch {
+    return null;
+  }
 }
 
 export class SSEStreamParser {
@@ -880,45 +907,33 @@ export class SnxwBoardClient {
     if (params?.tag) query.set('tag', params.tag);
     if (params?.q) query.set('q', params.q);
     const suffix = query.toString() ? `?${query.toString()}` : '';
-    const raw = await this.request<{ notes?: Array<Omit<Note, 'pinned'> & { pinned: boolean | number }> }>(
+    const raw = await this.request<{ notes?: RawNoteInput[] }>(
       `/v1/notes${suffix}`,
       { method: 'GET' },
     );
-    return (raw?.notes ?? []).map((n) => ({
-      ...n,
-      pinned: Boolean(n.pinned),
-      tags_list: Array.isArray(n.tags_list) ? n.tags_list : [],
-    }));
+    return (raw?.notes ?? []).map(mapEdgeNote);
   }
 
   async createNote(payload: CreateNotePayload): Promise<Note> {
-    const raw = await this.request<{ note: Omit<Note, 'pinned'> & { pinned: boolean | number } }>(
+    const raw = await this.request<{ note: RawNoteInput }>(
       '/v1/notes',
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
     );
-    return {
-      ...raw.note,
-      pinned: Boolean(raw.note.pinned),
-      tags_list: Array.isArray(raw.note.tags_list) ? raw.note.tags_list : [],
-    };
+    return mapEdgeNote(raw.note);
   }
 
   async updateNote(noteId: string, payload: UpdateNotePayload): Promise<Note> {
-    const raw = await this.request<{ note: Omit<Note, 'pinned'> & { pinned: boolean | number } }>(
+    const raw = await this.request<{ note: RawNoteInput }>(
       `/v1/notes/${encodeURIComponent(noteId)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(payload),
       },
     );
-    return {
-      ...raw.note,
-      pinned: Boolean(raw.note.pinned),
-      tags_list: Array.isArray(raw.note.tags_list) ? raw.note.tags_list : [],
-    };
+    return mapEdgeNote(raw.note);
   }
 
   async deleteNote(noteId: string): Promise<void> {
@@ -926,6 +941,40 @@ export class SnxwBoardClient {
       `/v1/notes/${encodeURIComponent(noteId)}`,
       { method: 'DELETE' },
     );
+  }
+
+  async clipNote(payload: ClipNotePayload): Promise<ClipNoteResponse> {
+    const raw = await this.request<Omit<ClipNoteResponse, 'note'> & { note: RawNoteInput }>(
+      '/v1/notes/clip',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+    return { ...raw, note: mapEdgeNote(raw.note) };
+  }
+
+  async listRuns(params?: { card_id?: string; status?: string; limit?: number }): Promise<SandboxRun[]> {
+    const query = new URLSearchParams();
+    if (params?.card_id) query.set('card_id', params.card_id);
+    if (params?.status) query.set('status', params.status);
+    if (params?.limit) query.set('limit', String(params.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    const raw = await this.request<{ runs?: SandboxRun[] }>(`/v1/runs${suffix}`, { method: 'GET' });
+    return Array.isArray(raw?.runs) ? raw.runs : [];
+  }
+
+  async dispatchCard(cardId: string, payload: DispatchSandboxPayload): Promise<DispatchSandboxResponse> {
+    const raw = await this.request<{ run: SandboxRun; card: RawCardInput }>(
+      `/v1/cards/${encodeURIComponent(cardId)}/dispatch`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+    return { run: raw.run, card: mapEdgeCard(raw.card) };
+  }
+
+  async stopRun(runId: string): Promise<StopSandboxResponse> {
+    const raw = await this.request<{ run: SandboxRun; card: RawCardInput | null }>(
+      `/v1/runs/${encodeURIComponent(runId)}/stop`,
+      { method: 'POST' },
+    );
+    return { run: raw.run, card: raw.card ? mapEdgeCard(raw.card) : null };
   }
 
   async getTemplates(): Promise<CardTemplate[]> {

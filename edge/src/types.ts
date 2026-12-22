@@ -15,6 +15,8 @@ export interface Env {
   WORKSPACE_HUB: DurableObjectNamespace;
   OPS_INGEST_SECRET?: string;
   GITHUB_WEBHOOK_SECRET?: string;
+  SANDBOX_DISPATCH_URL?: string;
+  SANDBOX_DISPATCH_SECRET?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
   WORKSPACE_ID?: string;
@@ -238,5 +240,41 @@ export const PRESENCE_STATUSES: readonly PresenceStatus[] = [
   "waiting_for_you",
   "offline",
 ];
+
+export type SandboxTier = "lite" | "standard" | "heavy";
+
+export const SANDBOX_TIERS_LIST: readonly SandboxTier[] = ["lite", "standard", "heavy"];
+
+export type SandboxRunStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "timed_out";
+
+export interface SandboxRunRow {
+  id: string;
+  card_id: string;
+  actor: string;
+  agent: string;
+  repo: string | null;
+  branch: string | null;
+  tier: SandboxTier;
+  vcpu: number;
+  memory_mib: number;
+  disk_mb: number;
+  max_duration_sec: number;
+  status: SandboxRunStatus;
+  sandbox_id: string | null;
+  prompt: string;
+  summary: string | null;
+  diff_excerpt: string | null;
+  exit_code: number | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  updated_at: string;
+}
 
 export const ROLES: readonly Role[] = ["owner", "admin", "builder", "observer"];

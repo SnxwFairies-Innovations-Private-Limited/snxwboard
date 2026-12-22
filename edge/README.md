@@ -23,6 +23,9 @@ edge/
   src/hub.ts                WorkspaceHub Durable Object: SSE replay + live tail + presence
   src/mcp.ts                POST /mcp Streamable HTTP JSON-RPC 2.0
   src/auth.ts               bearer-token hashing + Cloudflare Access JWT verification
+  src/clip.ts               URL clip-to-note: safe fetch, webxtract extraction, note insert
+  src/sandbox.ts            sandbox dispatch, signed runner callback, run list and stop
+  src/shims/                serves webxtract's bundled model through node:fs inside the Worker
   src/ops.ts                HMAC-verified ops ingest (gzip/identity, 1 MB cap, 300 s replay window)
   src/core.ts               message writes, hub broadcast, audit helpers
   src/schedules.ts          cron-as-message evaluation

@@ -6,6 +6,7 @@ import {
   Download,
   FileText,
   Layers,
+  Link2,
   Pin,
   Play,
   Plus,
@@ -19,6 +20,7 @@ import type {
   Card,
   CardPriority,
   CardTemplate,
+  ClipNotePayload,
   CreateCardPayload,
   CreateNotePayload,
   CreateTemplatePayload,
@@ -47,6 +49,7 @@ export interface WorkspaceToolsViewProps {
   onSpawnCard: (payload: CreateCardPayload) => Promise<void>;
   onCreateWorkLog: (payload: CreateWorkLogPayload) => Promise<void>;
   onDeleteWorkLog: (id: string) => Promise<void>;
+  onClipNote?: (payload: ClipNotePayload) => Promise<boolean>;
 }
 
 type SubView = 'standup' | 'notes' | 'templates' | 'focus';
@@ -91,6 +94,7 @@ export function WorkspaceToolsView({
   onSpawnCard,
   onCreateWorkLog,
   onDeleteWorkLog,
+  onClipNote,
 }: WorkspaceToolsViewProps) {
   const [subView, setSubView] = useState<SubView>('standup');
   const [copied, setCopied] = useState(false);
@@ -101,6 +105,10 @@ export function WorkspaceToolsView({
   const [noteTags, setNoteTags] = useState('');
   const [notePinned, setNotePinned] = useState(false);
   const [noteProjectId, setNoteProjectId] = useState('');
+
+  const [clipUrl, setClipUrl] = useState('');
+  const [clipTags, setClipTags] = useState('');
+  const [clipping, setClipping] = useState(false);
 
   const [tplName, setTplName] = useState('');
   const [tplDesc, setTplDesc] = useState('');
@@ -165,6 +173,28 @@ export function WorkspaceToolsView({
     setNoteBody('');
     setNoteTags('');
     setNotePinned(false);
+  };
+
+  const handleClip = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onClipNote || clipping || !clipUrl.trim()) return;
+    setClipping(true);
+    try {
+      const saved = await onClipNote({
+        url: clipUrl.trim(),
+        tags: clipTags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        project_id: noteProjectId || null,
+      });
+      if (saved) {
+        setClipUrl('');
+        setClipTags('');
+      }
+    } finally {
+      setClipping(false);
+    }
   };
 
   const handleAddTemplate = async (e: React.FormEvent) => {
@@ -352,6 +382,46 @@ export function WorkspaceToolsView({
 
       {subView === 'notes' && (
         <div className="space-y-4">
+          {onClipNote && (
+            <form
+              onSubmit={(e) => void handleClip(e)}
+              aria-label="Clip URL to note"
+              className="surface-panel space-y-2 rounded-2xl border p-4"
+            >
+              <h2 className="text-ink inline-flex items-center gap-1.5 text-xs font-semibold">
+                <Link2 className="h-3.5 w-3.5" />
+                Clip URL -&gt; Note
+              </h2>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="url"
+                  required
+                  pattern="https://.*"
+                  title="Enter an https:// address"
+                  value={clipUrl}
+                  onChange={(e) => setClipUrl(e.target.value)}
+                  placeholder="https://example.com/article"
+                  aria-label="Article URL"
+                  className="surface-muted text-ink min-w-0 flex-1 basis-56 rounded-xl border px-3 py-2 text-xs"
+                />
+                <input
+                  type="text"
+                  value={clipTags}
+                  onChange={(e) => setClipTags(e.target.value)}
+                  placeholder="tags, comma-separated"
+                  aria-label="Clip tags"
+                  className="surface-muted text-ink rounded-xl border px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={clipping}
+                  className="btn-cruising rounded-xl px-3 py-2 text-xs font-semibold disabled:opacity-50"
+                >
+                  {clipping ? 'Clipping…' : 'Clip article'}
+                </button>
+              </div>
+            </form>
+          )}
           <form
             onSubmit={(e) => void handleAddNote(e)}
             className="surface-panel space-y-3 rounded-2xl border p-4"

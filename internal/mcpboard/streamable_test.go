@@ -69,8 +69,8 @@ func TestStreamableHTTPInitializeAndTools(t *testing.T) {
 	}
 	listBody := decodeBodyMap(t, lResp.Body)
 	toolsList := listBody["result"].(map[string]any)["tools"].([]any)
-	if len(toolsList) != 6 {
-		t.Fatalf("tools count = %d, want 6", len(toolsList))
+	if len(toolsList) != 10 {
+		t.Fatalf("tools count = %d, want 10", len(toolsList))
 	}
 
 	wResp := postMCP(t, ts.URL, call("3", "whats_running", `{}`))

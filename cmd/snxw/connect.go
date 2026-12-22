@@ -41,26 +41,34 @@ var connectTargets = map[string]connectTarget{
 		disconnect:    connect.DisconnectOpenCode,
 		connectedNote: "OpenCode now has access to snxwboard MCP tools over POST /mcp (set OPENCODE_SERVER_URL when running snxw up to stream live OpenCode sessions over SSE).",
 	},
+	"cursor": {
+		label:           "Cursor",
+		supportsProject: true,
+		resolvePath:     connect.CursorConfigPath,
+		connect:         connect.ConnectCursor,
+		disconnect:      connect.DisconnectCursor,
+		connectedNote:   "Cursor now has access to snxwboard MCP tools and handoffs over POST /mcp.",
+	},
 }
 
 func runConnect(args []string, on bool) error {
 	if len(args) == 0 {
-		return errors.New("which agent? supported: claude, codex, opencode")
+		return errors.New("which agent? supported: claude, codex, opencode, cursor")
 	}
 	agent := args[0]
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
-	project := fs.String("project", "", "edit DIR/.claude/settings.local.json instead of the user settings (claude only)")
-	configDir := fs.String("config-dir", "", "override the agent config directory (e.g. ~/.claude-work, ~/.codex, ~/.config/opencode)")
+	project := fs.String("project", "", "edit project config instead of user settings (claude, cursor)")
+	configDir := fs.String("config-dir", "", "override the agent config directory (e.g. ~/.claude-work, ~/.codex, ~/.config/opencode, ~/.cursor)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 
 	target, ok := connectTargets[agent]
 	if !ok {
-		return fmt.Errorf("unknown agent %q; supported: claude, codex, opencode", agent)
+		return fmt.Errorf("unknown agent %q; supported: claude, codex, opencode, cursor", agent)
 	}
 	if *project != "" && !target.supportsProject {
-		return errors.New("--project is only supported for claude")
+		return errors.New("--project is only supported for claude and cursor")
 	}
 
 	path, err := target.resolvePath(*project, *configDir)

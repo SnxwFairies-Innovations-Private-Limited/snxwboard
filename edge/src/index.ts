@@ -42,7 +42,15 @@ import {
   handleOpsSummary,
   handleUpsertOpsDigest,
 } from "./ops";
+import { handleClipNote } from "./clip";
 import { handleGithubWebhook } from "./github";
+import {
+  handleDispatchCard,
+  handleGetRun,
+  handleListRuns,
+  handleSandboxCallback,
+  handleStopRun,
+} from "./sandbox";
 import {
   handleCreateNote,
   handleCreateProject,
@@ -140,6 +148,7 @@ app.use("*", corsMiddleware);
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/webhooks/github") return next();
+  if (c.req.method === "POST" && c.req.path === "/v1/sandbox/callback") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/ops/digests" && c.req.header("x-ops-signature")) {
     return next();
   }
@@ -167,6 +176,7 @@ app.patch("/v1/projects/:id", handleUpdateProject);
 app.delete("/v1/projects/:id", handleDeleteProject);
 app.get("/v1/notes", handleListNotes);
 app.post("/v1/notes", handleCreateNote);
+app.post("/v1/notes/clip", handleClipNote);
 app.patch("/v1/notes/:id", handleUpdateNote);
 app.delete("/v1/notes/:id", handleDeleteNote);
 app.get("/v1/templates", handleListTemplates);
@@ -178,6 +188,11 @@ app.delete("/v1/work-logs/:id", handleDeleteWorkLog);
 app.get("/v1/standup", handleStandup);
 app.get("/v1/search", handleSearch);
 app.get("/v1/audit", handleListAudit);
+app.post("/v1/cards/:id/dispatch", handleDispatchCard);
+app.get("/v1/runs", handleListRuns);
+app.get("/v1/runs/:id", handleGetRun);
+app.post("/v1/runs/:id/stop", handleStopRun);
+app.post("/v1/sandbox/callback", handleSandboxCallback);
 
 app.post("/v1/messages", async (c) => {
   const parsed = await readJsonObject(c);

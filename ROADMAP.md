@@ -3,6 +3,26 @@
 Each step is one small PR with tests and, where it applies, a benchmark against a budget in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Shipped in v0.1.0
+
+- **Local daemon:** SQLite event log, live sessions, `snxw connect` for Claude Code, Codex, Cursor and OpenCode, and the
+  [Tern plugin](integrations/tern/README.md).
+- **MCP:** ten local tools over stdio and Streamable HTTP (`POST /mcp`).
+- **Local handoffs:** structured, redacted records with leases, a CLI, a Markdown mirror and a bar in the local UI.
+- **Cloud control plane (`edge/`, `web/`):** cards with dependencies, review inbox, standards, schedules, projects, notes,
+  ops feed, ship matrix, and URL clip-to-note.
+- **Sandbox runner (`sandbox/`):** optional Cloudflare Containers with a time limit. It checks out the repository only.
+- **Install:** release archives for Linux, macOS and Windows, a checksum-verified install script, and automatic
+  deploys of `edge/` and `web/` from `main`.
+
+## Next
+
+- Start the chosen agent inside the sandbox, with scoped credentials, and return its diff.
+- Report Codex and Cursor sessions automatically instead of through MCP calls only.
+- Benchmarks in CI for every budget in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+The phases below are the original plan, kept for context.
+
 ## Phase 1: agent fleet cockpit (v0.1, "try it in 60 seconds")
 
 1. Repo skeleton: Go module, `cmd/snxw`, CI (build, test, `go vet`, race detector), release config.
@@ -16,9 +36,8 @@ Each step is one small PR with tests and, where it applies, a benchmark against 
 6. Codex adapter (MCP tool hooks) + `snxw connect codex`.
 7. OpenCode adapter (`/event` SSE) + `snxw connect opencode`.
 8. ~~MCP server: `list_sessions`, `get_session`, `whats_running`, `notify_me`.~~ Done: `snxw mcp` over stdio,
-   plus `search_feed` and `snxw_ingest`. Streamable HTTP (`POST /mcp`) is still open.
-9. Benchmarks for every budget, wired into CI. Tag v0.1: the release workflow already builds binaries and
-   checksums for Linux, macOS and Windows.
+   plus `search_feed` and `snxw_ingest`, and Streamable HTTP at `POST /mcp`.
+9. Tag v0.1 with binaries and checksums for Linux, macOS and Windows. Benchmarks for every budget in CI are still open.
 
 ## Phase 2: the board
 
@@ -44,8 +63,8 @@ run starting, or an agent handing the card back for review (from Phase 3 also a 
    The card detail shows every run with its agent, duration, cost and log.
 5. **Several boards.** One per project or team, with a switcher, search and filters (assignee, label, archived), and
    bulk complete or archive.
-6. **Dispatch (decided separately).** Optionally start an agent on a Ready card. This changes snxwboard from a
-   viewer into an orchestrator, so it gets its own design PR before any code.
+6. **Dispatch.** v0.1.0 can start an optional sandbox for a Ready card, which checks out the repository. Starting the
+   agent inside it is next.
 
 ## Phase 3: GitHub and CI inbox
 

@@ -16,6 +16,7 @@ import {
   listActiveStandards,
   messagePayload,
 } from "./core";
+import { ClipError, clipUrlToNote } from "./clip";
 import { canActFor, isPrivileged } from "./auth";
 import {
   PayloadTooLargeError,
@@ -28,6 +29,12 @@ import {
   utf8Length,
 } from "./http";
 import { computeFactorySummary, listNormalizedOpsEvents } from "./ops";
+import {
+  SandboxError,
+  dispatchCardSandbox,
+  listSandboxRuns,
+  stopSandboxRun,
+} from "./sandbox";
 import { listProjectsWithCounts, searchWorkspaceData } from "./workspace";
 
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
@@ -179,6 +186,67 @@ const TOOLS: ToolDefinition[] = [
         limit: { type: "integer", minimum: 1, maximum: 50 },
       },
       required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "dispatch_card",
+    description: "Dispatch a ready card to an isolated Cloudflare Container sandbox (owner/admin only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        card_id: { type: "string" },
+        tier: { type: "string", enum: ["lite", "standard", "heavy"] },
+        agent: { type: "string", enum: ["opencode", "claude", "codex", "custom"] },
+        repo: { type: "string" },
+        branch: { type: "string" },
+        prompt: { type: "string" },
+        max_duration_sec: { type: "integer", minimum: 60, maximum: 1800 },
+        override_wip: { type: "boolean" },
+      },
+      required: ["card_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_runs",
+    description: "List cloud sandbox runs with optional card_id or status filter.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        card_id: { type: "string" },
+        status: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "stop_run",
+    description: "Stop an active cloud sandbox run immediately and release its card lease (owner/admin only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string" },
+      },
+      required: ["run_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "clip_url",
+    description:
+      "Fetch a public HTTPS article, extract its title, authors, date and clean text without an LLM, and save it as a note tagged web-clip.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Public https:// URL" },
+        project_id: { type: "string" },
+        card_id: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        pinned: { type: "boolean" },
+      },
+      required: ["url"],
       additionalProperties: false,
     },
   },
@@ -604,6 +672,62 @@ async function searchWorkspaceTool(env: Env, args: Record<string, unknown>): Pro
   return { query, results: await searchWorkspaceData(env, query, limit) };
 }
 
+async function dispatchCardTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  const cardId = asString(args.card_id);
+  if (!cardId) throw new McpToolError(-32602, "card_id is required", 200);
+  try {
+    return await dispatchCardSandbox(env, identity, cardId, args);
+  } catch (err) {
+    if (err instanceof SandboxError) {
+      throw new McpToolError(-32020, err.message, err.status, {
+        status: err.status,
+        reason: err.code,
+        detail: err.detail,
+      });
+    }
+    throw err;
+  }
+}
+
+async function listRunsTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+  const runs = await listSandboxRuns(env.DB, {
+    card_id: asString(args.card_id) || undefined,
+    status: asString(args.status) || undefined,
+    limit: args.limit !== undefined ? Number(args.limit) : undefined,
+  });
+  return { runs };
+}
+
+async function stopRunTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  const runId = asString(args.run_id);
+  if (!runId) throw new McpToolError(-32602, "run_id is required", 200);
+  try {
+    return await stopSandboxRun(env, identity, runId);
+  } catch (err) {
+    if (err instanceof SandboxError) {
+      throw new McpToolError(-32021, err.message, err.status, {
+        status: err.status,
+        reason: err.code,
+      });
+    }
+    throw err;
+  }
+}
+
+async function clipUrlTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  try {
+    return await clipUrlToNote(env, identity, args);
+  } catch (err) {
+    if (err instanceof ClipError) {
+      throw new McpToolError(-32022, err.message, err.status, {
+        status: err.status,
+        reason: err.code,
+      });
+    }
+    throw err;
+  }
+}
+
 const HANDLERS: Record<
   string,
   (env: Env, identity: Identity, args: Record<string, unknown>) => Promise<unknown>
@@ -618,6 +742,10 @@ const HANDLERS: Record<
   get_factory_summary: (env, _identity, args) => getFactorySummaryTool(env, args),
   list_projects: (env) => listProjectsTool(env),
   search_workspace: (env, _identity, args) => searchWorkspaceTool(env, args),
+  dispatch_card: (env, identity, args) => dispatchCardTool(env, identity, args),
+  list_runs: (env, _identity, args) => listRunsTool(env, args),
+  stop_run: (env, identity, args) => stopRunTool(env, identity, args),
+  clip_url: (env, identity, args) => clipUrlTool(env, identity, args),
 };
 
 async function dispatch(request: RpcRequest, identity: Identity, env: Env): Promise<DispatchResult> {
