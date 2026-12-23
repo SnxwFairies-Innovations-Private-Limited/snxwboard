@@ -198,7 +198,7 @@ async function fetchJwks(origin: string, forceRefresh = false): Promise<JsonWebK
     return jwksCache.keys;
   }
 
-  const response = await fetch(url, { headers: { accept: "application/json" }, redirect: "error" });
+  const response = await fetch(url, { headers: { accept: "application/json" }, redirect: "manual" });
   if (!response.ok) throw new Error(`jwks fetch failed: ${response.status}`);
   const body = (await response.json()) as { keys?: JsonWebKey[] };
   const keys = Array.isArray(body.keys) ? body.keys : [];

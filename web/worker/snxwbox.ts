@@ -43,6 +43,8 @@ export default {
     if (pathname === '/health' || pathname.startsWith('/v1/')) {
       return withHeaders(await env.EDGE.fetch(request), STAGING_HEADERS);
     }
-    return withHeaders(await env.ASSETS.fetch(request), PAGE_HEADERS);
+    const asset = await env.ASSETS.fetch(request);
+    const isHtml = asset.headers.get('Content-Type')?.startsWith('text/html');
+    return withHeaders(asset, isHtml ? { ...PAGE_HEADERS, 'Cache-Control': 'no-store, no-transform' } : PAGE_HEADERS);
   },
 };
