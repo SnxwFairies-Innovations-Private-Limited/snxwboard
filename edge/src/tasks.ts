@@ -183,8 +183,8 @@ async function getTask(env: Env, identity: Identity, id: string): Promise<Compan
   return row;
 }
 
-function notify(env: Env, taskId?: string): Promise<void> {
-  return broadcast(env, "company_tasks", { task_id: taskId ?? null });
+function notify(env: Env): Promise<void> {
+  return broadcast(env, "company_tasks", {});
 }
 
 function updateStmt(env: Env, taskId: string, actor: string, body: string, now: string): D1PreparedStatement {
@@ -299,7 +299,7 @@ export async function createCompanyTask(env: Env, identity: Identity, body: Reco
     insertTaskStmt(env, id, task, identity.handle, now),
     auditStmt(env.DB, { actor: identity.handle, action: "company_task.create", subject: id }),
   ]);
-  await notify(env, id);
+  await notify(env);
   return { task: presentTask(results[0].results[0]) };
 }
 
@@ -309,7 +309,8 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
   const patch = parseTaskFields(body);
   const fields = Object.entries(patch);
   if (identity.board_view === "mine" && fields.some(([name]) => !OWN_TASK_FIELDS.has(name))) requireManager(identity);
-  if (fields.length === 0) throw invalid("no_changes", "No supported fields provided");
+  const posted = body.update === undefined ? null : requiredText(body.update, "update", 1000);
+  if (fields.length === 0 && posted === null) throw invalid("no_changes", "No supported fields provided");
   await assertCompany(env, patch.company_id);
 
   const now = nowIso();
@@ -319,6 +320,10 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
   if (stageChanged) {
     sets.push("done_at = ?");
     binds.push(patch.stage === "done" ? now : null);
+  }
+  if (posted !== null) {
+    sets.push("last_update = ?", "last_update_by = ?", "last_update_at = ?");
+    binds.push(posted.slice(0, 160), identity.handle, now);
   }
 
   const statements: D1PreparedStatement[] = [
@@ -339,13 +344,14 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
   if (patch.owner !== undefined && patch.owner !== current.owner) {
     statements.push(updateStmt(env, id, identity.handle, `Assigned to: ${patch.owner ?? "Unassigned"}`, now));
   }
+  if (posted !== null) statements.push(updateStmt(env, id, identity.handle, posted, now));
 
   const merged: CompanyTaskRow = { ...current, ...patch };
   const completing = stageChanged && patch.stage === "done";
   const reopening = stageChanged && current.stage === "done";
-  const next = completing ? nextOccurrence(merged) : reopening ? nextOccurrence(current) : null;
+  const next = completing ? nextOccurrence(merged) : null;
   const nextIndex = statements.length;
-  if (next && completing) {
+  if (next) {
     const steps = (JSON.parse(merged.steps) as TaskStep[]).map((step) => ({ text: step.text, done: false }));
     statements.push(
       insertTaskStmt(
@@ -356,21 +362,23 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
         now,
       ),
     );
-  } else if (next) {
+  } else if (reopening) {
+    const series = `${id.split("~")[0]}~`;
     statements.push(
       env.DB.prepare(
         `UPDATE company_tasks SET deleted_at = ?, updated_at = ?
-          WHERE id = ? AND deleted_at IS NULL AND stage = 'todo' AND updated_at = created_at
+          WHERE substr(id, 1, ?) = ? AND id <> ? AND created_at = ?
+            AND deleted_at IS NULL AND stage = 'todo' AND updated_at = created_at
         RETURNING *`,
-      ).bind(now, now, next.id),
+      ).bind(now, now, series.length, series, id, current.done_at),
     );
   }
 
   const results = await env.DB.batch<CompanyTaskRow>(statements);
   const updated = results[0].results[0];
   if (!updated) throw new TaskError(404, "not_found", "Task not found");
-  const affected = next ? results[nextIndex].results[0] : undefined;
-  await notify(env, id);
+  const affected = results[nextIndex]?.results[0];
+  await notify(env);
   return {
     task: presentTask(updated),
     next_task: completing && affected ? presentTask(affected) : null,
@@ -393,7 +401,7 @@ async function setDeleted(env: Env, identity: Identity, id: string, deleted: boo
     action: deleted ? "company_task.delete" : "company_task.restore",
     subject: id,
   }).run();
-  await notify(env, id);
+  await notify(env);
   return row;
 }
 
@@ -411,7 +419,7 @@ export async function addTaskUpdate(env: Env, identity: Identity, id: string, ra
   ]);
   const task = results[0].results[0] as CompanyTaskRow | undefined;
   if (!task) throw new TaskError(404, "not_found", "Task not found");
-  await notify(env, id);
+  await notify(env);
   return { task: presentTask(task) };
 }
 
@@ -421,9 +429,8 @@ async function recordTestResult(env: Env, identity: Identity, id: string, body: 
   if (current.kind !== "test") throw new TaskError(409, "not_a_test", "This task is not a test");
   if (typeof body.passed !== "boolean") throw invalid("invalid_passed", "passed must be true or false");
   const note = body.passed && !body.note ? "" : requiredText(body.note, "note", 900);
-  const change = await updateCompanyTask(env, identity, id, { stage: body.passed ? "done" : "blocked" });
-  const text = `${body.passed ? "Test passed" : "Test failed"}${note ? `: ${note}` : ""}`;
-  return { ...change, ...(await addTaskUpdate(env, identity, id, text)) };
+  const update = `${body.passed ? "Test passed" : "Test failed"}${note ? `: ${note}` : ""}`;
+  return updateCompanyTask(env, identity, id, { stage: body.passed ? "done" : "blocked", update });
 }
 
 async function addPresets(env: Env, identity: Identity, body: Record<string, unknown>) {

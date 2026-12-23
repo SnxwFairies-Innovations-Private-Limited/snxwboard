@@ -155,7 +155,7 @@ export function CompanyTasksView({ state, showToast, teamApi, linkOrigin, isDemo
       run: () => download(`company-tasks-${today}.csv`, buildCsv(shown, board.companies), 'text/csv;charset=utf-8'),
     },
     { label: 'Save a backup', run: () => void saveBackup() },
-    { label: 'Restore a backup', run: () => fileRef.current?.click() },
+    ...(teamApi || isDemo ? [{ label: 'Restore a backup', run: () => fileRef.current?.click() }] : []),
   ];
 
   const editing = dialog?.kind === 'task' ? (board.tasks.find((task) => task.id === dialog.taskId) ?? null) : null;

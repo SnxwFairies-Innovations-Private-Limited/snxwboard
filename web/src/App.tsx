@@ -389,6 +389,7 @@ export interface AppProps {
   initialToken?: string;
   initialTab?: SurfaceTab;
   onSignOut?: () => Promise<string | null>;
+  onSessionCheck?: () => Promise<void>;
 }
 
 function upsertById<T extends { id: string }>(prev: T[], item: T, prepend = false): T[] {
@@ -440,7 +441,7 @@ const DEMO_DECISION_OUTCOME = {
 } as const;
 
 export function App(props: AppProps) {
-  const { initialConfig, initialToken, initialTab, onSignOut } = props;
+  const { initialConfig, initialToken, initialTab, onSignOut, onSessionCheck } = props;
   const [config, setConfig] = useState<ConnectionConfig>(() => initialConfig ?? loadInitialConfig());
   const [sessionToken, setSessionToken] = useState<string>(() => initialToken ?? loadSessionToken());
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
@@ -662,7 +663,9 @@ export function App(props: AppProps) {
     const sub = client.subscribeInboxStream({
       handle: config.ownerHandle || '@owner',
       onStatusChange: (status) => {
-        if (!cancelled) setStreamStatus(status);
+        if (cancelled) return;
+        setStreamStatus(status);
+        if (status === 'auth_error' || status === 'connected') void onSessionCheck?.();
       },
       onError: (err) => {
         if (
@@ -739,7 +742,7 @@ export function App(props: AppProps) {
       cancelled = true;
       sub.close();
     };
-  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast, onCompanyTasksChange]);
+  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast, onCompanyTasksChange, onSessionCheck]);
 
   const needsYouCards = useMemo(
     () => cards.filter(isCardAwaitingDecision),
@@ -1838,7 +1841,7 @@ export function App(props: AppProps) {
               <CompanyTasksView
                 state={companyTasks}
                 showToast={showToast}
-                teamApi={client}
+                teamApi={onSignOut ? null : client}
                 linkOrigin={config.apiUrl === teamApiUrl() ? window.location.origin : null}
                 isDemo={isDemo}
               />

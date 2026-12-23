@@ -139,7 +139,7 @@ export interface CompanyTaskBackup {
 export interface CompanyTasksApi {
   getCompanyTasks(): Promise<CompanyTaskBoard>;
   createCompanyTask(fields: CompanyTaskFields): Promise<CompanyTask>;
-  updateCompanyTask(id: string, patch: Partial<CompanyTaskFields>): Promise<CompanyTaskChange>;
+  updateCompanyTask(id: string, patch: Partial<CompanyTaskFields>, update?: string): Promise<CompanyTaskChange>;
   deleteCompanyTask(id: string): Promise<void>;
   restoreCompanyTask(id: string): Promise<CompanyTask>;
   getCompanyTaskUpdates(id: string): Promise<CompanyTaskUpdate[]>;

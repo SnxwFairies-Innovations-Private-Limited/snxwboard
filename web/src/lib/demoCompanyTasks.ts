@@ -73,6 +73,7 @@ export function createDemoCompanyTasks(actor = '@owner'): CompanyTasksApi {
     build({ title: 'Set up the shop listing', company_id: 'co_demo_store', category: 'Digital', owner: 'Bharat', stage: 'done', due_date: inDays(-6) }),
   ];
   const deleted = new Map<string, CompanyTask>();
+  const spawned = new Map<string, string>();
 
   const find = (id: string): CompanyTask => {
     const task = tasks.find((item) => item.id === id);
@@ -90,7 +91,7 @@ export function createDemoCompanyTasks(actor = '@owner'): CompanyTasksApi {
     return due ? { due, id: `${task.id.split('~')[0]}~${due}` } : null;
   };
 
-  const updateTask = async (id: string, patch: Partial<CompanyTaskFields>): Promise<CompanyTaskChange> => {
+  const updateTask = async (id: string, patch: Partial<CompanyTaskFields>, update?: string): Promise<CompanyTaskChange> => {
     const current = find(id);
     const now = new Date().toISOString();
     const task: CompanyTask = { ...current, ...patch, updated_at: now };
@@ -100,21 +101,25 @@ export function createDemoCompanyTasks(actor = '@owner'): CompanyTasksApi {
     if (task.stage !== current.stage) {
       task.done_at = task.stage === 'done' ? now : null;
       log(id, `Stage: ${stageLabel(current.stage)} → ${stageLabel(task.stage)}`);
-      const next = nextFor(task.stage === 'done' ? task : current);
-      const existing = next && tasks.find((item) => item.id === next.id);
-      if (task.stage === 'done' && next && !existing) {
+      const next = task.stage === 'done' ? nextFor(task) : null;
+      if (next && !tasks.some((item) => item.id === next.id)) {
         created = {
           ...build({ ...task, stage: 'todo', due_date: next.due, proof: '', steps: task.steps.map((step) => ({ ...step, done: false })) }, next.id),
           due_day: task.due_day,
         };
         tasks = [...tasks, created];
-      } else if (current.stage === 'done' && existing?.stage === 'todo' && existing.updated_at === existing.created_at) {
-        removed = existing.id;
+        spawned.set(id, created.id);
+      } else if (current.stage === 'done') {
+        const untouched = tasks.find(
+          (item) => item.id === spawned.get(id) && item.stage === 'todo' && item.updated_at === item.created_at,
+        );
+        removed = untouched?.id ?? null;
         tasks = tasks.filter((item) => item.id !== removed);
       }
     }
     if (task.owner !== current.owner) log(id, `Assigned to: ${task.owner ?? 'Unassigned'}`);
     replace(task);
+    if (update) return { task: await addUpdate(id, update), next_task: created, removed_task_id: removed };
     return { task, next_task: created, removed_task_id: removed };
   };
 
@@ -147,11 +152,8 @@ export function createDemoCompanyTasks(actor = '@owner'): CompanyTasksApi {
     },
     getCompanyTaskUpdates: async (id) => updates.filter((update) => update.task_id === id),
     addCompanyTaskUpdate: addUpdate,
-    recordTestResult: async (id, passed, note) => {
-      const change = await updateTask(id, { stage: passed ? 'done' : 'blocked' });
-      const text = `Test ${passed ? 'passed' : 'failed'}${note ? `: ${note}` : ''}`;
-      return { ...change, task: await addUpdate(id, text) };
-    },
+    recordTestResult: (id, passed, note) =>
+      updateTask(id, { stage: passed ? 'done' : 'blocked' }, `Test ${passed ? 'passed' : 'failed'}${note ? `: ${note}` : ''}`),
     addCompliancePresets: async (payload: CompanyTaskPresetsPayload) => {
       const wanted = COMPLIANCE_PRESETS.filter((preset) => payload.presets.includes(preset.key));
       const fresh = wanted.filter(

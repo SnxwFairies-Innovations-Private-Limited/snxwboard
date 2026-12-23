@@ -95,13 +95,9 @@ export function CompanyTaskDialog({ task, initial, board, revision, actions, onC
     }
     if (fields.repeat_rule !== 'none' && !fields.due_date) return setError('A repeating task needs a due date.');
     setBusy(true);
-    const posted = !task || !updateText.trim() || (await actions.postUpdate(task.id, updateText.trim()));
-    if (posted) setUpdateText('');
-    const ok =
-      posted &&
-      (!task
-        ? await actions.create(fields)
-        : Object.keys(changes).length === 0 || (await actions.update(task, changes)));
+    const ok = !task
+      ? await actions.create(fields)
+      : !dirty || (await actions.update(task, changes, updateText.trim() || undefined));
     setBusy(false);
     if (ok) onClose();
     else setError('Not saved. Your text is still here, so you can try again.');

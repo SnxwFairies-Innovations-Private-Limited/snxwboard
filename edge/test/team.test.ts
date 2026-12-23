@@ -42,16 +42,19 @@ async function setup() {
 
 describe("team access", () => {
   it("signs a person in with a one-time link and stores only hashes", async () => {
-    const { send, accept, db } = await setup();
+    const { env, send, accept, db } = await setup();
     expect((await send("POST", "/v1/team", { person: "Asha", view: "mine" })).status).toBe(404);
     await send("POST", "/v1/people", { name: "Asha" });
     const created = await send<AccessResult>("POST", "/v1/team", { person: "Asha", view: "mine" });
     expect(created.json.member).toMatchObject({ handle: "@asha", board_view: "mine", status: "invited" });
     const { code } = created.json.invite!;
+    const check = () => call(app, env, "/v1/invites/check", { method: "POST", body: { code } });
+    expect(await (await check()).json()).toEqual({ person: "Asha" });
 
     const first = await accept(code);
     expect(first.status).toBe(200);
     expect((await accept(code)).status).toBe(404);
+    expect((await check()).status).toBe(404);
     expect((await accept("wrong")).status).toBe(404);
     const me = await send("GET", "/v1/me", undefined, first.json.token);
     expect(me.json).toEqual({ handle: "@asha", role: "builder", board_view: "mine", person: "Asha" });
@@ -184,9 +187,10 @@ describe("team access", () => {
     const stream = await call(app, env, `/v1/inbox/stream?handle=${member.handle}`, { token });
     await send("POST", "/v1/cards", { title: "Private card" });
     await send("POST", "/v1/presence", { handle: "@owner", machine_id: "secret-host", status: "online" });
-    await addTask({ title: "Anything" });
+    const task = await addTask({ title: "Anything" });
     const { text, reader } = await readSse(stream, (value) => value.includes("event: company_tasks"));
     expect(text).not.toMatch(/Private card|internal note|secret-host/);
+    expect(text).not.toContain(task.id);
     await closeSse(reader);
   });
 

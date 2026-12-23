@@ -1087,8 +1087,8 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
     return (await this.send<{ task: CompanyTask }>('POST', '/v1/tasks', fields)).task;
   }
 
-  updateCompanyTask(id: string, patch: Partial<CompanyTaskFields>): Promise<CompanyTaskChange> {
-    return this.send('PATCH', `/v1/tasks/${encodeURIComponent(id)}`, patch);
+  updateCompanyTask(id: string, patch: Partial<CompanyTaskFields>, update?: string): Promise<CompanyTaskChange> {
+    return this.send('PATCH', `/v1/tasks/${encodeURIComponent(id)}`, { ...patch, update });
   }
 
   async deleteCompanyTask(id: string): Promise<void> {
@@ -1152,6 +1152,10 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
 
   async acceptInvite(code: string): Promise<string> {
     return (await this.send<{ token: string }>('POST', '/v1/invites/accept', { code })).token;
+  }
+
+  async checkInvite(code: string): Promise<string | null> {
+    return (await this.send<{ person: string | null }>('POST', '/v1/invites/check', { code })).person;
   }
 
   async getTeam(): Promise<TeamMember[]> {

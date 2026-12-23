@@ -95,10 +95,15 @@ interface WorkCardProps {
 function WorkCard({ task, today, companies, actions }: WorkCardProps) {
   const [asking, setAsking] = useState(false);
   const [note, setNote] = useState('');
+  const [proofDraft, setProofDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const isTest = task.kind === 'test';
   const open = isOpen(task);
   const link = sanitizeExternalUrl(task.link);
+  const proof = proofDraft ?? task.proof;
+  const proofPatch = proof.trim() === task.proof ? {} : { proof: proof.trim() };
+  const proofChanged = 'proof' in proofPatch;
+  const wantsProof = !isTest && (task.category === 'Compliance' || task.stage === 'doing' || proof !== '');
 
   const run = async (action: () => Promise<boolean>) => {
     setBusy(true);
@@ -110,7 +115,7 @@ function WorkCard({ task, today, companies, actions }: WorkCardProps) {
   const send = async () => {
     const text = note.trim();
     if (!text) return;
-    const ok = await run(() => (isTest ? actions.recordTest(task, false, text) : actions.reportStuck(task, text)));
+    const ok = await run(() => (isTest ? actions.recordTest(task, false, text) : actions.reportStuck(task, text, proofPatch)));
     if (ok) {
       setAsking(false);
       setNote('');
@@ -131,6 +136,11 @@ function WorkCard({ task, today, companies, actions }: WorkCardProps) {
               .filter(Boolean)
               .join(' · ')}
           </p>
+          {task.proof && (
+            <p className="text-ink-secondary text-sm break-words">
+              <SafeText text={task.proof} />
+            </p>
+          )}
         </div>
       </li>
     );
@@ -198,6 +208,30 @@ function WorkCard({ task, today, companies, actions }: WorkCardProps) {
         </a>
       )}
 
+      {wantsProof && (
+        <div className="flex items-end gap-2">
+          <label className="text-ink-secondary min-w-0 flex-1 text-sm">
+            Receipt link or reference number (optional)
+            <input
+              value={proof}
+              maxLength={500}
+              onChange={(e) => setProofDraft(e.target.value)}
+              className="field-input mt-1 w-full rounded-xl border px-3 py-2.5 text-base"
+            />
+          </label>
+          {proofChanged && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void run(() => actions.update(task, proofPatch)).then((ok) => ok && setProofDraft(null))}
+              className="btn-secondary min-h-12 rounded-xl px-4 text-base font-semibold disabled:opacity-60"
+            >
+              Save
+            </button>
+          )}
+        </div>
+      )}
+
       {asking ? (
         <div className="space-y-2">
           <label className="text-ink block text-base font-medium">
@@ -238,7 +272,7 @@ function WorkCard({ task, today, companies, actions }: WorkCardProps) {
                   {task.stage === 'blocked' ? 'Start again' : 'Start'}
                 </button>
               )}
-              <button type="button" disabled={busy} onClick={() => void run(() => actions.update(task, { stage: 'done' }))} className={`${BUTTON} btn-approve border-transparent`}>
+              <button type="button" disabled={busy} onClick={() => void run(() => actions.update(task, { stage: 'done', ...proofPatch }))} className={`${BUTTON} btn-approve border-transparent`}>
                 Done
               </button>
               {task.stage !== 'blocked' && (

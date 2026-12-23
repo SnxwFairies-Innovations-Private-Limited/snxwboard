@@ -82,8 +82,8 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
         return null;
       }
     };
-    const save = (id: string, patch: Partial<CompanyTaskFields>) =>
-      attempt(() => api.updateCompanyTask(id, patch), 'The task was not saved. Please try again.');
+    const save = (id: string, patch: Partial<CompanyTaskFields>, message?: string) =>
+      attempt(() => api.updateCompanyTask(id, patch, message), 'The task was not saved. Please try again.');
     const replaceTask = (task: CompanyTask) =>
       setBoard((prev) => ({ ...prev, tasks: prev.tasks.map((item) => (item.id === task.id ? task : item)) }));
 
@@ -93,9 +93,9 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
         if (created) showToast('Task added.');
         return created !== null;
       },
-      update: async (task: CompanyTask, patch: Partial<CompanyTaskFields>): Promise<boolean> => {
+      update: async (task: CompanyTask, patch: Partial<CompanyTaskFields>, message?: string): Promise<boolean> => {
         replaceTask({ ...task, ...patch });
-        const change = await save(task.id, patch);
+        const change = await save(task.id, patch, message);
         if (!change) {
           replaceTask(task);
           return false;
@@ -123,10 +123,9 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
         }
         return change !== null;
       },
-      reportStuck: async (task: CompanyTask, note: string): Promise<boolean> => {
+      reportStuck: async (task: CompanyTask, note: string, patch: Partial<CompanyTaskFields> = {}): Promise<boolean> => {
         const saved = await attempt(async () => {
-          await api.addCompanyTaskUpdate(task.id, `Stuck: ${note}`);
-          await api.updateCompanyTask(task.id, { stage: 'blocked' });
+          await api.updateCompanyTask(task.id, { ...patch, stage: 'blocked' }, `Stuck: ${note}`);
           return true;
         }, 'Your message was not sent. Please try again.');
         if (saved) showToast('Your team can now see that you need help.');
