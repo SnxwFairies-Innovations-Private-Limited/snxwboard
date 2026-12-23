@@ -1,0 +1,87 @@
+import type { MiddlewareHandler } from "hono";
+import type { AppEnv, Env } from "./types";
+import { jsonError } from "./http";
+
+const WINDOW_MS = 60_000;
+const DEFAULT_LIMIT_PER_MIN = 120;
+const CLIP_LIMIT_PER_MIN = 20;
+const MAX_LIMIT_PER_MIN = 10_000;
+export const MAX_TRACKED_KEYS = 5_000;
+
+export const CLIP_PATH = "/v1/notes/clip";
+export const RATE_LIMITED_MESSAGE = "Too many requests";
+
+export type RateBucket = "general" | "clip";
+
+const windows = new Map<string, number[]>();
+
+export function clearRateLimits(): void {
+  windows.clear();
+}
+
+export function trackedRateLimitKeys(): number {
+  return windows.size;
+}
+
+export function rateLimitPerMinute(env: Env): number {
+  const raw = env.RATE_LIMIT_PER_MIN?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_LIMIT_PER_MIN;
+  return Math.min(Number(raw), MAX_LIMIT_PER_MIN);
+}
+
+function dropExpired(cutoff: number): void {
+  for (const [key, hits] of windows) {
+    if (hits[hits.length - 1] > cutoff) return;
+    windows.delete(key);
+  }
+}
+
+function track(key: string, hits: number[], cutoff: number): void {
+  windows.delete(key);
+  if (windows.size >= MAX_TRACKED_KEYS) dropExpired(cutoff);
+  while (windows.size >= MAX_TRACKED_KEYS) {
+    const oldest = windows.keys().next().value;
+    if (oldest === undefined) break;
+    windows.delete(oldest);
+  }
+  windows.set(key, hits);
+}
+
+export function takeRateLimit(
+  env: Env,
+  handle: string,
+  bucket: RateBucket,
+  cost = 1,
+  now = Date.now(),
+): number | null {
+  const general = rateLimitPerMinute(env);
+  if (general === 0 || cost < 1) return null;
+  const limit = bucket === "clip" ? Math.min(CLIP_LIMIT_PER_MIN, general) : general;
+  const key = `${bucket}:${handle.toLowerCase()}`;
+  const cutoff = now - WINDOW_MS;
+  const hits = (windows.get(key) ?? []).filter((at) => at > cutoff);
+  const excess = hits.length + cost - limit;
+  if (excess > 0) {
+    const freesAt = hits[Math.min(excess, hits.length) - 1] ?? now;
+    if (hits.length > 0) track(key, hits, cutoff);
+    return Math.max(1, Math.ceil((freesAt + WINDOW_MS - now) / 1000));
+  }
+  for (let i = 0; i < cost; i += 1) hits.push(now);
+  track(key, hits, cutoff);
+  return null;
+}
+
+export const rateLimit: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const identity = c.get("identity");
+  if (!identity) return next();
+  const retryAfter =
+    takeRateLimit(c.env, identity.handle, "general") ??
+    (c.req.method === "POST" && c.req.path === CLIP_PATH
+      ? takeRateLimit(c.env, identity.handle, "clip")
+      : null);
+  if (retryAfter !== null) {
+    c.header("retry-after", String(retryAfter));
+    return jsonError(c, 429, "rate_limited", RATE_LIMITED_MESSAGE);
+  }
+  return next();
+};

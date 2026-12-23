@@ -24,6 +24,7 @@ export interface Env {
   HEARTBEAT_MS?: string;
   CORS_ALLOWED_ORIGINS?: string;
   MAX_NEEDS_YOU?: string;
+  RATE_LIMIT_PER_MIN?: string;
 }
 
 interface AppVars {
