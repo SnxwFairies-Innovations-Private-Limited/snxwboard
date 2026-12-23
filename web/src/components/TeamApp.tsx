@@ -17,6 +17,7 @@ const TEAM_TOKEN_KEY = 'snxwboard.team.token.v1';
 export function TeamApp() {
   const [token, setToken] = useState(() => safeStorageGet('local', TEAM_TOKEN_KEY));
   const [invite, setInvite] = useState(() => readInviteCode(window.location.hash));
+  const [inviteFor, setInviteFor] = useState<string | null>(null);
   const [me, setMe] = useState<Me | null>(null);
   const [message, setMessage] = useState('');
   const [offline, setOffline] = useState(false);
@@ -37,6 +38,8 @@ export function TeamApp() {
   const clearInvite = useCallback(() => {
     window.history.replaceState(null, '', window.location.pathname);
     setInvite(null);
+    setInviteFor(null);
+    setMessage('');
   }, []);
 
   const loadMe = useCallback(async () => {
@@ -45,7 +48,6 @@ export function TeamApp() {
       const next = await client.getMe();
       setOffline(false);
       setMe((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-      clearInvite();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         forget('You are signed out. Ask your admin for a new sign-in link.');
@@ -53,7 +55,7 @@ export function TeamApp() {
         setOffline(true);
       }
     }
-  }, [client, token, forget, clearInvite]);
+  }, [client, token, forget]);
 
   useEffect(() => {
     document.title = isSnxwboxStaging() ? withStagingTitle('My board') : 'My board';
@@ -65,6 +67,24 @@ export function TeamApp() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  useEffect(() => {
+    if (!me || !invite) return;
+    let stale = false;
+    client.checkInvite(invite).then(
+      (person) => {
+        if (stale) return;
+        if (person === me.person) clearInvite();
+        else setInviteFor(person);
+      },
+      () => {
+        if (!stale) clearInvite();
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [client, invite, me, clearInvite]);
+
   const accept = async () => {
     if (!invite) return;
     setBusy(true);
@@ -72,10 +92,12 @@ export function TeamApp() {
     try {
       const next = await client.acceptInvite(invite);
       safeStorageSet('local', TEAM_TOKEN_KEY, next);
+      if (token) void client.signOut().catch(() => undefined);
       clearInvite();
+      setMe(null);
       setToken(next);
     } catch (error) {
-      if (error instanceof ApiError && error.status === 404) clearInvite();
+      if (error instanceof ApiError && error.status === 404 && !me) clearInvite();
       setMessage(getApiErrorMessage(error) ?? 'Could not sign in. Check your internet connection and try again.');
     }
     setBusy(false);
@@ -93,7 +115,7 @@ export function TeamApp() {
     return null;
   }, [client, forget]);
 
-  if (me && token) {
+  if (me && token && !(invite && inviteFor)) {
     if (me.board_view === 'full') {
       return (
         <App
@@ -101,6 +123,7 @@ export function TeamApp() {
           initialToken={token}
           initialTab="tasks"
           onSignOut={signOut}
+          onSessionCheck={loadMe}
         />
       );
     }
@@ -112,7 +135,33 @@ export function TeamApp() {
       {isSnxwboxStaging() && <StagingBanner />}
       <main className="mx-auto flex min-h-[80vh] max-w-md flex-col items-center justify-center gap-5 px-6 text-center">
         <span className="brand-mark inline-flex h-14 w-14 items-center justify-center rounded-2xl font-mono text-2xl font-bold">S</span>
-        {token ? (
+        {me && inviteFor ? (
+          <>
+            <h1 className="text-2xl font-semibold">This link is for {inviteFor}</h1>
+            <p className="text-ink-secondary text-lg">This device is signed in as {me.person ?? me.handle}.</p>
+            {message && (
+              <p role="alert" className="signal-needs-you w-full rounded-xl border px-4 py-3 text-base">
+                {message}
+              </p>
+            )}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void accept()}
+              className="btn-cruising w-full rounded-xl px-6 py-3.5 text-lg font-semibold disabled:opacity-60"
+            >
+              {busy ? 'Opening…' : `Sign in as ${inviteFor}`}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={clearInvite}
+              className="surface-muted text-ink-secondary w-full rounded-xl border px-6 py-3.5 text-lg font-semibold"
+            >
+              Stay as {me.person ?? me.handle}
+            </button>
+          </>
+        ) : token ? (
           offline ? (
             <>
               <p className="text-lg">Your board could not be reached. Check your internet connection.</p>

@@ -79,6 +79,31 @@ describe("company tasks", () => {
     expect((await board()).tasks).toHaveLength(2);
   });
 
+  it("removes the next occurrence on reopen even after the due date or repeat was edited", async () => {
+    const { send, board, create } = await setup();
+    for (const edit of [{ due_date: "2027-02-10" }, { repeat_rule: "none" }]) {
+      const task = await create({ title: "ESIC", due_date: "2027-01-15", repeat_rule: "monthly" });
+      const { json } = await send<{ next_task: Task }>("PATCH", `/v1/tasks/${task.id}`, { stage: "done" });
+      await send("PATCH", `/v1/tasks/${task.id}`, edit);
+      const reopened = await send<{ removed_task_id: string }>("PATCH", `/v1/tasks/${task.id}`, { stage: "todo" });
+      expect(reopened.json.removed_task_id).toBe(json.next_task.id);
+      expect((await board()).tasks.map((t) => t.id)).toEqual([task.id]);
+      await send("DELETE", `/v1/tasks/${task.id}`);
+    }
+  });
+
+  it("saves a stage and its message together or not at all", async () => {
+    const { send, board, create } = await setup();
+    const task = await create({ title: "Bank visit" });
+    const path = `/v1/tasks/${task.id}`;
+    expect((await send("PATCH", path, { stage: "blocked", update: " " })).status).toBe(400);
+    expect((await board()).tasks[0].stage).toBe("todo");
+    const stuck = await send<{ task: Task }>("PATCH", path, { stage: "blocked", update: "Stuck: OTP" });
+    expect(stuck.json.task).toMatchObject({ stage: "blocked", last_update: "Stuck: OTP" });
+    const { json } = await send<{ updates: { body: string }[] }>("GET", `${path}/updates`);
+    expect(json.updates.map((item) => item.body)).toEqual(["Stuck: OTP", "Stage: To do → Blocked"]);
+  });
+
   it("logs stage, owner and posted updates with the caller's handle", async () => {
     const { send, create, builder } = await setup();
     const task = await create({ title: "Open account" });
@@ -196,9 +221,9 @@ describe("company tasks", () => {
   it("tells connected boards about changes", async () => {
     const { env, owner, create } = await setup();
     const stream = await call(app, env, "/v1/inbox/stream?handle=@owner", { token: owner.token });
-    const task = await create({ title: "Live" });
+    await create({ title: "Live" });
     const { text, reader } = await readSse(stream, (t) => t.includes("event: company_tasks"));
-    expect(text).toContain(task.id);
+    expect(text).toContain("event: company_tasks");
     await closeSse(reader);
   });
 

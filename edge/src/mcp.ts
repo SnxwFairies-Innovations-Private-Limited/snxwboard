@@ -41,7 +41,6 @@ import {
   TASK_PRIORITIES,
   TASK_STAGES,
   TaskError,
-  addTaskUpdate,
   createCompanyTask,
   queryCompanyTasks,
   updateCompanyTask,
@@ -835,14 +834,10 @@ async function runTaskTool(run: () => Promise<unknown>): Promise<unknown> {
 }
 
 async function updateCompanyTaskTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
-  const { task_id: rawId, update, ...fields } = args;
+  const { task_id: rawId, ...fields } = args;
   const id = asString(rawId);
   if (!id) throw new McpToolError(-32602, "task_id is required", 200);
-  return runTaskTool(async () => {
-    const changed =
-      update === undefined || Object.keys(fields).length > 0 ? await updateCompanyTask(env, identity, id, fields) : {};
-    return update === undefined ? changed : { ...changed, ...(await addTaskUpdate(env, identity, id, update)) };
-  });
+  return runTaskTool(() => updateCompanyTask(env, identity, id, fields));
 }
 
 const HANDLERS: Record<

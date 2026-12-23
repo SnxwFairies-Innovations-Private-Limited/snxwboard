@@ -125,8 +125,7 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
       },
       reportStuck: async (task: CompanyTask, note: string): Promise<boolean> => {
         const saved = await attempt(async () => {
-          await api.addCompanyTaskUpdate(task.id, `Stuck: ${note}`);
-          await api.updateCompanyTask(task.id, { stage: 'blocked' });
+          await api.updateCompanyTask(task.id, { stage: 'blocked' }, `Stuck: ${note}`);
           return true;
         }, 'Your message was not sent. Please try again.');
         if (saved) showToast('Your team can now see that you need help.');

@@ -389,6 +389,7 @@ export interface AppProps {
   initialToken?: string;
   initialTab?: SurfaceTab;
   onSignOut?: () => Promise<string | null>;
+  onSessionCheck?: () => Promise<void>;
 }
 
 function upsertById<T extends { id: string }>(prev: T[], item: T, prepend = false): T[] {
@@ -440,7 +441,7 @@ const DEMO_DECISION_OUTCOME = {
 } as const;
 
 export function App(props: AppProps) {
-  const { initialConfig, initialToken, initialTab, onSignOut } = props;
+  const { initialConfig, initialToken, initialTab, onSignOut, onSessionCheck } = props;
   const [config, setConfig] = useState<ConnectionConfig>(() => initialConfig ?? loadInitialConfig());
   const [sessionToken, setSessionToken] = useState<string>(() => initialToken ?? loadSessionToken());
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
@@ -659,10 +660,14 @@ export function App(props: AppProps) {
         }
       });
 
+    let wasConnected = false;
     const sub = client.subscribeInboxStream({
       handle: config.ownerHandle || '@owner',
       onStatusChange: (status) => {
-        if (!cancelled) setStreamStatus(status);
+        if (cancelled) return;
+        setStreamStatus(status);
+        if (status === 'auth_error' || (status === 'connected' && wasConnected)) void onSessionCheck?.();
+        if (status === 'connected') wasConnected = true;
       },
       onError: (err) => {
         if (

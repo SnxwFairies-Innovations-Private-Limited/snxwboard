@@ -101,12 +101,16 @@ describe('team page', () => {
   let accepted = 200;
   let meStatus = 200;
   let stage = 'todo';
+  let boardView = 'mine';
+  let invitedPerson = 'Asha';
 
   beforeEach(() => {
     requests.length = 0;
     accepted = 200;
     meStatus = 200;
     stage = 'todo';
+    boardView = 'mine';
+    invitedPerson = 'Asha';
     const work = { id: 't1', ...BLANK_TASK, title: 'Test the checkout', kind: 'test', owner: 'Asha', due_day: null, last_update: null, done_at: null };
     vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) => {
       const path = new URL(input).pathname;
@@ -115,7 +119,8 @@ describe('team page', () => {
       if (path === '/v1/invites/accept') {
         return accepted === 200 ? json({ token: 'snxs_new' }) : json({ error: { code: 'invite_used', message: 'Already used.' } }, accepted);
       }
-      if (path === '/v1/me') return json({ handle: '@asha', role: 'builder', board_view: 'mine', person: 'Asha' }, meStatus);
+      if (path === '/v1/me') return json({ handle: '@asha', role: 'builder', board_view: boardView, person: 'Asha' }, meStatus);
+      if (path === '/v1/invites/check') return json({ person: invitedPerson });
       if (path === '/v1/inbox/stream') return new Response(new ReadableStream({ start() {} }));
       if (path === '/v1/tasks/t1/test-result') {
         stage = 'blocked';
@@ -147,6 +152,45 @@ describe('team page', () => {
     expect(requests).toContain('POST /v1/tasks/t1/test-result {"passed":false,"note":"Button is dead"}');
     expect(page()).toContain('Needs help');
   });
+
+  it('asks before switching person when the link is for someone else', async () => {
+    localStorage.setItem(TOKEN_KEY, 'snxs_asha');
+    invitedPerson = 'Bharat';
+    await open('/team#invite=bharat');
+    expect(page()).toContain('This link is for Bharat');
+    await click(button('Stay as Asha'));
+    expect(page()).toContain('Hello Asha');
+    expect(localStorage.getItem(TOKEN_KEY)).toBe('snxs_asha');
+
+    await act(async () => {
+      window.location.hash = '#invite=bharat';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await settle();
+    await click(button('Sign in as Bharat'));
+    expect(localStorage.getItem(TOKEN_KEY)).toBe('snxs_new');
+    expect(requests).toContain('POST /v1/me/sign-out');
+  });
+
+  it('leaves the full board when access is reduced', async () => {
+    localStorage.setItem(TOKEN_KEY, 'snxs_asha');
+    boardView = 'full';
+    const streams: ReadableStreamDefaultController[] = [];
+    const base = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) =>
+      new URL(input).pathname === '/v1/inbox/stream'
+        ? new Response(new ReadableStream({ start: (controller) => void streams.push(controller) }))
+        : base(input, init),
+    );
+    await open('/team');
+    expect(page()).not.toContain('Hello Asha');
+    boardView = 'mine';
+    await act(async () => streams.at(-1)!.close());
+    await vi.waitFor(async () => {
+      await settle();
+      expect(page()).toContain('Hello Asha');
+    }, 8000);
+  }, 12_000);
 
   it('explains a used link', async () => {
     accepted = 404;

@@ -104,7 +104,7 @@ Create `.dev.vars` from `.dev.vars.example` for the ops secret and Access settin
 
 ## Authentication
 
-Every `/v1/*` route except `POST /v1/ops/events` and `POST /v1/invites/accept`, and every `/mcp` (and `/mcp/*`) call, requires
+Every `/v1/*` route except `POST /v1/ops/events` and `POST /v1/invites/accept` and `/check`, and every `/mcp` (and `/mcp/*`) call, requires
 one of:
 
 - `Authorization: Bearer <token>` — hashed with SHA-256 and compared in constant time against
@@ -275,6 +275,7 @@ An owner or admin chooses what each person in the team list sees:
 GET  /v1/me                  POST /v1/me/sign-out
 GET  /v1/team                POST /v1/team { "person": "...", "view": "none|mine|company|full" }
 POST /v1/team/link           { "person": "..." } -> { "invite": { "code": "...", "expires_at": "..." } }
+POST /v1/invites/check       { "code": "..." } -> { "person": "..." } without using the link
 POST /v1/invites/accept      { "code": "..." } -> { "token": "snxs_..." }
 ```
 

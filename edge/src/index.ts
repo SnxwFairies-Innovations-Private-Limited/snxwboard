@@ -92,6 +92,7 @@ import {
 } from "./tasks";
 import {
   handleAcceptInvite,
+  handleCheckInvite,
   handleCreateSignInLink,
   handleListTeam,
   handleMe,
@@ -196,7 +197,7 @@ app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/webhooks/github") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/sandbox/callback") return next();
-  if (c.req.method === "POST" && c.req.path === "/v1/invites/accept") return next();
+  if (c.req.method === "POST" && /^\/v1\/invites\/(accept|check)$/.test(c.req.path)) return next();
   if (c.req.method === "POST" && c.req.path === "/v1/ops/digests" && c.req.header("x-ops-signature")) {
     return next();
   }
@@ -254,6 +255,7 @@ app.get("/v1/team", handleListTeam);
 app.post("/v1/team", handleSetTeamAccess);
 app.post("/v1/team/link", handleCreateSignInLink);
 app.post("/v1/invites/accept", handleAcceptInvite);
+app.post("/v1/invites/check", handleCheckInvite);
 app.post("/v1/companies", handleCreateCompany);
 app.delete("/v1/companies/:id", handleDeleteCompany);
 app.post("/v1/people", handleCreatePerson);

@@ -9,6 +9,7 @@ import { TaskError, oneOf, requiredText, respond, respondWithBody } from "./task
 const DAY_MS = 86_400_000;
 const INVITE_DAYS = 7;
 const SESSION_DAYS = 90;
+const INVITE_USED = "This sign-in link was already used or has expired. Ask for a new one.";
 const ACCESS_CHOICES = ["none", "mine", "company", "full"] as const;
 
 interface MemberRow {
@@ -132,6 +133,17 @@ async function setAccess(env: Env, identity: Identity, body: Record<string, unkn
   return { member: updated ? presentMember(updated) : null, invite };
 }
 
+async function checkInvite(env: Env, body: Record<string, unknown>) {
+  const member = await env.DB.prepare(
+    `SELECT i.person FROM identity_invites v JOIN identities i ON i.id = v.identity_id
+      WHERE v.code_hash = ? AND v.expires_at > ? AND i.role NOT IN ('owner', 'admin')`,
+  )
+    .bind(await sha256Hex(requiredText(body.code, "code", 200)), nowIso())
+    .first<{ person: string | null }>();
+  if (!member) throw new TaskError(404, "invite_used", INVITE_USED);
+  return { person: member.person };
+}
+
 async function acceptInvite(env: Env, body: Record<string, unknown>) {
   const code = requiredText(body.code, "code", 200);
   const invite = await env.DB.prepare(
@@ -145,7 +157,7 @@ async function acceptInvite(env: Env, body: Record<string, unknown>) {
         .first<{ handle: string }>()
     : null;
   if (!invite || !member) {
-    throw new TaskError(404, "invite_used", "This sign-in link was already used or has expired. Ask for a new one.");
+    throw new TaskError(404, "invite_used", INVITE_USED);
   }
   const token = randomToken(SESSION_TOKEN_PREFIX);
   const now = nowIso();
@@ -190,3 +202,5 @@ export const handleCreateSignInLink = (c: Context<AppEnv>) =>
   });
 
 export const handleAcceptInvite = (c: Context<AppEnv>) => respondWithBody(c, (body) => acceptInvite(c.env, body));
+
+export const handleCheckInvite = (c: Context<AppEnv>) => respondWithBody(c, (body) => checkInvite(c.env, body));

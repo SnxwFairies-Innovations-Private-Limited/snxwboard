@@ -134,18 +134,20 @@ export function TeamDialog({ board, actions, teamApi, linkOrigin, isDemo, onClos
                         )}
                       </>
                     )}
-                    <button
-                      type="button"
-                      aria-label={`Remove ${person}`}
-                      disabled={busy}
-                      onClick={() => {
-                        setLink(null);
-                        void actions.removePerson(person).then(loadMembers);
-                      }}
-                      className="text-ink-muted p-2"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    {(canManage || isDemo) && (
+                      <button
+                        type="button"
+                        aria-label={`Remove ${person}`}
+                        disabled={busy}
+                        onClick={() => {
+                          setLink(null);
+                          void actions.removePerson(person).then(loadMembers);
+                        }}
+                        className="text-ink-muted p-2"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
                   </div>
                   {link?.person === person && (
                     <div className="signal-shipped mt-2 space-y-2 rounded-lg border px-3 py-2.5">
