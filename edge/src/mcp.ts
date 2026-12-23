@@ -35,6 +35,18 @@ import {
   listSandboxRuns,
   stopSandboxRun,
 } from "./sandbox";
+import {
+  TASK_CATEGORIES,
+  TASK_KINDS,
+  TASK_PRIORITIES,
+  TASK_STAGES,
+  TaskError,
+  addTaskUpdate,
+  createCompanyTask,
+  queryCompanyTasks,
+  updateCompanyTask,
+} from "./tasks";
+import { REPEAT_RULES } from "./recurrence";
 import { RATE_LIMITED_MESSAGE, takeRateLimit } from "./ratelimit";
 import { listProjectsWithCounts, searchWorkspaceData } from "./workspace";
 
@@ -59,6 +71,31 @@ interface ToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;
 }
+
+const TASK_FIELDS = {
+  title: { type: "string", maxLength: 200 },
+  company_id: { type: ["string", "null"], description: "Company id from list_company_tasks. Null means group-wide." },
+  category: { type: "string", enum: TASK_CATEGORIES },
+  owner: { type: ["string", "null"], description: "Name of the person responsible" },
+  kind: { type: "string", enum: TASK_KINDS, description: "Use test for something a person should check" },
+  link: { type: "string", maxLength: 500, description: "Page to open for this task, http(s) only" },
+  stage: { type: "string", enum: TASK_STAGES },
+  priority: { type: "string", enum: TASK_PRIORITIES },
+  due_date: { type: ["string", "null"], description: "YYYY-MM-DD" },
+  repeat_rule: { type: "string", enum: REPEAT_RULES },
+  note: { type: "string", maxLength: 3000 },
+  proof: { type: "string", maxLength: 500, description: "Link or acknowledgement number" },
+  steps: {
+    type: "array",
+    maxItems: 50,
+    items: {
+      type: "object",
+      properties: { text: { type: "string" }, done: { type: "boolean" } },
+      required: ["text"],
+      additionalProperties: false,
+    },
+  },
+};
 
 const TOOLS: ToolDefinition[] = [
   {
@@ -250,6 +287,49 @@ const TOOLS: ToolDefinition[] = [
         pinned: { type: "boolean" },
       },
       required: ["url"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_company_tasks",
+    description:
+      "List company tasks (compliance, banking, HR and other business work) with the company list. Open tasks only unless include_done or stage is set.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        company_id: { type: "string" },
+        owner: { type: "string" },
+        stage: { type: "string", enum: TASK_STAGES },
+        include_done: { type: "boolean" },
+        due_within_days: {
+          type: "integer",
+          minimum: 0,
+          maximum: 366,
+          description: "Due by this many days from today in India. Includes overdue tasks.",
+        },
+        query: { type: "string", description: "Text to find in the title or notes" },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "create_company_task",
+    description: "Add a company task.",
+    inputSchema: { type: "object", properties: TASK_FIELDS, required: ["title"], additionalProperties: false },
+  },
+  {
+    name: "update_company_task",
+    description:
+      "Change a company task, post a progress update, or both. Moving a repeating task to done creates the next one.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TASK_FIELDS,
+        task_id: { type: "string" },
+        update: { type: "string", maxLength: 1000, description: "Progress update to post on the task" },
+      },
+      required: ["task_id"],
       additionalProperties: false,
     },
   },
@@ -740,6 +820,31 @@ async function clipUrlTool(env: Env, identity: Identity, args: Record<string, un
   }
 }
 
+async function runTaskTool(run: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof TaskError) {
+      throw new McpToolError(err.status === 400 ? -32602 : -32023, err.message, err.status === 400 ? 200 : err.status, {
+        status: err.status,
+        reason: err.code,
+      });
+    }
+    throw err;
+  }
+}
+
+async function updateCompanyTaskTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  const { task_id: rawId, update, ...fields } = args;
+  const id = asString(rawId);
+  if (!id) throw new McpToolError(-32602, "task_id is required", 200);
+  return runTaskTool(async () => {
+    const changed =
+      update === undefined || Object.keys(fields).length > 0 ? await updateCompanyTask(env, identity, id, fields) : {};
+    return update === undefined ? changed : { ...changed, ...(await addTaskUpdate(env, identity, id, update)) };
+  });
+}
+
 const HANDLERS: Record<
   string,
   (env: Env, identity: Identity, args: Record<string, unknown>) => Promise<unknown>
@@ -758,6 +863,9 @@ const HANDLERS: Record<
   list_runs: (env, _identity, args) => listRunsTool(env, args),
   stop_run: (env, identity, args) => stopRunTool(env, identity, args),
   clip_url: (env, identity, args) => clipUrlTool(env, identity, args),
+  list_company_tasks: (env, _identity, args) => runTaskTool(() => queryCompanyTasks(env, args)),
+  create_company_task: (env, identity, args) => runTaskTool(() => createCompanyTask(env, identity, args)),
+  update_company_task: (env, identity, args) => updateCompanyTaskTool(env, identity, args),
 };
 
 async function dispatch(request: RpcRequest, identity: Identity, env: Env): Promise<DispatchResult> {

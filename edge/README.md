@@ -104,7 +104,7 @@ Create `.dev.vars` from `.dev.vars.example` for the ops secret and Access settin
 
 ## Authentication
 
-Every `/v1/*` route except `POST /v1/ops/events`, and every `/mcp` (and `/mcp/*`) call, requires
+Every `/v1/*` route except `POST /v1/ops/events` and `POST /v1/invites/accept`, and every `/mcp` (and `/mcp/*`) call, requires
 one of:
 
 - `Authorization: Bearer <token>` — hashed with SHA-256 and compared in constant time against
@@ -114,11 +114,14 @@ one of:
   `nbf`, then maps the JWT `email` to `identities.email`. It fails closed when
   `CF_ACCESS_TEAM_DOMAIN` or `CF_ACCESS_AUD` is unset, non-HTTPS, or malformed.
 
+- `Authorization: Bearer snxs_...` — a team session from a one-time sign-in link (see [Team access](#team-access)).
+  Only its hash is stored. It lasts 90 days and never works for an `owner` or `admin`.
+
 Missing, malformed, expired or unknown credentials return `401`. No response (including identity
 writes and error responses) ever contains a token, a token hash or the ops secret. Request bodies
 are streaming-capped at 256 KiB for REST JSON routes and 1 MiB for `/mcp` and `/v1/ops/events`.
 
-`GET /health` is the only unauthenticated route and returns `{ "ok": true, "service": "snxwboard-edge" }`.
+`GET /health` needs no credentials and returns `{ "ok": true, "service": "snxwboard-edge" }`.
 
 A caller may act only for its own handle; `owner` and `admin` may act for any handle.
 
@@ -236,6 +239,48 @@ batch, so a retry or an overlapping tick cannot double-fire; a backlog catches u
 
 Cron expressions are five-field and evaluated in UTC.
 
+### Company tasks
+
+Recurring office work, kept apart from the software cards above. Dates are plain `YYYY-MM-DD`.
+
+```http
+GET    /v1/tasks                  -> { "tasks": [...], "companies": [...], "people": [...] }
+POST   /v1/tasks                  { "title": "...", "company_id?": "...", "owner?": "...", "kind?": "work|test", "link?": "https://...",
+                                    "stage?": "todo|doing|blocked|review|done", "priority?": "high|normal|low", "due_date?": "...",
+                                    "repeat_rule?": "none|weekly|monthly|quarterly|yearly|tds|tds_return", "steps?": [...] }
+PATCH  /v1/tasks/:id              -> { "task": {...}, "next_task": {...} | null, "removed_task_id": "..." | null }
+DELETE /v1/tasks/:id              POST /v1/tasks/:id/restore
+GET    /v1/tasks/:id/updates      POST /v1/tasks/:id/updates { "body": "..." }
+POST   /v1/tasks/:id/test-result  { "passed": true | false, "note?": "required when it failed" }
+POST   /v1/tasks/presets          { "company_id": "...", "owner": "...", "presets": ["gstr1", ...] }
+GET    /v1/tasks/export           POST /v1/tasks/import (owner/admin)
+POST   /v1/companies              DELETE /v1/companies/:id
+POST   /v1/people                 DELETE /v1/people/:name
+```
+
+Completing a repeating task creates the next one. Reopening it removes that next task if nobody has touched it. Every
+change sends `event: company_tasks`. The dates in `edge/src/recurrence.ts` are reminders; check them against current law.
+
+### Team access
+
+An owner or admin chooses what each person in the team list sees:
+
+| `view` | Sees |
+|---|---|
+| `mine` | Their own tasks and tests. They can change progress, steps and proof only. |
+| `company` | All company tasks. No cards, notes, ops, releases or MCP. |
+| `full` | Everything their role allows. |
+
+```http
+GET  /v1/me                  POST /v1/me/sign-out
+GET  /v1/team                POST /v1/team { "person": "...", "view": "none|mine|company|full" }
+POST /v1/team/link           { "person": "..." } -> { "invite": { "code": "...", "expires_at": "..." } }
+POST /v1/invites/accept      { "code": "..." } -> { "token": "snxs_..." }
+```
+
+A link works once, for 7 days, and a new link replaces the old one. The limits are enforced by the Worker, not only by
+the page. Changing access closes that person's open streams; `none` also ends their sessions.
+
 ### Identities (owner/admin only)
 
 ```http
@@ -280,6 +325,7 @@ Tools:
 | `post_message` | send an unread message; cannot spoof another handle |
 | `submit_result` | lease holder hands a card back to `review`; only owner/admin may mark it `done` |
 | `read_standards` | active standards, optional substring query |
+| `list_company_tasks`, `create_company_task`, `update_company_task` | read and change company tasks |
 
 Resource: `snxw://standards`.
 

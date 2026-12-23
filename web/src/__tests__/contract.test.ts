@@ -10,6 +10,7 @@ import {
   type RawMessageInput,
   type RawPresenceInput,
 } from '../lib/api';
+import { BLANK_TASK, splitBackup } from '../lib/companyTasks';
 import type { EdgeRole, SSEEvent } from '../lib/types';
 
 interface EdgeEnvLike {
@@ -523,5 +524,57 @@ describe('web <-> edge in-process contract', () => {
       sub.close();
       db.close();
     }
+  });
+
+  it('reconciles company tasks, presets, backup, team access and sign-in against real edge', async () => {
+    const { edgeApp, createTestContext, seedIdentity } = await loadRealEdge();
+    const { db, env } = createTestContext();
+    const owner = await seedIdentity(db, '@owner', 'owner');
+    const clientFor = (token?: string) =>
+      new SnxwBoardClient({ baseUrl: 'https://api.example.com', token, fetchImpl: createEdgeFetch(edgeApp, env) });
+    const admin = clientFor(owner.token);
+
+    await admin.createCompany('Example Store');
+    await admin.createTaskPerson('Asha');
+    const company = (await admin.getCompanyTasks()).companies[0]!;
+    const task = await admin.createCompanyTask({
+      ...BLANK_TASK,
+      title: 'File the return',
+      company_id: company.id,
+      owner: 'Asha',
+      due_date: '2026-12-31',
+      repeat_rule: 'monthly',
+      steps: [{ text: 'Match invoices', done: false }],
+    });
+    const test = await admin.createCompanyTask({ ...BLANK_TASK, title: 'Test login', kind: 'test', owner: 'Asha' });
+    await admin.createCompanyTask({ ...BLANK_TASK, title: 'Private' });
+    expect(await admin.addCompliancePresets({ company_id: company.id, owner: null, presets: ['gstr1'] })).toEqual({
+      added: 1,
+      skipped: 0,
+    });
+
+    const { invite } = await admin.setTeamAccess('Asha', 'mine');
+    const asha = clientFor(await clientFor().acceptInvite(invite!.code));
+    expect(await asha.getMe()).toEqual({ handle: '@asha', role: 'builder', board_view: 'mine', person: 'Asha' });
+    expect((await asha.getCompanyTasks()).tasks.map((item) => item.title).sort()).toEqual(['File the return', 'Test login']);
+    const change = await asha.updateCompanyTask(task.id, { stage: 'done' });
+    expect(change.next_task).toMatchObject({ due_date: '2027-01-31', stage: 'todo' });
+    expect((await asha.updateCompanyTask(task.id, { stage: 'todo' })).removed_task_id).toBe(change.next_task!.id);
+    expect((await asha.recordTestResult(test.id, false, 'Broken')).task.stage).toBe('blocked');
+    expect((await asha.getCompanyTaskUpdates(test.id))[0]?.body).toBe('Test failed: Broken');
+    await expect(asha.getCards()).rejects.toMatchObject({ status: 403 });
+    await expect(asha.getTeam()).rejects.toMatchObject({ status: 403 });
+
+    expect((await admin.getTeam())[0]).toMatchObject({ person: 'Asha', status: 'active', board_view: 'mine' });
+    await admin.deleteCompanyTask(test.id);
+    expect((await admin.restoreCompanyTask(test.id)).id).toBe(test.id);
+    const backup = await admin.exportCompanyTasks();
+    for (const part of splitBackup(backup)) await admin.importCompanyTasks(part);
+    expect((await admin.exportCompanyTasks()).tasks).toEqual(backup.tasks);
+
+    await asha.signOut();
+    await expect(asha.getMe()).rejects.toMatchObject({ status: 401 });
+    expect((await admin.createSignInLink('Asha')).code).toBeTruthy();
+    db.close();
   });
 });

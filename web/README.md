@@ -12,6 +12,11 @@ and TypeScript. Talks directly to the hosted control plane in [`edge/`](../edge/
   `Needs You`, `Shipped`) mapped to the edge card lifecycle (`triage`/`todo`/`ready`, `running`,
   `blocked`, `review`, `done`), paired with an `@handle` and `/command` (`/build`, `/review`,
   `/test`, `/ship`) thread composer.
+- **Tasks (company tasks):** office work across several companies as a list, board or calendar, with repeating dates,
+  steps, updates, compliance presets, a WhatsApp list, CSV export and backups. **Team** decides what each person sees
+  and creates their one-time sign-in link.
+- **Team page (`/team`):** where those links open. It shows a person their own work in large text (To do, To test, Done),
+  or all company tasks, or the full board, depending on their access.
 - **Live Fleet & Schedules:** Real-time presence grid for connected machines and agent handles
   (such as `@builder-1`, `@reviewer`, or adapters for Claude Code, Codex, Cursor, and OpenCode) with stale
   detection, plus a five-field UTC Cron-as-Message schedule manager.

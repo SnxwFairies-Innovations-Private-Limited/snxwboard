@@ -738,10 +738,10 @@ export async function handleStandup(c: Context<AppEnv>): Promise<Response> {
 export async function searchWorkspaceData(env: Env, query: string, limit = 15) {
   const trimmed = query.trim();
   if (!trimmed) {
-    return { cards: [], ops_events: [], projects: [], notes: [], standards: [], messages: [] };
+    return { cards: [], ops_events: [], projects: [], notes: [], standards: [], messages: [], company_tasks: [] };
   }
   const like = `%${escapeLike(trimmed)}%`;
-  const [cards, opsEvents, projects, notes, standards, messages] = await Promise.all([
+  const [cards, opsEvents, projects, notes, standards, messages, companyTasks] = await Promise.all([
     env.DB.prepare(
       `SELECT id, title, status, assignee, project_id, updated_at FROM cards
         WHERE title LIKE ? ESCAPE '\\' OR COALESCE(description, '') LIKE ? ESCAPE '\\'
@@ -772,6 +772,11 @@ export async function searchWorkspaceData(env: Env, query: string, limit = 15) {
         WHERE body LIKE ? ESCAPE '\\'
         ORDER BY seq DESC LIMIT ?`,
     ).bind(like, limit).all(),
+    env.DB.prepare(
+      `SELECT id, title, company_id, owner, stage, due_date, updated_at FROM company_tasks
+        WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')
+        ORDER BY updated_at DESC LIMIT ?`,
+    ).bind(like, like, limit).all(),
   ]);
 
   return {
@@ -781,6 +786,7 @@ export async function searchWorkspaceData(env: Env, query: string, limit = 15) {
     notes: notes.results ?? [],
     standards: standards.results ?? [],
     messages: messages.results ?? [],
+    company_tasks: companyTasks.results ?? [],
   };
 }
 

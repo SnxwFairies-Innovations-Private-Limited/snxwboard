@@ -52,6 +52,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --bg-canvas: #0B1026;
   --bg-surface: #121936;
   --bg-surface-muted: #182247;

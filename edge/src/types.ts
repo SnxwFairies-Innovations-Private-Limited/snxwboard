@@ -2,12 +2,16 @@ import type { D1Database, DurableObjectNamespace, R2Bucket } from "@cloudflare/w
 
 export type Role = "owner" | "admin" | "builder" | "observer";
 
+export type BoardView = "full" | "company" | "mine";
+
 export interface Identity {
   id: string;
   handle: string;
   email: string | null;
   role: Role;
   machine_id: string | null;
+  board_view: BoardView;
+  person: string | null;
 }
 
 export interface Env {
@@ -169,6 +173,55 @@ export interface WorkLogRow {
   ended_at: string | null;
   duration_sec: number;
   note: string | null;
+  created_at: string;
+}
+
+export interface CompanyRow {
+  id: string;
+  name: string;
+  full_name: string | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskPersonRow {
+  name: string;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface CompanyTaskRow {
+  id: string;
+  title: string;
+  company_id: string | null;
+  category: string;
+  kind: "work" | "test";
+  link: string;
+  owner: string | null;
+  stage: "todo" | "doing" | "blocked" | "review" | "done";
+  priority: "high" | "normal" | "low";
+  due_date: string | null;
+  due_day: number | null;
+  repeat_rule: "none" | "weekly" | "monthly" | "quarterly" | "yearly" | "tds" | "tds_return";
+  note: string;
+  proof: string;
+  steps: string;
+  last_update: string | null;
+  last_update_by: string | null;
+  last_update_at: string | null;
+  done_at: string | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+export interface CompanyTaskUpdateRow {
+  id: string;
+  task_id: string;
+  actor: string;
+  body: string;
   created_at: string;
 }
 

@@ -13,6 +13,12 @@ export const SNXWBOX_HEADERS: Readonly<Record<string, string>> = {
 };
 
 export const SNXWBOX_TABLES = [
+  "identity_sessions",
+  "identity_invites",
+  "company_task_updates",
+  "company_tasks",
+  "task_people",
+  "companies",
   "card_dependencies",
   "sandbox_runs",
   "work_logs",
@@ -140,7 +146,66 @@ export function snxwboxSeed(now: Date): Record<string, SeedRow[]> {
     ...extra,
   });
 
+  const companyTask = (id: string, title: string, dueInDays: number | null, extra: SeedRow = {}): SeedRow => {
+    const due = dueInDays === null ? null : day(dueInDays * DAY_MS);
+    return {
+      id: `task_snxwbox_${id}`,
+      title: `[SNXWBOX] ${title}`,
+      company_id: "co_snxwbox_store",
+      category: "Compliance",
+      owner: "Asha",
+      stage: "todo",
+      priority: "normal",
+      due_date: due,
+      due_day: due ? Number(due.slice(8)) : null,
+      repeat_rule: "none",
+      steps: "[]",
+      created_by: owner,
+      ...stamps(40, 5),
+      ...extra,
+    };
+  };
+
   return {
+    companies: [
+      { id: "co_snxwbox_store", name: "[SNXWBOX] Demo Store", full_name: "Demo Store Example Pvt. Ltd.", created_by: owner, ...stamps(72) },
+      { id: "co_snxwbox_service", name: "[SNXWBOX] Demo Service", full_name: "Demo Service Example LLP", created_by: owner, ...stamps(71) },
+    ],
+    task_people: ["Asha", "Bharat", "Riya"].map((name) => ({ name, created_by: owner, created_at: at(-72 * HOUR_MS) })),
+    company_tasks: [
+      companyTask("overdue", "Reply to the test notice", -3, { category: "Notice", priority: "high" }),
+      companyTask("monthly", "GSTR-3B (monthly)", 4, {
+        repeat_rule: "monthly",
+        steps: JSON.stringify([{ text: "Match the invoices", done: true }, { text: "File the return", done: false }]),
+      }),
+      companyTask("blocked", "Open the demo bank account", null, {
+        company_id: "co_snxwbox_service",
+        category: "Banking",
+        owner: "Bharat",
+        stage: "blocked",
+        last_update: "Waiting for the test documents",
+        last_update_by: builder,
+        last_update_at: at(-5 * HOUR_MS),
+      }),
+      companyTask("review", "Approve the leave policy", 12, { company_id: null, category: "HR", owner: "Riya", stage: "review" }),
+      companyTask("test", "Test the new checkout", 2, {
+        kind: "test",
+        link: "https://example.com/checkout",
+        category: "Digital",
+        owner: "Bharat",
+        steps: JSON.stringify([{ text: "Add an item to the cart", done: false }, { text: "Pay with UPI in test mode", done: false }]),
+      }),
+      companyTask("done", "Renew the demo domain", -10, { category: "Digital", stage: "done", done_at: at(-30 * HOUR_MS) }),
+    ],
+    company_task_updates: [
+      {
+        id: "upd_snxwbox_blocked",
+        task_id: "task_snxwbox_blocked",
+        actor: builder,
+        body: "Waiting for the test documents",
+        created_at: at(-5 * HOUR_MS),
+      },
+    ],
     identities: [
       identity(owner, "Asha Owner", "owner"),
       identity(builder, "Bharat Builder", "builder"),
