@@ -62,6 +62,7 @@ export function createTestContext(): TestContext {
     OPS_INGEST_SECRET: TEST_OPS_SECRET,
     HEARTBEAT_MS: "40",
     WORKSPACE_ID: "test",
+    RATE_LIMIT_PER_MIN: "0",
   } as Env;
 
   const hub = new WorkspaceHub(state as unknown as DurableObjectState, env);

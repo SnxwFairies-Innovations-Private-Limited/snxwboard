@@ -122,6 +122,18 @@ are streaming-capped at 256 KiB for REST JSON routes and 1 MiB for `/mcp` and `/
 
 A caller may act only for its own handle; `owner` and `admin` may act for any handle.
 
+### Rate limits
+
+Signed-in requests are limited per handle, not per IP address, so a stolen token stays capped when its
+requests come from many addresses.
+
+- 120 requests per minute for `/v1/*` and `/mcp`. Set `RATE_LIMIT_PER_MIN` to change it, or to `0` to turn all
+  limits off. Each call in an MCP batch counts.
+- 20 clips per minute, shared by `POST /v1/notes/clip` and the `clip_url` MCP tool.
+
+Over the limit, the answer is `429` with `rate_limited` and a `Retry-After` header. Counts are kept in memory by each
+Worker isolate, so a handle served by several isolates can briefly exceed the limit.
+
 ### Roles
 
 | Role | Read board | Post / ack messages | Presence | Create cards / standards / schedules | Decide cards | Admin identities |

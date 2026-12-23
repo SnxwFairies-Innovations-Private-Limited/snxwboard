@@ -35,9 +35,11 @@ import {
   listSandboxRuns,
   stopSandboxRun,
 } from "./sandbox";
+import { RATE_LIMITED_MESSAGE, takeRateLimit } from "./ratelimit";
 import { listProjectsWithCounts, searchWorkspaceData } from "./workspace";
 
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
+const RATE_LIMITED_CODE = -32029;
 
 class McpToolError extends Error {
   constructor(
@@ -45,6 +47,7 @@ class McpToolError extends Error {
     message: string,
     readonly httpStatus = 200,
     readonly data?: unknown,
+    readonly retryAfter?: number,
   ) {
     super(message);
     this.name = "McpToolError";
@@ -277,6 +280,7 @@ interface RpcError {
 interface DispatchResult {
   response: unknown | null;
   httpStatus: number;
+  retryAfter?: number;
 }
 
 function rpcResult(id: unknown, result: unknown): DispatchResult {
@@ -715,6 +719,14 @@ async function stopRunTool(env: Env, identity: Identity, args: Record<string, un
 }
 
 async function clipUrlTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
+  const retryAfter = takeRateLimit(env, identity.handle, "clip");
+  if (retryAfter !== null) {
+    throw new McpToolError(RATE_LIMITED_CODE, RATE_LIMITED_MESSAGE, 429, {
+      status: 429,
+      reason: "rate_limited",
+      retry_after_seconds: retryAfter,
+    }, retryAfter);
+  }
   try {
     return await clipUrlToNote(env, identity, args);
   } catch (err) {
@@ -796,6 +808,7 @@ async function dispatch(request: RpcRequest, identity: Identity, env: Env): Prom
         return {
           ...rpcError(id, error.code, error.message, error.data),
           httpStatus: error.httpStatus,
+          retryAfter: error.retryAfter,
         };
       }
       console.error("MCP tool failed", error);
@@ -866,6 +879,15 @@ export async function handleMcp(c: Context<AppEnv>, identity: Identity): Promise
     );
   }
 
+  const batchRetryAfter = takeRateLimit(c.env, identity.handle, "general", requests.length - 1);
+  if (batchRetryAfter !== null) {
+    c.header("retry-after", String(batchRetryAfter));
+    return c.json(
+      { jsonrpc: "2.0", id: null, error: { code: RATE_LIMITED_CODE, message: RATE_LIMITED_MESSAGE } },
+      429,
+    );
+  }
+
   const responses: unknown[] = [];
   let singleStatus = 200;
   for (const rawRequest of requests) {
@@ -875,7 +897,10 @@ export async function handleMcp(c: Context<AppEnv>, identity: Identity): Promise
     }
     const result = await dispatch(rawRequest as RpcRequest, identity, c.env);
     if (result.response !== null) responses.push(result.response);
-    if (!batch) singleStatus = result.httpStatus;
+    if (!batch) {
+      singleStatus = result.httpStatus;
+      if (result.retryAfter !== undefined) c.header("retry-after", String(result.retryAfter));
+    }
   }
 
   if (responses.length === 0) return new Response(null, { status: 202 });

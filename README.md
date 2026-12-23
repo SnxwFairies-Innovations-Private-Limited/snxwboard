@@ -182,7 +182,14 @@ agent and prompt are recorded on the run.
   if the run hangs.
 - Requests between the two Workers are signed with HMAC-SHA256.
 
-To set it up, deploy the runner, then give both Workers the same secret:
+The runner has no public address by default (`workers_dev` is off). To set it up, first add a custom domain you own to
+[`sandbox/wrangler.jsonc`](sandbox/wrangler.jsonc):
+
+```jsonc
+"routes": [{ "pattern": "sandbox.example.com", "custom_domain": true }]
+```
+
+Then deploy it and give both Workers the same secret. `SANDBOX_DISPATCH_URL` is that domain:
 
 ```sh
 cd sandbox && bun install && bunx wrangler deploy

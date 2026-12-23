@@ -77,6 +77,7 @@ import { handleMcp } from "./mcp";
 import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
 import { corsMiddleware } from "./cors";
+import { rateLimit } from "./ratelimit";
 
 export { WorkspaceHub };
 
@@ -154,8 +155,8 @@ app.use("/v1/*", async (c, next) => {
   }
   return requireAuth(c, next);
 });
-app.use("/mcp", requireAuth);
-app.use("/mcp/*", requireAuth);
+app.use("/v1/*", rateLimit);
+app.use("/mcp/*", requireAuth, rateLimit);
 
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
 
