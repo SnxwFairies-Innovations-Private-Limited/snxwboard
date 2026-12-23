@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "../src/index";
-import { clearRateLimits, rateLimitPerMinute, takeRateLimit } from "../src/ratelimit";
+import {
+  MAX_TRACKED_KEYS,
+  clearRateLimits,
+  rateLimitPerMinute,
+  takeRateLimit,
+  trackedRateLimitKeys,
+} from "../src/ratelimit";
 import type { Env } from "../src/types";
 import { call, createTestContext, seedIdentity } from "./harness";
 
@@ -32,6 +38,25 @@ describe("rate limit window", () => {
     expect(takeRateLimit(env, "@a", "general", 1, 41_000)).toBe(20);
     expect(takeRateLimit(env, "@a", "general", 1, 61_000)).toBeNull();
     expect(takeRateLimit(env, "@a", "general", 1, 61_001)).toBe(30);
+  });
+
+  it("never tracks more than the cap and evicts the least recently active handle", () => {
+    const env = envWith("1");
+    const now = 1_000;
+    for (let i = 0; i < MAX_TRACKED_KEYS; i += 1) {
+      expect(takeRateLimit(env, `@h${i}`, "general", 1, now)).toBeNull();
+    }
+    expect(trackedRateLimitKeys()).toBe(MAX_TRACKED_KEYS);
+    expect(takeRateLimit(env, "@h0", "general", 1, now)).toBe(60);
+
+    for (let i = 0; i < 50; i += 1) {
+      expect(takeRateLimit(env, `@extra${i}`, "general", 1, now)).toBeNull();
+      expect(trackedRateLimitKeys()).toBe(MAX_TRACKED_KEYS);
+    }
+    expect(takeRateLimit(env, "@h0", "general", 1, now)).toBe(60);
+    expect(takeRateLimit(env, "@h51", "general", 1, now)).toBe(60);
+    expect(takeRateLimit(env, "@h1", "general", 1, now)).toBeNull();
+    expect(trackedRateLimitKeys()).toBe(MAX_TRACKED_KEYS);
   });
 
   it("turns off at 0", () => {
