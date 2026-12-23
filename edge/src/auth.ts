@@ -3,6 +3,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import type { AppEnv, Env, Identity, Role } from "./types";
 import { ROLES } from "./types";
 import { errorBody, isRecord } from "./http";
+import { SNXWBOX_OWNER_HANDLE, isSnxwboxStaging } from "./snxwbox";
 
 const encoder = new TextEncoder();
 const ACCESS_CLOCK_SKEW_SECONDS = 30;
@@ -75,6 +76,13 @@ async function identityForEmail(db: D1Database, email: string): Promise<Identity
   return toIdentity(row);
 }
 
+async function identityForStagingVisitor(env: Env): Promise<Identity | null> {
+  const row = await env.DB.prepare("SELECT id, handle, email, role, machine_id FROM identities WHERE handle = ?")
+    .bind(SNXWBOX_OWNER_HANDLE)
+    .first<IdentityRow>();
+  return toIdentity(row);
+}
+
 async function authenticate(request: Request, env: Env): Promise<Identity | null> {
   const authorization = request.headers.get("authorization");
   const bearer = parseBearer(authorization);
@@ -85,7 +93,8 @@ async function authenticate(request: Request, env: Env): Promise<Identity | null
   if (!accessJwt) return null;
   const verified = await verifyAccessJwt(accessJwt, env);
   if (!verified) return null;
-  return identityForEmail(env.DB, verified.email);
+  const identity = verified.email ? await identityForEmail(env.DB, verified.email) : null;
+  return identity ?? (isSnxwboxStaging(env) ? identityForStagingVisitor(env) : null);
 }
 
 export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -272,7 +281,7 @@ async function verifyAccessJwt(
   if (!audiences.includes(audience)) return null;
 
   const email = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
-  if (!email) return null;
+  if (!email && !isSnxwboxStaging(env)) return null;
 
   let keys: JsonWebKey[];
   try {

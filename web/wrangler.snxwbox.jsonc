@@ -1,0 +1,22 @@
+{
+  "$schema": "../edge/node_modules/wrangler/config-schema.json",
+  "name": "snxwboard-web-snxwbox",
+  "main": "worker/snxwbox.ts",
+  "compatibility_date": "2026-12-22",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "snxwbox.snxwboard.app", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
+  },
+  "services": [
+    { "binding": "EDGE", "service": "snxwboard-edge-snxwbox" }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
