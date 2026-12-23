@@ -15,6 +15,11 @@ Each step is one small PR with tests and, where it applies, a benchmark against 
 - **Install:** release archives for Linux, macOS and Windows, a checksum-verified install script, and automatic
   deploys of `edge/` and `web/` from `main`.
 
+## Shipped after v0.1.0
+
+- **Company tasks:** repeating office work for several companies, with tests to pass or fail.
+- **Team access:** one-time sign-in links and a view per person: own work, all company tasks, or the full board.
+
 ## Next
 
 - Start the chosen agent inside the sandbox, with scoped credentials, and return its diff.

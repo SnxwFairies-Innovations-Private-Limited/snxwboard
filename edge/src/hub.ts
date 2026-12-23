@@ -20,6 +20,7 @@ interface QueuedFrame {
 interface Client {
   id: string;
   handle: string;
+  tasksOnly: boolean;
   writer: WritableStreamDefaultWriter<Uint8Array>;
   ready: boolean;
   pending: QueuedFrame[];
@@ -64,6 +65,12 @@ export class WorkspaceHub {
     }
     if (request.method === "GET" && url.pathname === "/stream") {
       return this.handleStream(request, url);
+    }
+    if (request.method === "DELETE" && url.pathname === "/streams") {
+      const handle = url.searchParams.get("handle");
+      const matches = [...this.clients.values()].filter((client) => client.handle === handle);
+      for (const client of matches) this.dropClient(client, "access changed");
+      return json({ closed: matches.length });
     }
     if (url.pathname === "/presence") {
       if (request.method === "POST") return this.handlePresencePost(request);
@@ -119,6 +126,7 @@ export class WorkspaceHub {
     const client: Client = {
       id: crypto.randomUUID(),
       handle,
+      tasksOnly: url.searchParams.get("tasks_only") === "1",
       writer,
       ready: false,
       pending: [],
@@ -165,7 +173,7 @@ export class WorkspaceHub {
       this.queueWrite(client, encoder.encode("retry: 3000\n\n"));
       let cursor = lastEventId ?? 0;
 
-      for (;;) {
+      while (!client.tasksOnly) {
         if (client.dropped) return;
         const page =
           lastEventId === null
@@ -285,6 +293,7 @@ export class WorkspaceHub {
 
     let delivered = 0;
     for (const client of [...this.clients.values()]) {
+      if (client.tasksOnly && event !== "company_tasks") continue;
       if (event === "message") {
         const to = (data as { to_handle?: unknown } | null)?.to_handle;
         if (typeof to !== "string" || to !== client.handle) continue;
@@ -368,6 +377,7 @@ export class WorkspaceHub {
   private broadcastLocal(event: string, data: unknown): void {
     const bytes = sseFrame(event, data);
     for (const client of [...this.clients.values()]) {
+      if (client.tasksOnly) continue;
       this.deliver(client, bytes, undefined);
     }
   }

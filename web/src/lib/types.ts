@@ -29,6 +29,7 @@ export type AuthMode = 'bearer' | 'cloudflare_access';
 
 export type SurfaceTab =
   | 'inbox'
+  | 'tasks'
   | 'ops'
   | 'factory'
   | 'ship'

@@ -1,6 +1,6 @@
 import type { MiddlewareHandler } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
-import type { AppEnv, Env, Identity, Role } from "./types";
+import type { AppEnv, BoardView, Env, Identity, Role } from "./types";
 import { ROLES } from "./types";
 import { errorBody, isRecord } from "./http";
 import { SNXWBOX_OWNER_HANDLE, isSnxwboxStaging } from "./snxwbox";
@@ -9,6 +9,7 @@ const encoder = new TextEncoder();
 const ACCESS_CLOCK_SKEW_SECONDS = 30;
 const JWKS_TTL_MS = 60 * 60 * 1000;
 const JWKS_REFRESH_COOLDOWN_MS = 60 * 1000;
+export const SESSION_TOKEN_PREFIX = "snxs_";
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -27,7 +28,7 @@ export function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function parseBearer(header: string | null): string | null {
+export function parseBearer(header: string | null): string | null {
   if (!header) return null;
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
   if (!match) return null;
@@ -41,8 +42,14 @@ interface IdentityRow {
   email: string | null;
   role: string;
   machine_id: string | null;
+  board_view: BoardView;
+  person: string | null;
   token_hash?: string | null;
 }
+
+const IDENTITY_COLUMNS = ["id", "handle", "email", "role", "machine_id", "board_view", "person"]
+  .map((column) => `i.${column}`)
+  .join(", ");
 
 function toIdentity(row: IdentityRow | null): Identity | null {
   if (!row) return null;
@@ -53,13 +60,15 @@ function toIdentity(row: IdentityRow | null): Identity | null {
     email: row.email,
     role: row.role as Role,
     machine_id: row.machine_id,
+    board_view: row.board_view,
+    person: row.person,
   };
 }
 
 async function identityForToken(db: D1Database, token: string): Promise<Identity | null> {
   const hash = await sha256Hex(token);
   const row = await db
-    .prepare("SELECT id, handle, email, role, machine_id, token_hash FROM identities WHERE token_hash = ?")
+    .prepare(`SELECT ${IDENTITY_COLUMNS}, i.token_hash FROM identities i WHERE i.token_hash = ?`)
     .bind(hash)
     .first<IdentityRow>();
   const storedHash = typeof row?.token_hash === "string" ? row.token_hash : "";
@@ -68,16 +77,27 @@ async function identityForToken(db: D1Database, token: string): Promise<Identity
   return toIdentity(row);
 }
 
+async function identityForSession(db: D1Database, token: string): Promise<Identity | null> {
+  const row = await db
+    .prepare(
+      `SELECT ${IDENTITY_COLUMNS} FROM identity_sessions s JOIN identities i ON i.id = s.identity_id
+        WHERE s.token_hash = ? AND s.expires_at > ? AND i.role NOT IN ('owner', 'admin')`,
+    )
+    .bind(await sha256Hex(token), new Date().toISOString())
+    .first<IdentityRow>();
+  return toIdentity(row);
+}
+
 async function identityForEmail(db: D1Database, email: string): Promise<Identity | null> {
   const row = await db
-    .prepare("SELECT id, handle, email, role, machine_id FROM identities WHERE email = ?")
+    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.email = ?`)
     .bind(email.toLowerCase())
     .first<IdentityRow>();
   return toIdentity(row);
 }
 
 async function identityForStagingVisitor(env: Env): Promise<Identity | null> {
-  const row = await env.DB.prepare("SELECT id, handle, email, role, machine_id FROM identities WHERE handle = ?")
+  const row = await env.DB.prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.handle = ?`)
     .bind(SNXWBOX_OWNER_HANDLE)
     .first<IdentityRow>();
   return toIdentity(row);
@@ -87,7 +107,11 @@ async function authenticate(request: Request, env: Env): Promise<Identity | null
   const authorization = request.headers.get("authorization");
   const bearer = parseBearer(authorization);
   if (authorization !== null && bearer === null) return null;
-  if (bearer) return identityForToken(env.DB, bearer);
+  if (bearer) {
+    return bearer.startsWith(SESSION_TOKEN_PREFIX)
+      ? identityForSession(env.DB, bearer)
+      : identityForToken(env.DB, bearer);
+  }
 
   const accessJwt = request.headers.get("cf-access-jwt-assertion");
   if (!accessJwt) return null;
@@ -103,6 +127,16 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
     return c.json(errorBody("unauthorized", "A valid bearer token or Access JWT is required"), 401);
   }
   c.set("identity", identity);
+  await next();
+};
+
+const LIMITED_VIEW_PATHS = /^\/v1\/(me|tasks|companies|people|inbox\/stream)(\/|$)/;
+
+export const enforceBoardView: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const identity = c.get("identity") as Identity | undefined;
+  if (identity && identity.board_view !== "full" && !LIMITED_VIEW_PATHS.test(c.req.path)) {
+    return c.json(errorBody("not_in_view", "Your board view does not include this"), 403);
+  }
   await next();
 };
 

@@ -152,6 +152,12 @@ Cloudflare Free plan, so it has no `containers` binding. `web/` is a static Reac
   1 MiB, then extracts text with `webxtract`. The package reads its model file through `node:fs`, which a Worker does not
   have. `edge/wrangler.jsonc` maps that import to `edge/src/shims/webxtract-fs.ts`, which returns the bundled file. The
   package is loaded on first use, so a failure there cannot stop the Worker from starting.
+- **Company tasks (`edge/src/tasks.ts`, `recurrence.ts`):** separate from cards. The next occurrence of a repeating task
+  has an id built from the first task and the date, so a repeated request cannot create it twice. `web/` holds a copy of
+  `recurrence.ts` for Demo Mode and the calendar; a test keeps both identical.
+- **Team access (`edge/src/team.ts`, `auth.ts`):** `identities.board_view` is checked against a path allowlist before any
+  handler runs, so a new route is hidden from limited views until it is added. The hub sends those views only
+  `company_tasks` events.
 - **Sandbox dispatch (`edge/src/sandbox.ts`):** an owner or admin moves a card to `running` and creates a `sandbox_runs`
   row. The signed callback moves the card to `review`, `ready` or `blocked`. A finished run ignores repeated callbacks.
 - **Sandbox runner (`sandbox/`):** a separate Worker with one `AgentSandbox` Durable Object and container per run. The

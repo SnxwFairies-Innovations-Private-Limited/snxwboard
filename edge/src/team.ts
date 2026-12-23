@@ -1,0 +1,192 @@
+import type { Context } from "hono";
+import type { D1PreparedStatement } from "@cloudflare/workers-types";
+import type { AppEnv, BoardView, Env, Identity, Role } from "./types";
+import { SESSION_TOKEN_PREFIX, isPrivileged, parseBearer, sha256Hex } from "./auth";
+import { auditStmt, hubStub } from "./core";
+import { newId, nowIso } from "./http";
+import { TaskError, oneOf, requiredText, respond, respondWithBody } from "./tasks";
+
+const DAY_MS = 86_400_000;
+const INVITE_DAYS = 7;
+const SESSION_DAYS = 90;
+const ACCESS_CHOICES = ["none", "mine", "company", "full"] as const;
+
+interface MemberRow {
+  id: string;
+  handle: string;
+  person: string;
+  role: Role;
+  board_view: BoardView;
+  sessions: number;
+  invites: number;
+}
+
+function requirePrivileged(identity: Identity): void {
+  if (!isPrivileged(identity)) throw new TaskError(403, "forbidden", "Only owner or admin may manage sign-ins");
+}
+
+function randomToken(prefix = ""): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return prefix + [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+const inDays = (days: number) => new Date(Date.now() + days * DAY_MS).toISOString();
+
+export function revokeAccessStmts(env: Env, identityId: string): D1PreparedStatement[] {
+  return [
+    env.DB.prepare("DELETE FROM identity_sessions WHERE identity_id = ?").bind(identityId),
+    env.DB.prepare("DELETE FROM identity_invites WHERE identity_id = ?").bind(identityId),
+  ];
+}
+
+export async function closeStreams(env: Env, handle: string): Promise<void> {
+  await hubStub(env).fetch(`https://workspace-hub/streams?handle=${encodeURIComponent(handle)}`, { method: "DELETE" });
+}
+
+async function listMembers(env: Env, person?: string) {
+  const now = nowIso();
+  const rows = await env.DB.prepare(
+    `SELECT i.id, i.handle, i.person, i.role, i.board_view,
+            (SELECT COUNT(*) FROM identity_sessions s WHERE s.identity_id = i.id AND s.expires_at > ?) AS sessions,
+            (SELECT COUNT(*) FROM identity_invites v WHERE v.identity_id = i.id AND v.expires_at > ?) AS invites
+       FROM identities i
+      WHERE i.person IS NOT NULL ${person === undefined ? "" : "AND i.person = ?"}
+      ORDER BY i.person`,
+  )
+    .bind(now, now, ...(person === undefined ? [] : [person]))
+    .all<MemberRow>();
+  return rows.results ?? [];
+}
+
+function presentMember(row: MemberRow) {
+  return {
+    person: row.person,
+    handle: row.handle,
+    role: row.role,
+    board_view: row.board_view,
+    status: row.sessions > 0 ? "active" : row.invites > 0 ? "invited" : "none",
+  };
+}
+
+async function requireMember(env: Env, person: string): Promise<MemberRow> {
+  const [member] = await listMembers(env, person);
+  if (!member) throw new TaskError(404, "not_found", "This person has no sign-in yet");
+  if (member.role === "owner" || member.role === "admin") {
+    throw new TaskError(409, "privileged_member", "Owners and admins sign in with their own token");
+  }
+  return member;
+}
+
+async function createInvite(env: Env, identity: Identity, member: MemberRow) {
+  const code = randomToken();
+  const expiresAt = inDays(INVITE_DAYS);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM identity_invites WHERE identity_id = ?").bind(member.id),
+    env.DB.prepare(
+      "INSERT INTO identity_invites (code_hash, identity_id, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+    ).bind(await sha256Hex(code), member.id, identity.handle, nowIso(), expiresAt),
+    auditStmt(env.DB, { actor: identity.handle, action: "team.invite", subject: member.handle }),
+  ]);
+  return { code, expires_at: expiresAt };
+}
+
+async function createMember(env: Env, person: string, view: BoardView): Promise<MemberRow> {
+  const known = await env.DB.prepare("SELECT name FROM task_people WHERE name = ?").bind(person).first();
+  if (!known) throw new TaskError(404, "not_found", "Add this person to the team first");
+  const slug = person.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "member";
+  const taken = await env.DB.prepare("SELECT 1 AS found FROM identities WHERE handle = ?").bind(`@${slug}`).first();
+  const handle = taken ? `@${slug}-${crypto.randomUUID().slice(0, 6)}` : `@${slug}`;
+  const now = nowIso();
+  await env.DB.prepare(
+    `INSERT INTO identities (id, handle, display_name, role, board_view, person, created_at, updated_at)
+     VALUES (?, ?, ?, 'builder', ?, ?, ?, ?)`,
+  )
+    .bind(newId("idn"), handle, person, view, person, now, now)
+    .run();
+  return requireMember(env, person);
+}
+
+async function setAccess(env: Env, identity: Identity, body: Record<string, unknown>) {
+  requirePrivileged(identity);
+  const person = requiredText(body.person, "person", 40);
+  const access = oneOf(body.view, ACCESS_CHOICES, "view");
+  const [existing] = await listMembers(env, person);
+  const member = existing ? await requireMember(env, person) : null;
+  if (access === "none") {
+    if (member) await env.DB.batch(revokeAccessStmts(env, member.id));
+  } else if (member) {
+    await env.DB.prepare("UPDATE identities SET board_view = ?, updated_at = ? WHERE id = ?")
+      .bind(access, nowIso(), member.id)
+      .run();
+  }
+  if (member) await closeStreams(env, member.handle);
+  const current = member ?? (access === "none" ? null : await createMember(env, person, access));
+  await auditStmt(env.DB, {
+    actor: identity.handle,
+    action: "team.access",
+    subject: current?.handle ?? person,
+    detail: { view: access },
+  }).run();
+  const invite = current && access !== "none" && current.sessions === 0 ? await createInvite(env, identity, current) : null;
+  const [updated] = await listMembers(env, person);
+  return { member: updated ? presentMember(updated) : null, invite };
+}
+
+async function acceptInvite(env: Env, body: Record<string, unknown>) {
+  const code = requiredText(body.code, "code", 200);
+  const invite = await env.DB.prepare(
+    "DELETE FROM identity_invites WHERE code_hash = ? AND expires_at > ? RETURNING identity_id",
+  )
+    .bind(await sha256Hex(code), nowIso())
+    .first<{ identity_id: string }>();
+  const member = invite
+    ? await env.DB.prepare("SELECT handle FROM identities WHERE id = ? AND role NOT IN ('owner', 'admin')")
+        .bind(invite.identity_id)
+        .first<{ handle: string }>()
+    : null;
+  if (!invite || !member) {
+    throw new TaskError(404, "invite_used", "This sign-in link was already used or has expired. Ask for a new one.");
+  }
+  const token = randomToken(SESSION_TOKEN_PREFIX);
+  const now = nowIso();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM identity_sessions WHERE expires_at <= ?").bind(now),
+    env.DB.prepare(
+      "INSERT INTO identity_sessions (token_hash, identity_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+    ).bind(await sha256Hex(token), invite.identity_id, now, inDays(SESSION_DAYS)),
+    auditStmt(env.DB, { actor: member.handle, action: "team.sign_in", subject: member.handle }),
+  ]);
+  return { token };
+}
+
+export const handleMe = (c: Context<AppEnv>) => {
+  const { handle, role, board_view, person } = c.get("identity");
+  return c.json({ handle, role, board_view, person });
+};
+
+export const handleSignOut = (c: Context<AppEnv>) =>
+  respond(c, async () => {
+    const token = parseBearer(c.req.header("authorization") ?? null);
+    if (token) {
+      await c.env.DB.prepare("DELETE FROM identity_sessions WHERE token_hash = ?").bind(await sha256Hex(token)).run();
+    }
+    return { signed_out: true };
+  });
+
+export const handleListTeam = (c: Context<AppEnv>) =>
+  respond(c, async () => {
+    requirePrivileged(c.get("identity"));
+    return { members: (await listMembers(c.env)).map(presentMember) };
+  });
+
+export const handleSetTeamAccess = (c: Context<AppEnv>) =>
+  respondWithBody(c, (body) => setAccess(c.env, c.get("identity"), body));
+
+export const handleCreateSignInLink = (c: Context<AppEnv>) =>
+  respondWithBody(c, async (body) => {
+    requirePrivileged(c.get("identity"));
+    const member = await requireMember(c.env, requiredText(body.person, "person", 40));
+    return { invite: await createInvite(c.env, c.get("identity"), member) };
+  });
+
+export const handleAcceptInvite = (c: Context<AppEnv>) => respondWithBody(c, (body) => acceptInvite(c.env, body));

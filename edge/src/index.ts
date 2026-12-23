@@ -11,7 +11,7 @@ import type {
 } from "./types";
 import { CARD_PRIORITIES, CARD_STATUSES, PRESENCE_STATUSES, ROLES } from "./types";
 import type { CardPriority } from "./types";
-import { canActFor, isPrivileged, requireAuth, sha256Hex } from "./auth";
+import { canActFor, enforceBoardView, isPrivileged, requireAuth, sha256Hex } from "./auth";
 import {
   auditStmt,
   broadcast,
@@ -73,6 +73,31 @@ import {
   handleUpdateProject,
   handleUpsertShipRepo,
 } from "./workspace";
+import {
+  handleAddPresets,
+  handleAddTaskUpdate,
+  handleCreateCompany,
+  handleCreatePerson,
+  handleCreateTask,
+  handleDeleteCompany,
+  handleDeletePerson,
+  handleDeleteTask,
+  handleExportTasks,
+  handleImportTasks,
+  handleListTaskUpdates,
+  handleListTasks,
+  handleRecordTestResult,
+  handleRestoreTask,
+  handleUpdateTask,
+} from "./tasks";
+import {
+  handleAcceptInvite,
+  handleCreateSignInLink,
+  handleListTeam,
+  handleMe,
+  handleSetTeamAccess,
+  handleSignOut,
+} from "./team";
 import { handleMcp } from "./mcp";
 import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
@@ -171,13 +196,14 @@ app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/webhooks/github") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/sandbox/callback") return next();
+  if (c.req.method === "POST" && c.req.path === "/v1/invites/accept") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/ops/digests" && c.req.header("x-ops-signature")) {
     return next();
   }
   return requireAuth(c, next);
 });
-app.use("/v1/*", rateLimit);
-app.use("/mcp/*", requireAuth, rateLimit);
+app.use("/v1/*", rateLimit, enforceBoardView);
+app.use("/mcp/*", requireAuth, rateLimit, enforceBoardView);
 
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
 app.get("/robots.txt", (c) =>
@@ -211,6 +237,27 @@ app.delete("/v1/templates/:id", handleDeleteTemplate);
 app.get("/v1/work-logs", handleListWorkLogs);
 app.post("/v1/work-logs", handleCreateWorkLog);
 app.delete("/v1/work-logs/:id", handleDeleteWorkLog);
+app.get("/v1/tasks", handleListTasks);
+app.post("/v1/tasks", handleCreateTask);
+app.get("/v1/tasks/export", handleExportTasks);
+app.post("/v1/tasks/import", handleImportTasks);
+app.post("/v1/tasks/presets", handleAddPresets);
+app.patch("/v1/tasks/:id", handleUpdateTask);
+app.delete("/v1/tasks/:id", handleDeleteTask);
+app.post("/v1/tasks/:id/restore", handleRestoreTask);
+app.get("/v1/tasks/:id/updates", handleListTaskUpdates);
+app.post("/v1/tasks/:id/updates", handleAddTaskUpdate);
+app.post("/v1/tasks/:id/test-result", handleRecordTestResult);
+app.get("/v1/me", handleMe);
+app.post("/v1/me/sign-out", handleSignOut);
+app.get("/v1/team", handleListTeam);
+app.post("/v1/team", handleSetTeamAccess);
+app.post("/v1/team/link", handleCreateSignInLink);
+app.post("/v1/invites/accept", handleAcceptInvite);
+app.post("/v1/companies", handleCreateCompany);
+app.delete("/v1/companies/:id", handleDeleteCompany);
+app.post("/v1/people", handleCreatePerson);
+app.delete("/v1/people/:name", handleDeletePerson);
 app.get("/v1/standup", handleStandup);
 app.get("/v1/search", handleSearch);
 app.get("/v1/audit", handleListAudit);
@@ -1269,6 +1316,7 @@ app.get("/v1/inbox/stream", async (c) => {
 
   const url = new URL("https://workspace-hub/stream");
   url.searchParams.set("handle", handle);
+  if (identity.board_view !== "full") url.searchParams.set("tasks_only", "1");
   const queryCursor = c.req.query("lastEventId");
   if (queryCursor) url.searchParams.set("lastEventId", queryCursor);
 

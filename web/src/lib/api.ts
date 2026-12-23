@@ -1,5 +1,17 @@
 import { redactSecret, sanitizeApiBaseUrl } from './security';
 import type {
+  Company,
+  CompanyTask,
+  CompanyTaskBackup,
+  CompanyTaskBoard,
+  CompanyTaskChange,
+  CompanyTaskFields,
+  CompanyTaskPresetsPayload,
+  CompanyTasksApi,
+  CompanyTaskUpdate,
+} from './companyTasks';
+import type { Me, SignInInvite, TeamAccess, TeamAccessResult, TeamApi, TeamMember } from './team';
+import type {
   AgentPresenceStatus,
   AppStreamStatus,
   AuditEvent,
@@ -479,7 +491,7 @@ export function computeReconnectDelayMs(
   return Math.min(baseDelayMs * Math.pow(1.5, Math.max(0, attempt - 1)), maxDelayMs);
 }
 
-export class SnxwBoardClient {
+export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
   private readonly baseUrl: string;
   private readonly token?: string;
   private readonly authMode: AuthMode;
@@ -1058,6 +1070,100 @@ export class SnxwBoardClient {
       method: 'GET',
     });
     return Array.isArray(raw?.audit_events) ? raw.audit_events : [];
+  }
+
+  private send<T>(method: string, path: string, body?: unknown): Promise<T> {
+    return this.request<T>(path, {
+      method,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  }
+
+  getCompanyTasks(): Promise<CompanyTaskBoard> {
+    return this.send('GET', '/v1/tasks');
+  }
+
+  async createCompanyTask(fields: CompanyTaskFields): Promise<CompanyTask> {
+    return (await this.send<{ task: CompanyTask }>('POST', '/v1/tasks', fields)).task;
+  }
+
+  updateCompanyTask(id: string, patch: Partial<CompanyTaskFields>): Promise<CompanyTaskChange> {
+    return this.send('PATCH', `/v1/tasks/${encodeURIComponent(id)}`, patch);
+  }
+
+  async deleteCompanyTask(id: string): Promise<void> {
+    await this.send('DELETE', `/v1/tasks/${encodeURIComponent(id)}`);
+  }
+
+  async restoreCompanyTask(id: string): Promise<CompanyTask> {
+    const raw = await this.send<{ task: CompanyTask }>('POST', `/v1/tasks/${encodeURIComponent(id)}/restore`);
+    return raw.task;
+  }
+
+  async getCompanyTaskUpdates(id: string): Promise<CompanyTaskUpdate[]> {
+    const raw = await this.send<{ updates: CompanyTaskUpdate[] }>('GET', `/v1/tasks/${encodeURIComponent(id)}/updates`);
+    return raw.updates;
+  }
+
+  async addCompanyTaskUpdate(id: string, body: string): Promise<CompanyTask> {
+    const raw = await this.send<{ task: CompanyTask }>('POST', `/v1/tasks/${encodeURIComponent(id)}/updates`, { body });
+    return raw.task;
+  }
+
+  recordTestResult(id: string, passed: boolean, note: string): Promise<CompanyTaskChange> {
+    return this.send('POST', `/v1/tasks/${encodeURIComponent(id)}/test-result`, { passed, note });
+  }
+
+  addCompliancePresets(payload: CompanyTaskPresetsPayload): Promise<{ added: number; skipped: number }> {
+    return this.send('POST', '/v1/tasks/presets', payload);
+  }
+
+  async createCompany(name: string): Promise<void> {
+    await this.send<{ company: Company }>('POST', '/v1/companies', { name });
+  }
+
+  async deleteCompany(id: string): Promise<void> {
+    await this.send('DELETE', `/v1/companies/${encodeURIComponent(id)}`);
+  }
+
+  async createTaskPerson(name: string): Promise<void> {
+    await this.send('POST', '/v1/people', { name });
+  }
+
+  async deleteTaskPerson(name: string): Promise<void> {
+    await this.send('DELETE', `/v1/people/${encodeURIComponent(name)}`);
+  }
+
+  exportCompanyTasks(): Promise<CompanyTaskBackup> {
+    return this.send('GET', '/v1/tasks/export');
+  }
+
+  async importCompanyTasks(backup: Partial<CompanyTaskBackup>): Promise<void> {
+    await this.send('POST', '/v1/tasks/import', backup);
+  }
+
+  getMe(): Promise<Me> {
+    return this.send('GET', '/v1/me');
+  }
+
+  async signOut(): Promise<void> {
+    await this.send('POST', '/v1/me/sign-out');
+  }
+
+  async acceptInvite(code: string): Promise<string> {
+    return (await this.send<{ token: string }>('POST', '/v1/invites/accept', { code })).token;
+  }
+
+  async getTeam(): Promise<TeamMember[]> {
+    return (await this.send<{ members: TeamMember[] }>('GET', '/v1/team')).members;
+  }
+
+  setTeamAccess(person: string, view: TeamAccess): Promise<TeamAccessResult> {
+    return this.send('POST', '/v1/team', { person, view });
+  }
+
+  async createSignInLink(person: string): Promise<SignInInvite> {
+    return (await this.send<{ invite: SignInInvite }>('POST', '/v1/team/link', { person })).invite;
   }
 
   subscribeInboxStream(options: StreamSubscriptionOptions): {

@@ -3,12 +3,14 @@ import type { ReactNode } from 'react';
 import {
   Activity,
   BookOpen,
+  Building2,
   Factory,
   FolderKanban,
   GitFork,
   Inbox,
   Kanban,
   Layers,
+  LogOut,
   Moon,
   Radio,
   Search,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react';
 import { CockpitHero } from './components/CockpitHero';
 import { StagingBanner } from './components/StagingBanner';
+import { Toast, useToast } from './components/Toast';
 import {
   buildDecisionPayload,
   getVisibleInboxCards,
@@ -31,6 +34,15 @@ const loadCommandPalette = () =>
     .then((m) => ({ default: m.CommandPalette }))
     .catch((err) => {
       commandPalettePromise = null;
+      throw err;
+    }));
+
+let companyTasksPromise: Promise<{ default: typeof import('./components/CompanyTasksView').CompanyTasksView }> | null = null;
+const loadCompanyTasksView = () =>
+  (companyTasksPromise ??= import('./components/CompanyTasksView')
+    .then((m) => ({ default: m.CompanyTasksView }))
+    .catch((err) => {
+      companyTasksPromise = null;
       throw err;
     }));
 
@@ -116,6 +128,7 @@ const loadWorkspaceToolsView = () =>
     }));
 
 const CommandPalette = lazy(loadCommandPalette);
+const CompanyTasksView = lazy(loadCompanyTasksView);
 const DeliveryBoard = lazy(loadDeliveryBoard);
 const FleetAndSchedules = lazy(loadFleetAndSchedules);
 const QuickCaptureModal = lazy(loadQuickCaptureModal);
@@ -127,6 +140,7 @@ const GraphAndTimelineView = lazy(loadGraphAndTimelineView);
 const WorkspaceToolsView = lazy(loadWorkspaceToolsView);
 
 const TAB_PRELOADERS: Partial<Record<SurfaceTab, () => Promise<unknown>>> = {
+  tasks: loadCompanyTasksView,
   ops: loadOpsAndFactoryView,
   factory: loadOpsAndFactoryView,
   ship: loadShipMatrixView,
@@ -244,7 +258,11 @@ import {
   DEMO_TEMPLATES,
   DEMO_WORK_LOGS,
 } from './lib/demoData';
+import { isOverdue, localToday } from './lib/companyTasks';
 import { sanitizeApiBaseUrl } from './lib/security';
+import { safeStorageGet, safeStorageSet, THEME_STORAGE_KEY } from './lib/storage';
+import { teamApiUrl } from './lib/team';
+import { useCompanyTasks } from './lib/useCompanyTasks';
 import {
   defaultApiUrl,
   isSnxwboxStaging,
@@ -304,28 +322,6 @@ const DEMO_SANDBOX_TIERS: Record<
 
 const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
 const TOKEN_SESSION_KEY = 'snxwboard.session.token.v1';
-const THEME_STORAGE_KEY = 'snxwboard.theme.v1';
-
-function getStorage(kind: 'local' | 'session'): Storage {
-  return kind === 'local' ? localStorage : sessionStorage;
-}
-
-function safeStorageGet(kind: 'local' | 'session', key: string): string | null {
-  try {
-    return getStorage(kind).getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function safeStorageSet(kind: 'local' | 'session', key: string, value: string | null): void {
-  try {
-    const storage = getStorage(kind);
-    if (value === null) storage.removeItem(key);
-    else storage.setItem(key, value);
-  } catch {
-  }
-}
 
 function loadInitialConfig(): ConnectionConfig {
   const raw = safeStorageGet('local', CONFIG_STORAGE_KEY);
@@ -392,6 +388,7 @@ export interface AppProps {
   initialConfig?: ConnectionConfig;
   initialToken?: string;
   initialTab?: SurfaceTab;
+  onSignOut?: () => Promise<string | null>;
 }
 
 function upsertById<T extends { id: string }>(prev: T[], item: T, prepend = false): T[] {
@@ -443,7 +440,7 @@ const DEMO_DECISION_OUTCOME = {
 } as const;
 
 export function App(props: AppProps) {
-  const { initialConfig, initialToken, initialTab } = props;
+  const { initialConfig, initialToken, initialTab, onSignOut } = props;
   const [config, setConfig] = useState<ConnectionConfig>(() => initialConfig ?? loadInitialConfig());
   const [sessionToken, setSessionToken] = useState<string>(() => initialToken ?? loadSessionToken());
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
@@ -503,7 +500,7 @@ export function App(props: AppProps) {
   const [heroDismissed, setHeroDismissed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const { toast, showToast, hideToast } = useToast();
   const [streamStatus, setStreamStatus] = useState<AppStreamStatus>(() => {
     if (initialIsDemo) return 'demo';
     if (config.authMode === 'bearer' && !sessionToken.trim()) return 'auth_required';
@@ -530,12 +527,18 @@ export function App(props: AppProps) {
     }
   }, [isDemo, config.apiUrl, sessionToken, config.authMode]);
 
-  const showToast = useCallback((text: string) => {
-    setToast(text);
-    setTimeout(() => {
-      setToast((curr) => (curr === text ? null : curr));
-    }, 3200);
-  }, []);
+  const companyTasks = useCompanyTasks({
+    client,
+    enabled: isDemo || config.authMode === 'cloudflare_access' || Boolean(sessionToken.trim()),
+    connected: streamStatus === 'connected',
+    ownerHandle: config.ownerHandle,
+    showToast,
+  });
+  const onCompanyTasksChange = companyTasks.onRemoteChange;
+  const overdueTasks = useMemo(() => {
+    const today = localToday();
+    return companyTasks.board.tasks.filter((task) => isOverdue(task, today)).length;
+  }, [companyTasks.board]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -709,6 +712,8 @@ export function App(props: AppProps) {
           } else if (evt.event === 'note') {
             const incoming = mapEdgeNote(unwrapEnvelope<RawNoteInput>(JSON.parse(evt.data), 'note'));
             setNotes((prev) => upsertById(prev, incoming, true));
+          } else if (evt.event === 'company_tasks') {
+            onCompanyTasksChange();
           } else if (evt.event === 'ops') {
             void client.getOpsEvents({ limit: 80 }).then((next) => {
               if (!cancelled) setOpsEvents(next);
@@ -734,7 +739,7 @@ export function App(props: AppProps) {
       cancelled = true;
       sub.close();
     };
-  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast]);
+  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast, onCompanyTasksChange]);
 
   const needsYouCards = useMemo(
     () => cards.filter(isCardAwaitingDecision),
@@ -1612,6 +1617,7 @@ export function App(props: AppProps) {
 
   const tabs: { id: SurfaceTab; label: string; shortLabel?: string; count?: number; icon: typeof Inbox }[] = [
     { id: 'inbox', label: 'Review Inbox', shortLabel: 'Inbox', count: needsYouCards.length, icon: Inbox },
+    { id: 'tasks', label: 'Tasks', count: overdueTasks || undefined, icon: Building2 },
     { id: 'ops', label: 'Ops', count: opsEvents.length, icon: Activity },
     { id: 'factory', label: 'Factory', icon: Factory },
     { id: 'ship', label: 'Ship', count: shipStatus?.counts?.error || undefined, icon: Ship },
@@ -1624,7 +1630,7 @@ export function App(props: AppProps) {
   ];
 
   const mobileTabs = tabs.filter((t) =>
-    ['inbox', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
+    ['inbox', 'tasks', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
   );
 
   return (
@@ -1704,6 +1710,16 @@ export function App(props: AppProps) {
             >
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={() => void onSignOut().then((problem) => problem && showToast(problem))}
+                aria-label="Sign out"
+                className="surface-muted text-ink-secondary inline-flex h-8 w-8 items-center justify-center rounded-xl border transition hover:opacity-90"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -1734,8 +1750,8 @@ export function App(props: AppProps) {
                   {tab.count !== undefined && (
                     <span
                       className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-                        (tab.id === 'inbox' || tab.id === 'ship') && tab.count > 0
-                          ? tab.id === 'ship'
+                        (tab.id === 'inbox' || tab.id === 'ship' || tab.id === 'tasks') && tab.count > 0
+                          ? tab.id !== 'inbox'
                             ? 'signal-failed border font-semibold'
                             : 'signal-needs-you border font-semibold'
                           : isActive
@@ -1814,6 +1830,20 @@ export function App(props: AppProps) {
             streamStatus={streamStatus}
             wipCap={wipCap}
           />
+        )}
+
+        {activeTab === 'tasks' && (
+          <ChunkLoadErrorBoundary label="Company Tasks">
+            <Suspense fallback={<TabSkeleton label="Loading Company Tasks…" />}>
+              <CompanyTasksView
+                state={companyTasks}
+                showToast={showToast}
+                teamApi={client}
+                linkOrigin={config.apiUrl === teamApiUrl() ? window.location.origin : null}
+                isDemo={isDemo}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
 
         {activeTab === 'ops' && (
@@ -1962,7 +1992,7 @@ export function App(props: AppProps) {
 
       <nav
         aria-label="Mobile Navigation"
-        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t backdrop-blur-md md:hidden"
+        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t backdrop-blur-md md:hidden"
       >
         {mobileTabs.map((tab) => {
           const Icon = tab.icon;
@@ -1993,14 +2023,7 @@ export function App(props: AppProps) {
         })}
       </nav>
 
-      {toast && (
-        <div
-          role="status"
-          className="btn-secondary fixed right-4 bottom-20 z-40 rounded-xl px-4 py-2.5 text-xs font-medium shadow-lg md:bottom-6"
-        >
-          {toast}
-        </div>
-      )}
+      <Toast toast={toast} onHide={hideToast} />
 
       {paletteOpen && (
         <ChunkLoadErrorBoundary label="Command Palette">
