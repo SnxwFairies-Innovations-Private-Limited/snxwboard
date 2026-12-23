@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { LogOut, Moon, Sun } from 'lucide-react';
 import { App } from '../App';
 import { ApiError, getApiErrorMessage, SnxwBoardClient } from '../lib/api';
@@ -17,7 +17,7 @@ const TEAM_TOKEN_KEY = 'snxwboard.team.token.v1';
 export function TeamApp() {
   const [token, setToken] = useState(() => safeStorageGet('local', TEAM_TOKEN_KEY));
   const [invite, setInvite] = useState(() => readInviteCode(window.location.hash));
-  const [inviteFor, setInviteFor] = useState<string | null>(null);
+  const [inviteCheck, setInviteCheck] = useState<{ person: string | null; used?: boolean } | null>(null);
   const [me, setMe] = useState<Me | null>(null);
   const [message, setMessage] = useState('');
   const [offline, setOffline] = useState(false);
@@ -38,7 +38,7 @@ export function TeamApp() {
   const clearInvite = useCallback(() => {
     window.history.replaceState(null, '', window.location.pathname);
     setInvite(null);
-    setInviteFor(null);
+    setInviteCheck(null);
     setMessage('');
   }, []);
 
@@ -50,7 +50,9 @@ export function TeamApp() {
       setMe((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
-        forget('You are signed out. Ask your admin for a new sign-in link.');
+        forget(
+          readInviteCode(window.location.hash) ? '' : 'You are signed out. Ask your admin for a new sign-in link.',
+        );
       } else {
         setOffline(true);
       }
@@ -67,23 +69,20 @@ export function TeamApp() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  useEffect(() => {
+  const checkInvite = useCallback(async () => {
     if (!me || !invite) return;
-    let stale = false;
-    client.checkInvite(invite).then(
-      (person) => {
-        if (stale) return;
-        if (person === me.person) clearInvite();
-        else setInviteFor(person);
-      },
-      () => {
-        if (!stale) clearInvite();
-      },
-    );
-    return () => {
-      stale = true;
-    };
+    setInviteCheck(null);
+    const replaced = () => readInviteCode(window.location.hash) !== invite;
+    try {
+      const person = await client.checkInvite(invite);
+      if (replaced()) return;
+      if (person === me.person) clearInvite();
+      else setInviteCheck({ person });
+    } catch (error) {
+      if (!replaced()) setInviteCheck({ person: null, used: error instanceof ApiError && error.status === 404 });
+    }
   }, [client, invite, me, clearInvite]);
+  useEffect(() => void checkInvite(), [checkInvite]);
 
   const accept = async () => {
     if (!invite) return;
@@ -115,7 +114,7 @@ export function TeamApp() {
     return null;
   }, [client, forget]);
 
-  if (me && token && !(invite && inviteFor)) {
+  if (me && token && !invite) {
     if (me.board_view === 'full') {
       return (
         <App
@@ -135,30 +134,41 @@ export function TeamApp() {
       {isSnxwboxStaging() && <StagingBanner />}
       <main className="mx-auto flex min-h-[80vh] max-w-md flex-col items-center justify-center gap-5 px-6 text-center">
         <span className="brand-mark inline-flex h-14 w-14 items-center justify-center rounded-2xl font-mono text-2xl font-bold">S</span>
-        {me && inviteFor ? (
+        {me && invite && inviteCheck ? (
           <>
-            <h1 className="text-2xl font-semibold">This link is for {inviteFor}</h1>
-            <p className="text-ink-secondary text-lg">This device is signed in as {me.person ?? me.handle}.</p>
+            <h1 className="text-2xl font-semibold">
+              {inviteCheck.person
+                ? `This link is for ${inviteCheck.person}`
+                : inviteCheck.used
+                  ? 'This link was already used or has expired'
+                  : 'This link could not be checked'}
+            </h1>
+            <p className="text-ink-secondary text-lg">
+              This device is signed in as {me.person ?? me.handle}.
+              {!inviteCheck.person && !inviteCheck.used && ' Check your internet connection.'}
+            </p>
             {message && (
               <p role="alert" className="signal-needs-you w-full rounded-xl border px-4 py-3 text-base">
                 {message}
               </p>
             )}
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void accept()}
-              className="btn-cruising w-full rounded-xl px-6 py-3.5 text-lg font-semibold disabled:opacity-60"
-            >
-              {busy ? 'Opening…' : `Sign in as ${inviteFor}`}
-            </button>
+            {!inviteCheck.used && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void (inviteCheck.person ? accept() : checkInvite())}
+                className="btn-cruising w-full rounded-xl px-6 py-3.5 text-lg font-semibold disabled:opacity-60"
+              >
+                {busy ? 'Opening…' : inviteCheck.person ? `Sign in as ${inviteCheck.person}` : 'Try again'}
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
               onClick={clearInvite}
               className="surface-muted text-ink-secondary w-full rounded-xl border px-6 py-3.5 text-lg font-semibold"
             >
-              Stay as {me.person ?? me.handle}
+              Continue as {me.person ?? me.handle}
             </button>
           </>
         ) : token ? (
@@ -222,15 +232,13 @@ function TeamBoard({ me, client, onSessionCheck, onSignOut }: TeamBoardProps) {
     showToast,
   });
   const { onRemoteChange } = state;
-  const wasConnected = useRef(false);
 
   useEffect(() => {
     const stream = client.subscribeInboxStream({
       handle: me.handle,
       onStatusChange: (next) => {
         setStatus(next);
-        if (next === 'auth_error' || (next === 'connected' && wasConnected.current)) void onSessionCheck();
-        if (next === 'connected') wasConnected.current = true;
+        if (next === 'auth_error' || next === 'connected') void onSessionCheck();
       },
       onEvent: (event) => {
         if (event.event === 'company_tasks') onRemoteChange();

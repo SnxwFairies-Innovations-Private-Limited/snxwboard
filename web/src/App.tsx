@@ -660,14 +660,12 @@ export function App(props: AppProps) {
         }
       });
 
-    let wasConnected = false;
     const sub = client.subscribeInboxStream({
       handle: config.ownerHandle || '@owner',
       onStatusChange: (status) => {
         if (cancelled) return;
         setStreamStatus(status);
-        if (status === 'auth_error' || (status === 'connected' && wasConnected)) void onSessionCheck?.();
-        if (status === 'connected') wasConnected = true;
+        if (status === 'auth_error' || status === 'connected') void onSessionCheck?.();
       },
       onError: (err) => {
         if (
@@ -744,7 +742,7 @@ export function App(props: AppProps) {
       cancelled = true;
       sub.close();
     };
-  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast, onCompanyTasksChange]);
+  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast, onCompanyTasksChange, onSessionCheck]);
 
   const needsYouCards = useMemo(
     () => cards.filter(isCardAwaitingDecision),
@@ -1843,7 +1841,7 @@ export function App(props: AppProps) {
               <CompanyTasksView
                 state={companyTasks}
                 showToast={showToast}
-                teamApi={client}
+                teamApi={onSignOut ? null : client}
                 linkOrigin={config.apiUrl === teamApiUrl() ? window.location.origin : null}
                 isDemo={isDemo}
               />

@@ -115,7 +115,7 @@ function WorkCard({ task, today, companies, actions }: WorkCardProps) {
   const send = async () => {
     const text = note.trim();
     if (!text) return;
-    const ok = await run(() => (isTest ? actions.recordTest(task, false, text) : actions.reportStuck(task, text)));
+    const ok = await run(() => (isTest ? actions.recordTest(task, false, text) : actions.reportStuck(task, text, proofPatch)));
     if (ok) {
       setAsking(false);
       setNote('');

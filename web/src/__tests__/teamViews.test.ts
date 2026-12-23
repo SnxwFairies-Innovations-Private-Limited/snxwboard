@@ -99,6 +99,7 @@ describe('Company Tasks tab', () => {
 describe('team page', () => {
   const requests: string[] = [];
   let accepted = 200;
+  let checked = 200;
   let meStatus = 200;
   let stage = 'todo';
   let boardView = 'mine';
@@ -107,6 +108,7 @@ describe('team page', () => {
   beforeEach(() => {
     requests.length = 0;
     accepted = 200;
+    checked = 200;
     meStatus = 200;
     stage = 'todo';
     boardView = 'mine';
@@ -120,7 +122,9 @@ describe('team page', () => {
         return accepted === 200 ? json({ token: 'snxs_new' }) : json({ error: { code: 'invite_used', message: 'Already used.' } }, accepted);
       }
       if (path === '/v1/me') return json({ handle: '@asha', role: 'builder', board_view: boardView, person: 'Asha' }, meStatus);
-      if (path === '/v1/invites/check') return json({ person: invitedPerson });
+      if (path === '/v1/invites/check') {
+        return checked === 200 ? json({ person: invitedPerson }) : json({ error: { code: 'x', message: 'x' } }, checked);
+      }
       if (path === '/v1/inbox/stream') return new Response(new ReadableStream({ start() {} }));
       if (path === '/v1/tasks/t1/test-result') {
         stage = 'blocked';
@@ -158,7 +162,7 @@ describe('team page', () => {
     invitedPerson = 'Bharat';
     await open('/team#invite=bharat');
     expect(page()).toContain('This link is for Bharat');
-    await click(button('Stay as Asha'));
+    await click(button('Continue as Asha'));
     expect(page()).toContain('Hello Asha');
     expect(localStorage.getItem(TOKEN_KEY)).toBe('snxs_asha');
 
@@ -170,6 +174,29 @@ describe('team page', () => {
     await click(button('Sign in as Bharat'));
     expect(localStorage.getItem(TOKEN_KEY)).toBe('snxs_new');
     expect(requests).toContain('POST /v1/me/sign-out');
+  });
+
+  it('never opens the board silently when a link cannot be used', async () => {
+    localStorage.setItem(TOKEN_KEY, 'snxs_asha');
+    checked = 503;
+    await open('/team#invite=bharat');
+    expect(page()).toContain('This link could not be checked');
+    expect(page()).not.toContain('Hello Asha');
+    checked = 404;
+    await click(button('Try again'));
+    expect(page()).toContain('already used or has expired');
+    await click(button('Continue as Asha'));
+    expect(page()).toContain('Hello Asha');
+  });
+
+  it('accepts a new link when the old session has ended', async () => {
+    localStorage.setItem(TOKEN_KEY, 'snxs_old');
+    meStatus = 401;
+    await open('/team#invite=abc');
+    expect(page()).not.toContain('Ask your admin');
+    meStatus = 200;
+    await click(button('Open my board'));
+    expect(page()).toContain('Hello Asha');
   });
 
   it('leaves the full board when access is reduced', async () => {
