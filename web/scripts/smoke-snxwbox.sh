@@ -44,6 +44,8 @@ check() {
   signed_in "$WEB_URL/" || return 1
   grep -qF '<title>[STAGING] ' "$work/body" || fail "title is not marked" || return 1
   grep -qF '<meta name="robots" content="noindex, nofollow, noarchive"' "$work/body" || fail "robots meta tag is missing" || return 1
+  signed_in "$WEB_URL/v1/projects" || return 1
+  jq -e '.projects | length > 0' "$work/body" >/dev/null || fail "staging has no projects" || return 1
   for url in "$WEB_URL" "$API_URL"; do
     signed_in "$url/robots.txt" || return 1
     grep -qxF 'Disallow: /' "$work/body" || fail "$url/robots.txt allows crawlers" || return 1

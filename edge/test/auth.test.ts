@@ -160,6 +160,33 @@ describe("auth", () => {
     expect(response.status).toBe(403);
   });
 
+  it("fetches Access keys with a redirect mode Workers supports and refuses a redirected reply", async () => {
+    const { env, db } = createTestContext();
+    await seedIdentity(db, "@owner", "owner", undefined, "owner@example.com");
+    const key = await generateRsaKeyPair("kid-redirect");
+    const configured = { ...env, CF_ACCESS_TEAM_DOMAIN: "team.example.com", CF_ACCESS_AUD: "aud" } as Env;
+    const jwt = await signJwt(
+      { alg: "RS256", kid: "kid-redirect" },
+      {
+        iss: "https://team.example.com",
+        aud: "aud",
+        exp: Math.floor(Date.now() / 1000) + 300,
+        email: "owner@example.com",
+      },
+      key.privateKey,
+    );
+    let status = 302;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.redirect !== "manual") throw new TypeError("Invalid redirect value");
+      return new Response(JSON.stringify({ keys: [key.publicJwk] }), { status });
+    }) as typeof fetch;
+    const request = () => call(app, configured, "/v1/cards", { headers: { "cf-access-jwt-assertion": jwt } });
+
+    expect((await request()).status).toBe(401);
+    status = 200;
+    expect((await request()).status).toBe(200);
+  });
+
   it("signs verified staging visitors in as the synthetic owner, and only in staging", async () => {
     const { env, db } = createTestContext();
     await seedIdentity(db, "@snxwbox-owner", "owner");

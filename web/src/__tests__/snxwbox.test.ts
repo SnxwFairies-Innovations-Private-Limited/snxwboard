@@ -120,6 +120,17 @@ describe('staging web Worker', () => {
     expect(page.headers.get('x-content-type-options')).toBe('nosniff');
   });
 
+  it('stops the CDN from adding scripts to HTML and leaves other files cacheable', async () => {
+    const serve = (type: string) =>
+      env.ASSETS.fetch.mockResolvedValueOnce(
+        new Response('x', { headers: { 'Content-Type': type, 'Cache-Control': 'public' } }),
+      );
+    serve('text/html; charset=utf-8');
+    expect((await get('/')).headers.get('cache-control')).toBe('no-store, no-transform');
+    serve('text/javascript');
+    expect((await get('/assets/a.js')).headers.get('cache-control')).toBe('public');
+  });
+
   it('sends only API reads and writes to the staging edge Worker', async () => {
     expect(await (await get('/v1/cards')).text()).toBe('api');
     expect(await (await get('/health')).text()).toBe('api');
