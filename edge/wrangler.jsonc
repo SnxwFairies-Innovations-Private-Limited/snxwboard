@@ -39,5 +39,48 @@
   },
   "observability": {
     "enabled": true
+  },
+  "env": {
+    "snxwbox": {
+      "name": "snxwboard-edge-snxwbox",
+      "workers_dev": false,
+      "routes": [
+        { "pattern": "snxwbox-api.snxwboard.app", "custom_domain": true }
+      ],
+      "define": {
+        "import.meta.url": "\"file:///worker.js\""
+      },
+      "vars": {
+        "SNXWBOX_ENV": "staging",
+        "APP_ENV": "staging",
+        "SANDBOX_MODE": "true",
+        "SANDBOX_CALLBACK_URL": "https://snxwbox-api.snxwboard.app/v1/sandbox/callback",
+        "CORS_ALLOWED_ORIGINS": "https://snxwbox.snxwboard.app",
+        "CF_ACCESS_TEAM_DOMAIN": "snxwfairies.cloudflareaccess.com",
+        "CF_ACCESS_AUD": "e11e697af97ba4a2daf84c737eced1861584eeee8d241e623c76ef29de3fb780"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "snxwboard-snxwbox",
+          "database_id": "d75d5d1a-2c28-470b-9c40-09e22af8e3a1",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [
+        { "binding": "SNXWBOX_BUCKET", "bucket_name": "snxwbox-staging" }
+      ],
+      "durable_objects": {
+        "bindings": [
+          { "name": "WORKSPACE_HUB", "class_name": "WorkspaceHub" }
+        ]
+      },
+      "triggers": {
+        "crons": []
+      },
+      "observability": {
+        "enabled": true
+      }
+    }
   }
 }

@@ -78,6 +78,13 @@ import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
 import { corsMiddleware } from "./cors";
 import { rateLimit } from "./ratelimit";
+import {
+  SNXWBOX_HEADERS,
+  SNXWBOX_RESET_PATH,
+  handleSnxwboxReset,
+  isSnxwboxStaging,
+  snxwboxIsolationError,
+} from "./snxwbox";
 
 export { WorkspaceHub };
 
@@ -142,9 +149,23 @@ app.use("*", async (c, next) => {
   c.header("x-content-type-options", "nosniff");
   c.header("referrer-policy", "no-referrer");
   if (!c.res.headers.has("cache-control")) c.header("cache-control", "no-store");
+  if (isSnxwboxStaging(c.env)) {
+    for (const [name, value] of Object.entries(SNXWBOX_HEADERS)) c.header(name, value);
+  }
 });
 
 app.use("*", corsMiddleware);
+
+app.use("*", async (c, next) => {
+  if (isSnxwboxStaging(c.env) && c.req.path !== "/health" && c.req.path !== "/robots.txt") {
+    const isolationError = snxwboxIsolationError(c.env);
+    if (isolationError) {
+      console.error("snxwbox isolation check failed", isolationError);
+      return jsonError(c, 503, "snxwbox_misconfigured", "Staging is not isolated from production");
+    }
+  }
+  return next();
+});
 
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
@@ -159,6 +180,10 @@ app.use("/v1/*", rateLimit);
 app.use("/mcp/*", requireAuth, rateLimit);
 
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
+app.get("/robots.txt", (c) =>
+  isSnxwboxStaging(c.env) ? c.text("User-agent: *\nDisallow: /\n") : c.notFound(),
+);
+app.post(SNXWBOX_RESET_PATH, handleSnxwboxReset);
 
 app.post("/v1/ops/events", handleOpsEvent);
 app.get("/v1/ops/events", handleListOpsEvents);

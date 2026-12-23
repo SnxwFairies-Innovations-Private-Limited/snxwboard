@@ -160,6 +160,43 @@ describe("auth", () => {
     expect(response.status).toBe(403);
   });
 
+  it("signs verified staging visitors in as the synthetic owner, and only in staging", async () => {
+    const { env, db } = createTestContext();
+    await seedIdentity(db, "@snxwbox-owner", "owner");
+    await seedIdentity(db, "@member", "observer", undefined, "member@example.com");
+    const key = await generateRsaKeyPair("kid-staging");
+    const other = await generateRsaKeyPair("kid-staging");
+    globalThis.fetch = (async () => Response.json({ keys: [key.publicJwk] })) as unknown as typeof fetch;
+    const production = { ...env, CF_ACCESS_TEAM_DOMAIN: "team.example.com", CF_ACCESS_AUD: "aud" } as Env;
+    const staging = {
+      ...production,
+      SNXWBOX_ENV: "staging",
+      APP_ENV: "staging",
+      SANDBOX_MODE: "true",
+      SNXWBOX_BUCKET: {},
+      SANDBOX_CALLBACK_URL: "https://snxwbox-api.example.com/callback",
+      CORS_ALLOWED_ORIGINS: "https://snxwbox.example.com",
+    } as Env;
+    const claims = { iss: "https://team.example.com", aud: ["aud"], exp: Math.floor(Date.now() / 1000) + 300 };
+    const request = async (target: Env, extra: Record<string, unknown>, signer = key) => {
+      const jwt = await signJwt({ alg: "RS256", kid: "kid-staging" }, { ...claims, ...extra }, signer.privateKey);
+      return call(app, target, "/v1/inbox/stream?handle=@someone", {
+        headers: { "cf-access-jwt-assertion": jwt },
+      });
+    };
+
+    for (const visitor of [{ common_name: "probe.access" }, { email: "visitor@example.com" }]) {
+      const allowed = await request(staging, visitor);
+      expect(allowed.status).toBe(200);
+      await allowed.body?.cancel();
+      expect((await request(production, visitor)).status).toBe(401);
+      expect((await request(staging, visitor, other)).status).toBe(401);
+      expect((await request(staging, { ...visitor, aud: ["other"] })).status).toBe(401);
+    }
+    expect((await request(staging, { email: "member@example.com" })).status).toBe(403);
+    expect((await call(app, staging, "/v1/cards")).status).toBe(401);
+  });
+
   it("verifies Cloudflare Access JWT signature, iss, aud, exp, nbf and fails closed on misconfiguration or malformed claims", async () => {
     const { env, db } = createTestContext();
     await seedIdentity(db, "@owner", "owner", undefined, "owner@example.com");

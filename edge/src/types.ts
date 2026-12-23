@@ -1,4 +1,4 @@
-import type { D1Database, DurableObjectNamespace } from "@cloudflare/workers-types";
+import type { D1Database, DurableObjectNamespace, R2Bucket } from "@cloudflare/workers-types";
 
 export type Role = "owner" | "admin" | "builder" | "observer";
 
@@ -25,6 +25,11 @@ export interface Env {
   CORS_ALLOWED_ORIGINS?: string;
   MAX_NEEDS_YOU?: string;
   RATE_LIMIT_PER_MIN?: string;
+  SNXWBOX_ENV?: string;
+  APP_ENV?: string;
+  SANDBOX_MODE?: string;
+  SNXWBOX_RESET_TOKEN?: string;
+  SNXWBOX_BUCKET?: R2Bucket;
 }
 
 interface AppVars {

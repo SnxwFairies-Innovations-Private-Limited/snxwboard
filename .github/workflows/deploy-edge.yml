@@ -1,7 +1,5 @@
 name: deploy-edge
 
-# Merge to main ships the Cloudflare Worker (api/mcp.snxwboard.app) with no
-# human step: migrate D1, deploy, smoke-check /health, roll back on failure.
 # Opt-in until the deploy secrets are set: flip the repo variable
 # EDGE_DEPLOY_ENABLED to "true".
 
@@ -21,6 +19,7 @@ jobs:
   deploy:
     if: vars.EDGE_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
+    environment: Production
     timeout-minutes: 15
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

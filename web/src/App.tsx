@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { CockpitHero } from './components/CockpitHero';
+import { StagingBanner } from './components/StagingBanner';
 import {
   buildDecisionPayload,
   getVisibleInboxCards,
@@ -244,6 +245,14 @@ import {
   DEMO_WORK_LOGS,
 } from './lib/demoData';
 import { sanitizeApiBaseUrl } from './lib/security';
+import {
+  defaultApiUrl,
+  isSnxwboxStaging,
+  resolveApiTransportUrl,
+  SNXWBOX_API_URL,
+  SNXWBOX_OWNER_HANDLE,
+  withStagingTitle,
+} from './lib/snxwbox';
 import type {
   AppStreamStatus,
   Card,
@@ -344,6 +353,15 @@ function loadInitialConfig(): ConnectionConfig {
     return {
       ...DEFAULT_CONNECTION_CONFIG,
       apiUrl: safeEnvApi,
+      demoMode: false,
+    };
+  }
+  if (isSnxwboxStaging()) {
+    return {
+      ...DEFAULT_CONNECTION_CONFIG,
+      apiUrl: SNXWBOX_API_URL,
+      authMode: 'cloudflare_access',
+      ownerHandle: SNXWBOX_OWNER_HANDLE,
       demoMode: false,
     };
   }
@@ -493,12 +511,17 @@ export function App(props: AppProps) {
   });
 
   const isDemo = config.demoMode || !config.apiUrl.trim();
+  const isStaging = isSnxwboxStaging();
+
+  useEffect(() => {
+    if (isStaging) document.title = withStagingTitle(document.title);
+  }, [isStaging]);
 
   const client = useMemo(() => {
     if (isDemo) return null;
     try {
       return new SnxwBoardClient({
-        baseUrl: config.apiUrl,
+        baseUrl: resolveApiTransportUrl(config.apiUrl),
         token: sessionToken,
         authMode: config.authMode,
       });
@@ -1574,7 +1597,7 @@ export function App(props: AppProps) {
   const handleConnectEdgeFromHero = () => {
     const next: ConnectionConfig = {
       ...config,
-      apiUrl: config.apiUrl.trim() || 'https://api.snxwboard.app',
+      apiUrl: config.apiUrl.trim() || defaultApiUrl(),
       demoMode: false,
     };
     setConfig(next);
@@ -1609,6 +1632,7 @@ export function App(props: AppProps) {
       <div className="altitude-horizon w-full" aria-hidden="true" />
 
       <header className="surface-header sticky top-0 z-30 border-b backdrop-blur-md">
+        {isStaging && <StagingBanner />}
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-2.5">

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { isStreamDisconnected, SnxwBoardClient } from '../lib/api';
 import { sanitizeApiBaseUrl } from '../lib/security';
+import { defaultApiUrl, resolveApiTransportUrl } from '../lib/snxwbox';
 import { SafeText } from './SafeText';
 import type {
   AppStreamStatus,
@@ -144,7 +145,7 @@ export function StandardsAndSettings({
     setHealthMessage('Checking /health...');
     try {
       const client = new SnxwBoardClient({
-        baseUrl: cleaned,
+        baseUrl: resolveApiTransportUrl(cleaned),
         authMode: draftConfig.authMode,
       });
       const res = await client.checkHealth();
@@ -360,13 +361,13 @@ export function StandardsAndSettings({
                   onClick={() =>
                     setDraftConfig((prev) => ({
                       ...prev,
-                      apiUrl: 'https://api.snxwboard.app',
+                      apiUrl: defaultApiUrl(),
                       demoMode: false,
                     }))
                   }
                   className="signal-running rounded border px-2 py-0.5 font-mono text-[11px] font-medium transition hover:opacity-90"
                 >
-                  Use api.snxwboard.app
+                  Use {new URL(defaultApiUrl()).host}
                 </button>
               )}
             </div>

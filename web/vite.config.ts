@@ -2,6 +2,7 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { PRODUCTION_CSP_META } from './src/lib/security';
+import { SNXWBOX_ROBOTS, withStagingTitle } from './src/lib/snxwbox';
 
 function strictCspPlugin(): Plugin {
   return {
@@ -14,8 +15,20 @@ function strictCspPlugin(): Plugin {
   };
 }
 
+export function snxwboxHtmlPlugin(): Plugin {
+  return {
+    name: 'snxwboard-snxwbox-html',
+    transformIndexHtml(html) {
+      if (process.env.VITE_SNXWBOX_ENV !== 'staging') return html;
+      return html
+        .replace('</head>', `  <meta name="robots" content="${SNXWBOX_ROBOTS}" />\n  </head>`)
+        .replace(/<title>([^<]*)<\/title>/, (_, title: string) => `<title>${withStagingTitle(title)}</title>`);
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), strictCspPlugin()],
+  plugins: [react(), tailwindcss(), strictCspPlugin(), snxwboxHtmlPlugin()],
   server: {
     port: 5173,
     host: true,
