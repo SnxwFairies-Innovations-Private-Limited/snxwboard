@@ -18,7 +18,7 @@ const MAX_REDIRECTS = 2;
 const FETCH_TIMEOUT_MS = 8000;
 const MAX_URL_LENGTH = 2048;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const BLOCKED_SUFFIXES = ["localhost", "local", "internal", "home.arpa"];
+const BLOCKED_SUFFIXES = ["localhost", "local", "internal", "arpa", "test", "invalid"];
 
 export class ClipError extends Error {
   constructor(
@@ -75,7 +75,7 @@ export function isSafePublicHttpsUrl(raw: string): URL | null {
   return url;
 }
 
-function truncateUtf8(value: string, maxBytes: number): string {
+export function truncateUtf8(value: string, maxBytes: number): string {
   const bytes = new TextEncoder().encode(value);
   if (bytes.byteLength <= maxBytes) return value;
   let end = maxBytes;

@@ -18,6 +18,7 @@ interface EdgeEnvLike {
   GITHUB_WEBHOOK_SECRET?: string;
   SANDBOX_DISPATCH_URL?: string;
   SANDBOX_DISPATCH_SECRET?: string;
+  SANDBOX_CALLBACK_URL?: string;
 }
 
 interface EdgeAppModule {
@@ -488,6 +489,7 @@ describe('web <-> edge in-process contract', () => {
 
       env.SANDBOX_DISPATCH_URL = 'https://sandbox.example.com';
       env.SANDBOX_DISPATCH_SECRET = 'test-sandbox-secret-contract';
+      env.SANDBOX_CALLBACK_URL = 'https://api.example.com/v1/sandbox/callback';
       const dispatched = await client.dispatchCard(card.id, {
         tier: 'heavy',
         agent: 'codex',

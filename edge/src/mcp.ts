@@ -198,7 +198,7 @@ const TOOLS: ToolDefinition[] = [
         card_id: { type: "string" },
         tier: { type: "string", enum: ["lite", "standard", "heavy"] },
         agent: { type: "string", enum: ["opencode", "claude", "codex", "custom"] },
-        repo: { type: "string" },
+        repo: { type: "string", description: "Public GitHub repository as owner/name" },
         branch: { type: "string" },
         prompt: { type: "string" },
         max_duration_sec: { type: "integer", minimum: 60, maximum: 1800 },

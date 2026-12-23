@@ -17,6 +17,7 @@ export interface Env {
   GITHUB_WEBHOOK_SECRET?: string;
   SANDBOX_DISPATCH_URL?: string;
   SANDBOX_DISPATCH_SECRET?: string;
+  SANDBOX_CALLBACK_URL?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
   WORKSPACE_ID?: string;

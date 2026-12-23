@@ -3,6 +3,7 @@ import { app } from "../src/index";
 import { signSandboxBody } from "../src/sandbox";
 import { call, createTestContext, restoreFetch, seedIdentity, stubFetch } from "./harness";
 
+const CALLBACK_URL = "https://api.example.com/v1/sandbox/callback";
 const SANDBOX_SECRET = "test-sandbox-dispatch-secret-0123456789";
 
 afterEach(() => {
@@ -38,6 +39,7 @@ describe("sandbox dispatch and callbacks", () => {
 
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
+    env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
 
     const blockerRes = await call(app, env, "/v1/cards", {
       method: "POST",
@@ -81,6 +83,7 @@ describe("sandbox dispatch and callbacks", () => {
     const { env, db } = createTestContext();
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
+    env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
     const owner = await seedIdentity(db, "@owner", "owner");
 
     const captured: Array<{ url: string; headers: Headers; body: string }> = [];
@@ -206,6 +209,7 @@ describe("sandbox dispatch and callbacks", () => {
     const { env, db } = createTestContext();
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
+    env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
     const owner = await seedIdentity(db, "@owner", "owner");
 
     stubFetch(vi.fn(async () => new Response(JSON.stringify({ ok: true, sandbox_id: "sbx_mcp" }), { status: 202 })));
@@ -250,5 +254,126 @@ describe("sandbox dispatch and callbacks", () => {
       },
     });
     expect(stopped.status).toBe(200);
+  });
+
+  it("rejects unsafe repos and branches and never takes a callback address from the caller", async () => {
+    const { env, db } = createTestContext();
+    env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
+    env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
+    env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const bodies: string[] = [];
+    stubFetch(vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return new Response("{}", { status: 202 });
+    }));
+    const cardRes = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Validate input", status: "ready" },
+    });
+    const { card } = (await cardRes.json()) as { card: { id: string } };
+    const dispatch = (body: Record<string, unknown>) =>
+      call(app, env, `/v1/cards/${card.id}/dispatch`, { method: "POST", token: owner.token, body });
+
+    for (const repo of [
+      "--upload-pack=x/y",
+      "http://example.com/a.git",
+      "https://169.254.169.254/a",
+      "https://git.example.com/octo/app",
+      "https://github.com.example.com/octo/app",
+      "octo/..",
+      "https://user:pass@example.com/a.git",
+      "just-a-name",
+      42,
+    ]) {
+      expect((await dispatch({ repo })).status).toBe(400);
+    }
+    for (const branch of ["--upload-pack=x", "-b", "a..b", "a b", 42]) {
+      expect((await dispatch({ repo: "octo/app", branch })).status).toBe(400);
+    }
+    expect(bodies).toHaveLength(0);
+
+    const ok = await dispatch({
+      repo: "octo/app",
+      branch: "feat/x-1",
+      callback_url: "http://169.254.169.254/",
+      callback_origin: "http://169.254.169.254",
+    });
+    expect(ok.status).toBe(201);
+    expect((JSON.parse(bodies[0]!) as { callback_url: string }).callback_url).toBe(CALLBACK_URL);
+  });
+
+  it("keeps the first terminal status when a callback lands during a stop", async () => {
+    const { env, db } = createTestContext();
+    env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
+    env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
+    env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
+    const owner = await seedIdentity(db, "@owner", "owner");
+    let runId = "";
+    stubFetch(vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/stop")) {
+        const body = JSON.stringify({ run_id: runId, status: "completed", exit_code: 0 });
+        const ts = String(Math.floor(Date.now() / 1000));
+        const sig = await signSandboxBody(SANDBOX_SECRET, ts, body);
+        const landed = await app.request(
+          "/v1/sandbox/callback",
+          { method: "POST", headers: { "x-sandbox-timestamp": ts, "x-sandbox-signature": `sha256=${sig}` }, body },
+          env,
+        );
+        expect(landed.status).toBe(200);
+      }
+      return new Response("{}", { status: 202 });
+    }));
+    const cardRes = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Race", status: "ready" },
+    });
+    const { card } = (await cardRes.json()) as { card: { id: string } };
+    const dispatched = await call(app, env, `/v1/cards/${card.id}/dispatch`, {
+      method: "POST",
+      token: owner.token,
+      body: {},
+    });
+    runId = ((await dispatched.json()) as { run: { id: string } }).run.id;
+
+    const stopped = await call(app, env, `/v1/runs/${runId}/stop`, { method: "POST", token: owner.token });
+    const result = (await stopped.json()) as { run: { status: string }; card: unknown };
+    expect(result.run.status).toBe("completed");
+    expect(result.card).toBeNull();
+    const count = (sql: string) => (db.db.prepare(sql).get() as { n: number }).n;
+    expect(count("SELECT COUNT(*) AS n FROM audit_events WHERE action = 'sandbox.stop'")).toBe(0);
+    expect(count("SELECT COUNT(*) AS n FROM cards WHERE status = 'review'")).toBe(1);
+  });
+
+  it("stops the container when the card changed while it was being dispatched", async () => {
+    const { env, db } = createTestContext();
+    env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
+    env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
+    env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const cardRes = await call(app, env, "/v1/cards", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Conflict", status: "ready" },
+    });
+    const { card } = (await cardRes.json()) as { card: { id: string } };
+    const urls: string[] = [];
+    stubFetch(vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      if (String(input).endsWith("/dispatch")) {
+        db.db.prepare("UPDATE cards SET version = version + 1 WHERE id = ?").run(card.id);
+      }
+      return new Response("{}", { status: 202 });
+    }));
+    const res = await call(app, env, `/v1/cards/${card.id}/dispatch`, {
+      method: "POST",
+      token: owner.token,
+      body: { repo: "https://github.com/octo/app.git" },
+    });
+    expect(res.status).toBe(409);
+    expect(urls).toHaveLength(2);
+    expect(urls[1]).toMatch(/\/runs\/run_[^/]+\/stop$/);
   });
 });

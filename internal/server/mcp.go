@@ -160,7 +160,7 @@ func (b *localMCPBackend) ListHandoffs(ctx context.Context, status, repo string,
 }
 
 func (b *localMCPBackend) PickupHandoff(ctx context.Context, req mcpboard.PickupHandoffRequest) (mcpboard.HandoffWithContext, error) {
-	h, err := b.srv.st.PickupHandoff(ctx, store.PickupHandoffInput{
+	h, err := b.srv.pickupHandoff(ctx, store.PickupHandoffInput{
 		ID:         req.ID,
 		Agent:      redactText(req.Agent),
 		Version:    req.Version,
@@ -176,7 +176,7 @@ func (b *localMCPBackend) PickupHandoff(ctx context.Context, req mcpboard.Pickup
 }
 
 func (b *localMCPBackend) CompleteHandoff(ctx context.Context, req mcpboard.CompleteHandoffRequest) (mcpboard.Handoff, error) {
-	h, err := b.srv.st.CompleteHandoff(ctx, store.CompleteHandoffInput{
+	h, err := b.srv.completeHandoff(ctx, store.CompleteHandoffInput{
 		ID:           req.ID,
 		Agent:        redactText(req.Agent),
 		Summary:      redactText(req.Summary),

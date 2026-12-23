@@ -51,5 +51,6 @@ jobs:
             fi
             sleep 5
           done
+          curl -sS --max-time 10 -o /dev/null -D - https://snxwboard.app/install.sh | grep -iE '^(HTTP|server|cf-ray|cf-mitigated|content-type)' || true
           echo "::error::snxwboard.app does not serve $asset and install.sh"
           exit 1
