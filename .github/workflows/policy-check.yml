@@ -23,7 +23,7 @@ jobs:
     # GitHub-hosted runner (the self-hosted ws2/laptop runners are retired); override per repo with vars.CI_RUNS_ON.
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["ubuntu-latest"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
