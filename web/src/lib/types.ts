@@ -29,6 +29,7 @@ export type AuthMode = 'bearer' | 'cloudflare_access';
 
 export type SurfaceTab =
   | 'inbox'
+  | 'enterprise'
   | 'tasks'
   | 'ops'
   | 'factory'
@@ -679,4 +680,250 @@ export interface AuditEvent {
   subject: string | null;
   detail: string | null;
   created_at: string;
+}
+
+export type EnterpriseUptimeStatus = 'up' | 'degraded' | 'down' | 'unknown';
+export type EnterpriseCiStatus = 'passing' | 'failing' | 'running' | 'unknown';
+export type EnterpriseWorkStatus = 'todo' | 'in_progress' | 'blocked' | 'review' | 'done' | 'cancelled';
+export type EnterpriseWorkPriority = 'urgent' | 'high' | 'normal' | 'low';
+export type EnterpriseE2eStatus = 'pass' | 'fail' | 'running' | 'skipped' | 'not_run';
+export type EnterpriseFactKind = 'fact' | 'owner_approval' | 'arch_rule' | 'open_question';
+export type EnterpriseFactStatus = 'active' | 'approved' | 'pending_owner' | 'superseded' | 'resolved';
+
+export interface EnterpriseCompany {
+  slug: string;
+  name: string;
+  domain: string | null;
+  repo: string | null;
+  health_url: string | null;
+  category: string;
+  entity_group: string;
+  owner: string | null;
+  status: 'active' | 'staging' | 'paused' | 'archived';
+  neon_project_id: string | null;
+  display_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnterpriseMasterRow {
+  slug: string;
+  name: string;
+  domain: string | null;
+  repo: string | null;
+  health_url: string | null;
+  category: string;
+  entity_group: string;
+  owner: string | null;
+  status: 'active' | 'staging' | 'paused' | 'archived';
+  neon_project_id: string | null;
+  display_order: number;
+  uptime_status: EnterpriseUptimeStatus;
+  http_status: number | null;
+  latency_ms: number | null;
+  neon_db_size_mb: number | null;
+  ci_status: EnterpriseCiStatus;
+  open_prs: number;
+  last_deploy_at: string | null;
+  last_deploy_sha: string | null;
+  active_alerts: number;
+  alert_summary: string;
+  health_checked_at: string | null;
+  total_work_items: number;
+  open_work_items: number;
+  blocked_work_items: number;
+  e2e_failing_items: number;
+  done_work_items: number;
+  latest_work_updated_at: string | null;
+  total_facts_decisions: number;
+  open_questions_count: number;
+  owner_approvals_count: number;
+  kpi_period: string | null;
+  active_tenants: number;
+  active_users: number;
+  mrr_inr: number;
+  revenue_inr: number;
+  db_cost_savings_inr: number;
+  infra_cost_inr: number;
+  kpi_updated_at: string | null;
+}
+
+export interface EnterpriseOverviewTotals {
+  total_companies: number;
+  healthy_count: number;
+  degraded_count: number;
+  down_count: number;
+  unknown_count: number;
+  ci_passing_count: number;
+  ci_failing_count: number;
+  total_open_prs: number;
+  total_active_alerts: number;
+  total_open_work: number;
+  total_blocked_work: number;
+  total_e2e_failing: number;
+  total_open_questions: number;
+  total_active_tenants: number;
+  total_active_users: number;
+  total_mrr_inr: number;
+  total_revenue_inr: number;
+  total_db_cost_savings_inr: number;
+  total_neon_db_size_mb: number;
+}
+
+export interface EnterpriseOverviewResponse {
+  generated_at: string;
+  totals: EnterpriseOverviewTotals;
+  companies: EnterpriseMasterRow[];
+}
+
+export interface EnterpriseHealthSnapshot {
+  id: string;
+  company_slug: string;
+  uptime_status: EnterpriseUptimeStatus;
+  http_status: number | null;
+  latency_ms: number | null;
+  neon_db_size_mb: number | null;
+  ci_status: EnterpriseCiStatus;
+  open_prs: number;
+  last_deploy_at: string | null;
+  last_deploy_sha: string | null;
+  active_alerts: number;
+  alert_summary: string;
+  source: string;
+  checked_at: string;
+  recorded_by: string | null;
+  created_at: string;
+}
+
+export interface EnterpriseWorkItem {
+  id: string;
+  company_slug: string;
+  external_key: string | null;
+  title: string;
+  agent_or_owner: string | null;
+  status: EnterpriseWorkStatus;
+  priority: EnterpriseWorkPriority;
+  pr_url: string;
+  e2e_status: EnterpriseE2eStatus;
+  blockers: string;
+  result_summary: string;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnterpriseFactDecision {
+  id: string;
+  company_slug: string;
+  external_key: string | null;
+  kind: EnterpriseFactKind;
+  title: string;
+  detail: string;
+  status: EnterpriseFactStatus;
+  decided_by: string | null;
+  decided_at: string | null;
+  source_url: string;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnterpriseKpi {
+  id: string;
+  company_slug: string;
+  period: string;
+  active_tenants: number;
+  active_users: number;
+  mrr_inr: number;
+  revenue_inr: number;
+  db_cost_savings_inr: number;
+  infra_cost_inr: number;
+  notes: string;
+  recorded_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnterpriseCompanyDetail {
+  company: EnterpriseCompany;
+  overview: EnterpriseMasterRow | null;
+  health_latest: EnterpriseHealthSnapshot | null;
+  health_history: EnterpriseHealthSnapshot[];
+  work_items: EnterpriseWorkItem[];
+  facts_decisions: EnterpriseFactDecision[];
+  kpis: EnterpriseKpi[];
+  latest_kpi: EnterpriseKpi | null;
+}
+
+export interface RecordEnterpriseHealthPayload {
+  uptime_status: EnterpriseUptimeStatus;
+  http_status?: number | null;
+  latency_ms?: number | null;
+  neon_db_size_mb?: number | null;
+  ci_status?: EnterpriseCiStatus;
+  open_prs?: number;
+  last_deploy_at?: string | null;
+  last_deploy_sha?: string | null;
+  active_alerts?: number;
+  alert_summary?: string;
+  source?: string;
+}
+
+export interface UpsertEnterpriseWorkPayload {
+  id?: string;
+  external_key?: string;
+  title: string;
+  agent_or_owner?: string | null;
+  status?: EnterpriseWorkStatus;
+  priority?: EnterpriseWorkPriority;
+  pr_url?: string;
+  e2e_status?: EnterpriseE2eStatus;
+  blockers?: string;
+  result_summary?: string;
+}
+
+export interface UpsertEnterpriseFactPayload {
+  id?: string;
+  external_key?: string;
+  kind?: EnterpriseFactKind;
+  title: string;
+  detail?: string;
+  status?: EnterpriseFactStatus;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  source_url?: string;
+}
+
+export interface UpsertEnterpriseKpiPayload {
+  period?: string;
+  active_tenants?: number;
+  active_users?: number;
+  mrr_inr?: number;
+  revenue_inr?: number;
+  db_cost_savings_inr?: number;
+  infra_cost_inr?: number;
+  notes?: string;
+}
+
+export interface EnterpriseSheetExport {
+  generated_at: string;
+  spreadsheet_title: string;
+  totals: EnterpriseOverviewTotals;
+  master_tab: {
+    name: string;
+    headers: string[];
+    rows: Array<Array<string | number | boolean>>;
+  };
+  company_tabs: Array<{
+    slug: string;
+    name: string;
+    tab_name: string;
+    sections: {
+      health: { headers: string[]; rows: Array<Array<string | number | boolean>> };
+      work: { headers: string[]; rows: Array<Array<string | number | boolean>> };
+      facts: { headers: string[]; rows: Array<Array<string | number | boolean>> };
+      kpis: { headers: string[]; rows: Array<Array<string | number | boolean>> };
+    };
+    rows: Array<Array<string | number | boolean>>;
+  }>;
 }

@@ -16,6 +16,7 @@ import {
   Search,
   Ship,
   Sun,
+  Table2,
   Zap,
 } from 'lucide-react';
 import type {
@@ -46,6 +47,7 @@ export interface CommandPaletteProps {
 
 type PaletteIcon =
   | 'inbox'
+  | 'enterprise'
   | 'tasks'
   | 'ops'
   | 'factory'
@@ -124,6 +126,7 @@ export function CommandPalette({
         },
       },
       { id: 'nav-inbox', group: 'Surfaces', label: 'Go to Review Inbox', icon: 'inbox', run: go('inbox') },
+      { id: 'nav-enterprise', group: 'Surfaces', label: 'Go to Enterprise SoT Spreadsheet', icon: 'enterprise', run: go('enterprise') },
       { id: 'nav-tasks', group: 'Surfaces', label: 'Go to Company Tasks', icon: 'tasks', run: go('tasks') },
       { id: 'nav-ops', group: 'Surfaces', label: 'Go to Ops Feed', icon: 'ops', run: go('ops') },
       { id: 'nav-factory', group: 'Surfaces', label: 'Go to Delivery Factory', icon: 'factory', run: go('factory') },
@@ -228,6 +231,7 @@ export function CommandPalette({
     }
     const icons: Record<Exclude<PaletteIcon, 'theme'>, ReactNode> = {
       inbox: <Inbox className="h-4 w-4 text-[#C25E0A] dark:text-[#FCD34D]" />,
+      enterprise: <Table2 className="h-4 w-4 text-[#065F46] dark:text-[#6EE7B7]" />,
       tasks: <Building2 className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
       ops: <Activity className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
       factory: <Factory className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,

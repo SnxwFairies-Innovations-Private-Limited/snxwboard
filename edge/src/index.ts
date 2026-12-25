@@ -100,6 +100,15 @@ import {
   handleSignOut,
 } from "./team";
 import { handleMcp } from "./mcp";
+import {
+  handleEnterpriseCompanyDetail,
+  handleEnterpriseOverview,
+  handleEnterpriseSheetExport,
+  handleRecordEnterpriseHealth,
+  handleUpsertEnterpriseFact,
+  handleUpsertEnterpriseKpi,
+  handleUpsertEnterpriseWork,
+} from "./enterprise";
 import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
 import { corsMiddleware } from "./cors";
@@ -268,6 +277,13 @@ app.get("/v1/runs", handleListRuns);
 app.get("/v1/runs/:id", handleGetRun);
 app.post("/v1/runs/:id/stop", handleStopRun);
 app.post("/v1/sandbox/callback", handleSandboxCallback);
+app.get("/v1/enterprise/overview", handleEnterpriseOverview);
+app.get("/v1/enterprise/sheet-export", handleEnterpriseSheetExport);
+app.get("/v1/enterprise/companies/:slug", handleEnterpriseCompanyDetail);
+app.post("/v1/enterprise/companies/:slug/health", handleRecordEnterpriseHealth);
+app.post("/v1/enterprise/companies/:slug/work", handleUpsertEnterpriseWork);
+app.post("/v1/enterprise/companies/:slug/facts", handleUpsertEnterpriseFact);
+app.post("/v1/enterprise/companies/:slug/kpis", handleUpsertEnterpriseKpi);
 
 app.post("/v1/messages", async (c) => {
   const parsed = await readJsonObject(c);

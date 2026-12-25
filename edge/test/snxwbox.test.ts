@@ -118,6 +118,7 @@ describe("staging reset", () => {
     expect([...SNXWBOX_TABLES].sort()).toEqual(tables.sort());
 
     const expected = {
+      enterprise_companies: 2,
       companies: 2,
       task_people: 3,
       company_tasks: 6,

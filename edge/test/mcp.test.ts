@@ -83,6 +83,11 @@ describe("MCP", () => {
       "list_company_tasks",
       "create_company_task",
       "update_company_task",
+      "snxw_enterprise_overview",
+      "snxw_upsert_company_health",
+      "snxw_upsert_work_item",
+      "snxw_record_fact_decision",
+      "snxw_upsert_company_kpi",
     ]);
 
     const resources = await rpc(env, owner.token, { jsonrpc: "2.0", id: 3, method: "resources/list" });

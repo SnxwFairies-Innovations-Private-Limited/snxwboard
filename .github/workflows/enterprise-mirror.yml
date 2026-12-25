@@ -1,0 +1,46 @@
+name: Enterprise collector and mirror
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: enterprise-mirror
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main' && vars.ENTERPRISE_SYNC_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: edge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.4.5"
+      - name: Collect company health
+        id: collect
+        env:
+          GH_TOKEN: ${{ secrets.ENTERPRISE_GH_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          SNXWBOARD_TOKEN: ${{ secrets.SNXWBOARD_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN"
+          bun run enterprise:collect
+      - name: Refresh Google Sheets from D1
+        if: "!cancelled() && steps.collect.outcome != 'skipped'"
+        env:
+          SNXWBOARD_TOKEN: ${{ secrets.SNXWBOARD_TOKEN }}
+          GOOGLE_SHEETS_SPREADSHEET_ID: ${{ secrets.GOOGLE_SHEETS_SPREADSHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_SHEETS_ACCESS_TOKEN: ${{ secrets.GOOGLE_SHEETS_ACCESS_TOKEN }}
+        run: bun run enterprise:sync-sheet

@@ -44,6 +44,13 @@ import type {
   EdgeRole,
   EdgeScheduleRecord,
   EdgeStandardRecord,
+  EnterpriseCompanyDetail,
+  EnterpriseFactDecision,
+  EnterpriseHealthSnapshot,
+  EnterpriseKpi,
+  EnterpriseOverviewResponse,
+  EnterpriseSheetExport,
+  EnterpriseWorkItem,
   FactorySummary,
   Note,
   OpsDigest,
@@ -52,6 +59,7 @@ import type {
   PresenceNode,
   Project,
   PublishPresencePayload,
+  RecordEnterpriseHealthPayload,
   ReviewerVerdict,
   SandboxRun,
   Schedule,
@@ -65,6 +73,9 @@ import type {
   ThreadMessage,
   UpdateNotePayload,
   UpdateProjectPayload,
+  UpsertEnterpriseFactPayload,
+  UpsertEnterpriseKpiPayload,
+  UpsertEnterpriseWorkPayload,
   UpsertShipRepoPayload,
   WipCapState,
   WorkLog,
@@ -1168,6 +1179,78 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
 
   async createSignInLink(person: string): Promise<SignInInvite> {
     return (await this.send<{ invite: SignInInvite }>('POST', '/v1/team/link', { person })).invite;
+  }
+
+  async getEnterpriseOverview(params?: {
+    category?: string;
+    status?: string;
+    search?: string;
+  }): Promise<EnterpriseOverviewResponse> {
+    const query = new URLSearchParams();
+    if (params?.category) query.set('category', params.category);
+    if (params?.status) query.set('status', params.status);
+    if (params?.search) query.set('search', params.search);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return this.send<EnterpriseOverviewResponse>('GET', `/v1/enterprise/overview${suffix}`);
+  }
+
+  async getEnterpriseCompany(slug: string): Promise<EnterpriseCompanyDetail> {
+    return this.send<EnterpriseCompanyDetail>(
+      'GET',
+      `/v1/enterprise/companies/${encodeURIComponent(slug)}`,
+    );
+  }
+
+  async recordEnterpriseHealth(
+    slug: string,
+    payload: RecordEnterpriseHealthPayload,
+  ): Promise<EnterpriseHealthSnapshot> {
+    const res = await this.send<{ snapshot: EnterpriseHealthSnapshot }>(
+      'POST',
+      `/v1/enterprise/companies/${encodeURIComponent(slug)}/health`,
+      payload,
+    );
+    return res.snapshot;
+  }
+
+  async upsertEnterpriseWork(
+    slug: string,
+    payload: UpsertEnterpriseWorkPayload,
+  ): Promise<EnterpriseWorkItem> {
+    const res = await this.send<{ work_item: EnterpriseWorkItem }>(
+      'POST',
+      `/v1/enterprise/companies/${encodeURIComponent(slug)}/work`,
+      payload,
+    );
+    return res.work_item;
+  }
+
+  async upsertEnterpriseFact(
+    slug: string,
+    payload: UpsertEnterpriseFactPayload,
+  ): Promise<EnterpriseFactDecision> {
+    const res = await this.send<{ fact_decision: EnterpriseFactDecision }>(
+      'POST',
+      `/v1/enterprise/companies/${encodeURIComponent(slug)}/facts`,
+      payload,
+    );
+    return res.fact_decision;
+  }
+
+  async upsertEnterpriseKpi(
+    slug: string,
+    payload: UpsertEnterpriseKpiPayload,
+  ): Promise<EnterpriseKpi> {
+    const res = await this.send<{ kpi: EnterpriseKpi }>(
+      'POST',
+      `/v1/enterprise/companies/${encodeURIComponent(slug)}/kpis`,
+      payload,
+    );
+    return res.kpi;
+  }
+
+  async getEnterpriseSheetExport(): Promise<EnterpriseSheetExport> {
+    return this.send<EnterpriseSheetExport>('GET', '/v1/enterprise/sheet-export');
   }
 
   subscribeInboxStream(options: StreamSubscriptionOptions): {
