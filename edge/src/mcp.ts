@@ -48,6 +48,22 @@ import {
 import { REPEAT_RULES } from "./recurrence";
 import { RATE_LIMITED_MESSAGE, takeRateLimit } from "./ratelimit";
 import { listProjectsWithCounts, searchWorkspaceData } from "./workspace";
+import {
+  CI_STATUSES,
+  E2E_STATUSES,
+  EnterpriseError,
+  FACT_KINDS,
+  FACT_STATUSES,
+  UPTIME_STATUSES,
+  WORK_PRIORITIES,
+  WORK_STATUSES,
+  getEnterpriseCompanyDetail,
+  getEnterpriseOverview,
+  recordCompanyHealth,
+  upsertCompanyFactDecision,
+  upsertCompanyKpi,
+  upsertCompanyWorkItem,
+} from "./enterprise";
 
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
 const RATE_LIMITED_CODE = -32029;
@@ -329,6 +345,112 @@ const TOOLS: ToolDefinition[] = [
         update: { type: "string", maxLength: 1000, description: "Progress update to post on the task" },
       },
       required: ["task_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "snxw_enterprise_overview",
+    description:
+      "Read the SnxwFairies Enterprise Single Source of Truth master table across all companies, or pass company_slug for all 4 sections (health, work, facts/decisions, KPIs) of one company.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        company_slug: { type: "string", description: "Optional company slug (e.g. cctverp.com) for detailed 4-section view." },
+        category: { type: "string", description: "Optional category filter (core, ai, platform, fintech, commerce, community, identity, security)." },
+        status: { type: "string", enum: ["active", "staging", "paused", "archived"] },
+        search: { type: "string", description: "Optional substring search on slug, name, domain, repo, or entity group." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "snxw_upsert_company_health",
+    description:
+      "Record a live health & infra snapshot (uptime, HTTP status, latency, Neon DB MB, CI status, open PRs, deploy, alerts) for an enterprise company.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        company_slug: { type: "string", description: "Company slug, e.g. cctverp.com or snxwboard" },
+        uptime_status: { type: "string", enum: UPTIME_STATUSES },
+        http_status: { type: ["integer", "null"], minimum: 100, maximum: 599 },
+        latency_ms: { type: ["integer", "null"], minimum: 0, maximum: 300000 },
+        neon_db_size_mb: { type: ["number", "null"], minimum: 0 },
+        ci_status: { type: "string", enum: CI_STATUSES },
+        open_prs: { type: "integer", minimum: 0, maximum: 10000 },
+        last_deploy_at: { type: ["string", "null"] },
+        last_deploy_sha: { type: ["string", "null"] },
+        active_alerts: { type: "integer", minimum: 0, maximum: 10000 },
+        alert_summary: { type: "string", maxLength: 1000 },
+        source: { type: "string", maxLength: 64 },
+        checked_at: { type: "string" },
+      },
+      required: ["company_slug"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "snxw_upsert_work_item",
+    description:
+      "Create or update a work & progress item (feature, PR, E2E status, blockers, concise result) for an enterprise company. Upserts by id or external_key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        company_slug: { type: "string", description: "Company slug, e.g. cctverp.com" },
+        id: { type: "string", description: "Existing work item id to update" },
+        external_key: { type: "string", maxLength: 160, description: "Stable key for idempotent upserts (e.g. pr-65 or ga-e2e)" },
+        title: { type: "string", maxLength: 240 },
+        agent_or_owner: { type: ["string", "null"], maxLength: 80 },
+        status: { type: "string", enum: WORK_STATUSES },
+        priority: { type: "string", enum: WORK_PRIORITIES },
+        pr_url: { type: "string", maxLength: 600 },
+        e2e_status: { type: "string", enum: E2E_STATUSES },
+        blockers: { type: "string", maxLength: 2000 },
+        result_summary: { type: "string", maxLength: 4000 },
+      },
+      required: ["company_slug"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "snxw_record_fact_decision",
+    description:
+      "Record a fact, architectural rule or open question. Only an owner can record or change an approval.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        company_slug: { type: "string", description: "Company slug, e.g. snxwboard" },
+        id: { type: "string" },
+        external_key: { type: "string", maxLength: 160 },
+        kind: { type: "string", enum: FACT_KINDS },
+        title: { type: "string", maxLength: 240 },
+        detail: { type: "string", maxLength: 4000 },
+        status: { type: "string", enum: FACT_STATUSES },
+        decided_by: { type: ["string", "null"], maxLength: 80 },
+        decided_at: { type: ["string", "null"], maxLength: 64 },
+        source_url: { type: "string", maxLength: 600 },
+      },
+      required: ["company_slug"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "snxw_upsert_company_kpi",
+    description:
+      "Record or update investor & business KPIs (active tenants, active users, MRR, revenue, DB/cost savings) for an enterprise company and period.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        company_slug: { type: "string", description: "Company slug, e.g. cctverp.com" },
+        period: { type: "string", maxLength: 32, description: "Period key such as current or 2026-12" },
+        active_tenants: { type: "integer", minimum: 0 },
+        active_users: { type: "integer", minimum: 0 },
+        mrr_inr: { type: "number", minimum: 0 },
+        revenue_inr: { type: "number", minimum: 0 },
+        db_cost_savings_inr: { type: "number", minimum: 0 },
+        infra_cost_inr: { type: "number", minimum: 0 },
+        notes: { type: "string", maxLength: 2000 },
+      },
+      required: ["company_slug"],
       additionalProperties: false,
     },
   },
@@ -840,6 +962,85 @@ async function updateCompanyTaskTool(env: Env, identity: Identity, args: Record<
   return runTaskTool(() => updateCompanyTask(env, identity, id, fields));
 }
 
+async function runEnterpriseTool(run: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof EnterpriseError) {
+      throw new McpToolError(
+        err.status === 400 ? -32602 : -32024,
+        err.message,
+        err.status === 400 ? 200 : err.status,
+        {
+          status: err.status,
+          reason: err.code,
+        },
+      );
+    }
+    throw err;
+  }
+}
+
+async function enterpriseOverviewTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+  const slug = asString(args.company_slug);
+  if (slug) {
+    return runEnterpriseTool(() => getEnterpriseCompanyDetail(env, slug));
+  }
+  return runEnterpriseTool(() =>
+    getEnterpriseOverview(env, {
+      category: asString(args.category) || undefined,
+      status: asString(args.status) || undefined,
+      search: asString(args.search) || undefined,
+    }),
+  );
+}
+
+async function enterpriseUpsertHealthTool(
+  env: Env,
+  identity: Identity,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const { company_slug: rawSlug, ...fields } = args;
+  const slug = asString(rawSlug);
+  if (!slug) throw new McpToolError(-32602, "company_slug is required", 200);
+  return runEnterpriseTool(() =>
+    recordCompanyHealth(env, identity, slug, { source: "mcp", ...fields }),
+  );
+}
+
+async function enterpriseUpsertWorkTool(
+  env: Env,
+  identity: Identity,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const { company_slug: rawSlug, ...fields } = args;
+  const slug = asString(rawSlug);
+  if (!slug) throw new McpToolError(-32602, "company_slug is required", 200);
+  return runEnterpriseTool(() => upsertCompanyWorkItem(env, identity, slug, fields));
+}
+
+async function enterpriseRecordFactTool(
+  env: Env,
+  identity: Identity,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const { company_slug: rawSlug, ...fields } = args;
+  const slug = asString(rawSlug);
+  if (!slug) throw new McpToolError(-32602, "company_slug is required", 200);
+  return runEnterpriseTool(() => upsertCompanyFactDecision(env, identity, slug, fields));
+}
+
+async function enterpriseUpsertKpiTool(
+  env: Env,
+  identity: Identity,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const { company_slug: rawSlug, ...fields } = args;
+  const slug = asString(rawSlug);
+  if (!slug) throw new McpToolError(-32602, "company_slug is required", 200);
+  return runEnterpriseTool(() => upsertCompanyKpi(env, identity, slug, fields));
+}
+
 const HANDLERS: Record<
   string,
   (env: Env, identity: Identity, args: Record<string, unknown>) => Promise<unknown>
@@ -861,6 +1062,11 @@ const HANDLERS: Record<
   list_company_tasks: (env, _identity, args) => runTaskTool(() => queryCompanyTasks(env, args)),
   create_company_task: (env, identity, args) => runTaskTool(() => createCompanyTask(env, identity, args)),
   update_company_task: (env, identity, args) => updateCompanyTaskTool(env, identity, args),
+  snxw_enterprise_overview: (env, _identity, args) => enterpriseOverviewTool(env, args),
+  snxw_upsert_company_health: (env, identity, args) => enterpriseUpsertHealthTool(env, identity, args),
+  snxw_upsert_work_item: (env, identity, args) => enterpriseUpsertWorkTool(env, identity, args),
+  snxw_record_fact_decision: (env, identity, args) => enterpriseRecordFactTool(env, identity, args),
+  snxw_upsert_company_kpi: (env, identity, args) => enterpriseUpsertKpiTool(env, identity, args),
 };
 
 async function dispatch(request: RpcRequest, identity: Identity, env: Env): Promise<DispatchResult> {

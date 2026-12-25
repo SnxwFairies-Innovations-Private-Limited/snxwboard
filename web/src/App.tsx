@@ -16,6 +16,7 @@ import {
   Search,
   Ship,
   Sun,
+  Table2,
   Zap,
 } from 'lucide-react';
 import { CockpitHero } from './components/CockpitHero';
@@ -127,7 +128,17 @@ const loadWorkspaceToolsView = () =>
       throw err;
     }));
 
+let enterpriseSheetPromise: Promise<{ default: typeof import('./components/EnterpriseSheetView').EnterpriseWorkbook }> | null = null;
+const loadEnterpriseSheetView = () =>
+  (enterpriseSheetPromise ??= import('./components/EnterpriseSheetView')
+    .then((m) => ({ default: m.EnterpriseWorkbook }))
+    .catch((err) => {
+      enterpriseSheetPromise = null;
+      throw err;
+    }));
+
 const CommandPalette = lazy(loadCommandPalette);
+const EnterpriseSheetView = lazy(loadEnterpriseSheetView);
 const CompanyTasksView = lazy(loadCompanyTasksView);
 const DeliveryBoard = lazy(loadDeliveryBoard);
 const FleetAndSchedules = lazy(loadFleetAndSchedules);
@@ -140,6 +151,7 @@ const GraphAndTimelineView = lazy(loadGraphAndTimelineView);
 const WorkspaceToolsView = lazy(loadWorkspaceToolsView);
 
 const TAB_PRELOADERS: Partial<Record<SurfaceTab, () => Promise<unknown>>> = {
+  enterprise: loadEnterpriseSheetView,
   tasks: loadCompanyTasksView,
   ops: loadOpsAndFactoryView,
   factory: loadOpsAndFactoryView,
@@ -492,7 +504,7 @@ export function App(props: AppProps) {
   const [standup, setStandup] = useState<StandupSummary | null>(() =>
     initialIsDemo ? DEMO_STANDUP : null,
   );
-
+  const [enterpriseRevision, setEnterpriseRevision] = useState(0);
   const [showOtherInboxCards, setShowOtherInboxCards] = useState(false);
   const [selectedInboxCardId, setSelectedInboxCardId] = useState<string | null>(null);
   const [reviseCardId, setReviseCardId] = useState<string | null>(null);
@@ -732,6 +744,8 @@ export function App(props: AppProps) {
             void client.getShipStatus().then((next) => {
               if (!cancelled) setShipStatus(next);
             }).catch(() => {});
+          } else if (evt.event === 'enterprise_update') {
+            setEnterpriseRevision((n) => n + 1);
           }
         } catch {
         }
@@ -1620,6 +1634,12 @@ export function App(props: AppProps) {
 
   const tabs: { id: SurfaceTab; label: string; shortLabel?: string; count?: number; icon: typeof Inbox }[] = [
     { id: 'inbox', label: 'Review Inbox', shortLabel: 'Inbox', count: needsYouCards.length, icon: Inbox },
+    {
+      id: 'enterprise',
+      label: 'Enterprise',
+      shortLabel: 'Sheets',
+      icon: Table2,
+    },
     { id: 'tasks', label: 'Tasks', count: overdueTasks || undefined, icon: Building2 },
     { id: 'ops', label: 'Ops', count: opsEvents.length, icon: Activity },
     { id: 'factory', label: 'Factory', icon: Factory },
@@ -1633,7 +1653,7 @@ export function App(props: AppProps) {
   ];
 
   const mobileTabs = tabs.filter((t) =>
-    ['inbox', 'tasks', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
+    ['inbox', 'enterprise', 'tasks', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
   );
 
   return (
@@ -1835,6 +1855,20 @@ export function App(props: AppProps) {
           />
         )}
 
+        {activeTab === 'enterprise' && (
+          <ChunkLoadErrorBoundary label="Enterprise SoT">
+            <Suspense fallback={<TabSkeleton label="Loading Enterprise SoT…" />}>
+              <EnterpriseSheetView
+                client={client}
+                demo={isDemo}
+                revision={enterpriseRevision}
+                connected={streamStatus === 'connected'}
+                showToast={showToast}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+
         {activeTab === 'tasks' && (
           <ChunkLoadErrorBoundary label="Company Tasks">
             <Suspense fallback={<TabSkeleton label="Loading Company Tasks…" />}>
@@ -1995,7 +2029,7 @@ export function App(props: AppProps) {
 
       <nav
         aria-label="Mobile Navigation"
-        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t backdrop-blur-md md:hidden"
+        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-7 border-t backdrop-blur-md md:hidden"
       >
         {mobileTabs.map((tab) => {
           const Icon = tab.icon;

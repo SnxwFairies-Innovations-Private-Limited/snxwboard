@@ -578,3 +578,42 @@ describe('web <-> edge in-process contract', () => {
     db.close();
   });
 });
+
+it('writes all four enterprise sections and reads the D1 overview, company and sheet export', async () => {
+  const { edgeApp, createTestContext, seedIdentity } = await loadRealEdge();
+  const { db, env } = createTestContext();
+  let sub: { close: () => void } | undefined;
+  try {
+    const { token } = await seedIdentity(db, '@test-owner', 'owner');
+    const client = new SnxwBoardClient({
+      baseUrl: 'https://api.example.com', token, fetchImpl: createEdgeFetch(edgeApp, env),
+    });
+    const slug = 'snxwboard';
+    const updates: string[] = [];
+    let connected = false;
+    sub = client.subscribeInboxStream({
+      handle: '@test-owner',
+      maxRetries: 0,
+      onStatusChange: (status) => { connected = status === 'connected'; },
+      onEvent: (evt) => {
+        if (evt.event === 'enterprise_update') updates.push(JSON.parse(evt.data).section);
+      },
+    });
+    await waitForCondition(() => connected);
+    expect((await client.getMe()).role).toBe('owner');
+    expect((await client.recordEnterpriseHealth(slug, { uptime_status: 'up' })).uptime_status).toBe('up');
+    expect((await client.upsertEnterpriseWork(slug, { title: 'Example', status: 'blocked' })).title).toBe('Example');
+    expect((await client.upsertEnterpriseFact(slug, { title: 'Decide', kind: 'open_question' })).status).toBe('pending_owner');
+    expect((await client.upsertEnterpriseKpi(slug, { active_tenants: 4 })).active_tenants).toBe(4);
+    expect((await client.getEnterpriseCompany(slug)).work_items).toHaveLength(1);
+    expect((await client.getEnterpriseOverview()).totals).toMatchObject({
+      total_companies: 23, total_blocked_work: 1, total_open_questions: 1, total_active_tenants: 4,
+    });
+    expect((await client.getEnterpriseSheetExport()).company_tabs).toHaveLength(23);
+    await waitForCondition(() => updates.length === 4);
+    expect(updates).toEqual(['health', 'work', 'facts', 'kpis']);
+  } finally {
+    sub?.close();
+    db.close();
+  }
+});

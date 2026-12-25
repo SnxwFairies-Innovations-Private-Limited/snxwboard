@@ -15,6 +15,11 @@ export const SNXWBOX_HEADERS: Readonly<Record<string, string>> = {
 export const SNXWBOX_TABLES = [
   "identity_sessions",
   "identity_invites",
+  "company_health_snapshots",
+  "company_work_items",
+  "company_facts_decisions",
+  "company_kpis",
+  "enterprise_companies",
   "company_task_updates",
   "company_tasks",
   "task_people",
@@ -167,6 +172,10 @@ export function snxwboxSeed(now: Date): Record<string, SeedRow[]> {
   };
 
   return {
+    enterprise_companies: [
+      { slug: "store.example", name: "[SNXWBOX] Demo Store", ...stamps(72) },
+      { slug: "service.example", name: "[SNXWBOX] Demo Service", ...stamps(71) },
+    ],
     companies: [
       { id: "co_snxwbox_store", name: "[SNXWBOX] Demo Store", full_name: "Demo Store Example Pvt. Ltd.", created_by: owner, ...stamps(72) },
       { id: "co_snxwbox_service", name: "[SNXWBOX] Demo Service", full_name: "Demo Service Example LLP", created_by: owner, ...stamps(71) },

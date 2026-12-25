@@ -16,7 +16,9 @@
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "token": "bun run scripts/token.ts",
-    "identity": "bun run scripts/identity.ts"
+    "identity": "bun run scripts/identity.ts",
+    "enterprise:collect": "bun run scripts/enterprise_collector.ts",
+    "enterprise:sync-sheet": "bun run scripts/sync_to_gsheet.ts"
   },
   "dependencies": {
     "croner": "^11.0.1",
