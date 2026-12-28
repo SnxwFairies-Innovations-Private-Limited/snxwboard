@@ -1,7 +1,6 @@
 import type {
   Card,
   CardTemplate,
-  ConnectionConfig,
   FactorySummary,
   Note,
   OpsDigest,
@@ -15,15 +14,7 @@ import type {
   StandupSummary,
   ThreadMessage,
   WorkLog,
-} from './types';
-
-export const DEFAULT_CONNECTION_CONFIG: ConnectionConfig = {
-  apiUrl: '',
-  authMode: 'bearer',
-  ownerHandle: '@owner',
-  localDaemonUrl: 'http://127.0.0.1:7766',
-  demoMode: true,
-};
+} from '../../lib/types';
 
 export const DEMO_CARDS: Card[] = [
   {

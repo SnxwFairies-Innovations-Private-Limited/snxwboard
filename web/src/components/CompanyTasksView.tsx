@@ -58,7 +58,6 @@ export interface CompanyTasksViewProps {
   showToast: ShowToast;
   teamApi: TeamApi | null;
   linkOrigin: string | null;
-  isDemo: boolean;
 }
 
 type OpenDialog =
@@ -81,7 +80,7 @@ function download(name: string, content: string, type: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function CompanyTasksView({ state, showToast, teamApi, linkOrigin, isDemo }: CompanyTasksViewProps) {
+export function CompanyTasksView({ state, showToast, teamApi, linkOrigin }: CompanyTasksViewProps) {
   const { board, loadState, revision, actions } = state;
   const today = localToday();
   const [filters, setFilters] = useState<TaskFilters>(EMPTY_FILTERS);
@@ -155,7 +154,7 @@ export function CompanyTasksView({ state, showToast, teamApi, linkOrigin, isDemo
       run: () => download(`company-tasks-${today}.csv`, buildCsv(shown, board.companies), 'text/csv;charset=utf-8'),
     },
     { label: 'Save a backup', run: () => void saveBackup() },
-    ...(teamApi || isDemo ? [{ label: 'Restore a backup', run: () => fileRef.current?.click() }] : []),
+    ...(teamApi ? [{ label: 'Restore a backup', run: () => fileRef.current?.click() }] : []),
   ];
 
   const editing = dialog?.kind === 'task' ? (board.tasks.find((task) => task.id === dialog.taskId) ?? null) : null;
@@ -448,7 +447,6 @@ export function CompanyTasksView({ state, showToast, teamApi, linkOrigin, isDemo
           actions={actions}
           teamApi={teamApi}
           linkOrigin={linkOrigin}
-          isDemo={isDemo}
           onClose={() => setDialog(null)}
         />
       )}

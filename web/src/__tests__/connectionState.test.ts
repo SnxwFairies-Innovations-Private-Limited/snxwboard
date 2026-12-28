@@ -13,7 +13,6 @@ function presetConfig(overrides: Partial<ConnectionConfig> = {}): ConnectionConf
     authMode: 'bearer',
     ownerHandle: '@owner',
     localDaemonUrl: 'http://127.0.0.1:7766',
-    demoMode: false,
     ...overrides,
   };
 }
@@ -79,27 +78,22 @@ describe('App connection/auth states', () => {
     expect(text).not.toContain('Enforce strict Last-Event-ID cursor resume');
   });
 
-  it('demo mode shows sample data with a sample label', async () => {
-    const fetchMock = vi.fn();
+  it('is live-only by default and never falls back to sample data', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response('unauthorized', { status: 401 }));
     vi.stubGlobal('fetch', fetchMock);
 
     await act(async () => {
-      root.render(
-        createElement(App, {
-          initialConfig: presetConfig({ apiUrl: '', demoMode: true }),
-          initialToken: '',
-        }),
-      );
+      root.render(createElement(App));
     });
     await flush();
 
     const text = container.textContent ?? '';
-    expect(text).toContain('Demo Mode');
-    expect(text).toMatch(/sample/i);
-    expect(text).toContain('Keep the decisions. Delegate the grind.');
-    expect(text).toContain('Outbound-only, zero open ports');
-    expect(text).toContain('Enforce strict Last-Event-ID cursor resume');
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalled();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://api.snxwboard.app/v1/auth/me');
+    expect(text).toContain('Sign in with Google');
+    expect(text).toContain('Sign in with GitHub');
+    expect(text).not.toContain('Demo Mode');
+    expect(text).not.toContain('Enforce strict Last-Event-ID cursor resume');
   });
 
   it('does not render CockpitHero when connected to a live API URL', async () => {

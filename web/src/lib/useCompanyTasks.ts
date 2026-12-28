@@ -11,7 +11,6 @@ import {
   type CompanyTaskPresetsPayload,
   type CompanyTasksApi,
 } from './companyTasks';
-import { createDemoCompanyTasks } from './demoCompanyTasks';
 
 const EMPTY_BOARD: CompanyTaskBoard = { tasks: [], companies: [], people: [] };
 const REFRESH_DELAY_MS = 250;
@@ -29,10 +28,8 @@ interface Options {
 export type LoadState = 'loading' | 'ready' | 'error';
 
 export function useCompanyTasks({ client, enabled, connected, ownerHandle, showToast }: Options) {
-  const api = useMemo<CompanyTasksApi>(
-    () => client ?? createDemoCompanyTasks(ownerHandle),
-    [client, ownerHandle],
-  );
+  const api = useMemo<CompanyTasksApi | null>(() => client, [client]);
+  void ownerHandle;
   const [board, setBoard] = useState<CompanyTaskBoard>(EMPTY_BOARD);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [revision, setRevision] = useState(0);
@@ -40,6 +37,11 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const refresh = useCallback(async () => {
+    if (!api) {
+      setBoard(EMPTY_BOARD);
+      setLoadState('ready');
+      return;
+    }
     const current = (request.current += 1);
     try {
       const next = await api.getCompanyTasks();
@@ -71,6 +73,10 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
   }, [refresh]);
 
   const actions = useMemo(() => {
+    const requireApi = (): CompanyTasksApi => {
+      if (!api) throw new Error('Connect to your board first.');
+      return api;
+    };
     const attempt = async <T,>(run: () => Promise<T>, failure: string): Promise<T | null> => {
       try {
         const result = await run();
@@ -83,13 +89,13 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
       }
     };
     const save = (id: string, patch: Partial<CompanyTaskFields>, message?: string) =>
-      attempt(() => api.updateCompanyTask(id, patch, message), 'The task was not saved. Please try again.');
+      attempt(() => requireApi().updateCompanyTask(id, patch, message), 'The task was not saved. Please try again.');
     const replaceTask = (task: CompanyTask) =>
       setBoard((prev) => ({ ...prev, tasks: prev.tasks.map((item) => (item.id === task.id ? task : item)) }));
 
     return {
       create: async (fields: CompanyTaskFields): Promise<boolean> => {
-        const created = await attempt(() => api.createCompanyTask(fields), 'The task was not added.');
+        const created = await attempt(() => requireApi().createCompanyTask(fields), 'The task was not added.');
         if (created) showToast('Task added.');
         return created !== null;
       },
@@ -113,7 +119,7 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
       },
       recordTest: async (task: CompanyTask, passed: boolean, note = ''): Promise<boolean> => {
         const change = await attempt(
-          () => api.recordTestResult(task.id, passed, note),
+          () => requireApi().recordTestResult(task.id, passed, note),
           'The result was not saved. Please try again.',
         );
         if (change) {
@@ -125,7 +131,7 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
       },
       reportStuck: async (task: CompanyTask, note: string, patch: Partial<CompanyTaskFields> = {}): Promise<boolean> => {
         const saved = await attempt(async () => {
-          await api.updateCompanyTask(task.id, { ...patch, stage: 'blocked' }, `Stuck: ${note}`);
+          await requireApi().updateCompanyTask(task.id, { ...patch, stage: 'blocked' }, `Stuck: ${note}`);
           return true;
         }, 'Your message was not sent. Please try again.');
         if (saved) showToast('Your team can now see that you need help.');
@@ -133,21 +139,21 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
       },
       remove: async (task: CompanyTask): Promise<boolean> => {
         const removed = await attempt(async () => {
-          await api.deleteCompanyTask(task.id);
+          await requireApi().deleteCompanyTask(task.id);
           return true;
         }, 'The task was not deleted.');
         if (removed) {
           showToast('Task deleted.', () =>
-            void attempt(() => api.restoreCompanyTask(task.id), 'The task was not restored.'),
+            void attempt(() => requireApi().restoreCompanyTask(task.id), 'The task was not restored.'),
           );
         }
         return removed !== null;
       },
-      getUpdates: (id: string) => api.getCompanyTaskUpdates(id),
+      getUpdates: (id: string) => (api ? api.getCompanyTaskUpdates(id) : Promise.resolve([])),
       postUpdate: async (id: string, body: string): Promise<boolean> =>
-        (await attempt(() => api.addCompanyTaskUpdate(id, body), 'The update was not posted.')) !== null,
+        (await attempt(() => requireApi().addCompanyTaskUpdate(id, body), 'The update was not posted.')) !== null,
       addPresets: async (payload: CompanyTaskPresetsPayload): Promise<boolean> => {
-        const result = await attempt(() => api.addCompliancePresets(payload), 'The tasks were not added.');
+        const result = await attempt(() => requireApi().addCompliancePresets(payload), 'The tasks were not added.');
         if (!result) return false;
         const skipped = result.skipped > 0 ? ` ${result.skipped} already on the board.` : '';
         showToast(`${result.added} added.${skipped}`);
@@ -155,22 +161,22 @@ export function useCompanyTasks({ client, enabled, connected, ownerHandle, showT
       },
       addCompany: async (name: string) =>
         (await attempt(async () => {
-          await api.createCompany(name);
+          await requireApi().createCompany(name);
           return true;
         }, 'The company was not added.')) !== null,
       removeCompany: async (id: string) =>
-        void (await attempt(() => api.deleteCompany(id), 'The company was not removed.')),
+        void (await attempt(() => requireApi().deleteCompany(id), 'The company was not removed.')),
       addPerson: async (name: string) =>
         (await attempt(async () => {
-          await api.createTaskPerson(name);
+          await requireApi().createTaskPerson(name);
           return true;
         }, 'The person was not added.')) !== null,
       removePerson: async (name: string) =>
-        void (await attempt(() => api.deleteTaskPerson(name), 'The person was not removed.')),
-      exportBackup: () => attempt(() => api.exportCompanyTasks(), 'The backup could not be created.'),
+        void (await attempt(() => requireApi().deleteTaskPerson(name), 'The person was not removed.')),
+      exportBackup: () => attempt(() => requireApi().exportCompanyTasks(), 'The backup could not be created.'),
       restoreBackup: async (backup: CompanyTaskBackup) => {
         const restored = await attempt(async () => {
-          for (const part of splitBackup(backup)) await api.importCompanyTasks(part);
+          for (const part of splitBackup(backup)) await requireApi().importCompanyTasks(part);
           return true;
         }, 'The backup was not fully restored. It is safe to try again.');
         if (restored) showToast('Backup restored.');

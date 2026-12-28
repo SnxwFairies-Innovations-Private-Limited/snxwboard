@@ -1,8 +1,15 @@
 import { PRODUCTION_CSP_HEADER } from './security';
+import type { ConnectionConfig } from './types';
 
 export const SNXWBOX_HOST = 'snxwbox.snxwboard.app';
 export const SNXWBOX_API_URL = 'https://snxwbox-api.snxwboard.app';
 export const PRODUCTION_API_URL = 'https://api.snxwboard.app';
+export const DEFAULT_CONNECTION_CONFIG: ConnectionConfig = {
+  apiUrl: PRODUCTION_API_URL,
+  authMode: 'bearer',
+  ownerHandle: '@owner',
+  localDaemonUrl: 'http://127.0.0.1:7766',
+};
 export const SNXWBOX_OWNER_HANDLE = '@snxwbox-owner';
 export const SNXWBOX_TITLE_PREFIX = '[STAGING] ';
 export const SNXWBOX_ROBOTS = 'noindex, nofollow, noarchive';

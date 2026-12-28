@@ -14,6 +14,7 @@ import type {
 import { CARD_PRIORITIES } from "./types";
 import { isPrivileged } from "./auth";
 import { auditStmt, broadcast } from "./core";
+import { DocumentError, saveDocument } from "./documents";
 import {
   escapeLike,
   isRecord,
@@ -24,6 +25,7 @@ import {
   optionalString,
   parsePositiveInt,
   readJsonObject,
+  utf8Length,
 } from "./http";
 
 const PROJECT_STATUSES = ["active", "paused", "archived"] as const;
@@ -389,6 +391,16 @@ export async function handleListNotes(c: Context<AppEnv>): Promise<Response> {
     conditions.push("tags LIKE ? ESCAPE '\\'");
     binds.push(`%${escapeLike(tag.trim())}%`);
   }
+  const category = c.req.query("category")?.trim() || c.req.query("folder")?.trim();
+  if (category) {
+    conditions.push("category = ?");
+    binds.push(category);
+  }
+  const slug = c.req.query("slug")?.trim().toLowerCase();
+  if (slug) {
+    conditions.push("slug = ?");
+    binds.push(slug);
+  }
   const q = c.req.query("q");
   if (q && q.trim()) {
     const like = `%${escapeLike(q.trim())}%`;
@@ -413,36 +425,15 @@ export async function handleCreateNote(c: Context<AppEnv>): Promise<Response> {
   if (denied) return denied;
   const parsed = await readJsonObject(c);
   if (!parsed.ok) return parsed.response;
-  const body = parsed.value;
-  const identity = c.get("identity");
-
-  const title = optionalString(body.title, 300);
-  if (!title) return jsonError(c, 400, "invalid_title", "title is required");
-  const noteBody = typeof body.body === "string" ? body.body.slice(0, 100_000) : "";
-  const tags = normalizeTags(body.tags);
-  const pinned = body.pinned === true || body.pinned === 1 ? 1 : 0;
-  const now = nowIso();
-  const id = newId("note");
-
-  const row = await c.env.DB.prepare(
-    `INSERT INTO notes (id, project_id, card_id, title, body, tags, pinned, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     RETURNING *`,
-  )
-    .bind(
-      id,
-      optionalString(body.project_id, 200),
-      optionalString(body.card_id, 200),
-      title,
-      noteBody,
-      JSON.stringify(tags),
-      pinned,
-      identity.handle,
-      now,
-      now,
-    )
-    .first<NoteRow>();
-  return c.json({ note: row ? { ...row, tags_list: tags } : null });
+  try {
+    const result = await saveDocument(c.env, c.get("identity"), parsed.value);
+    return c.json({ note: result.document });
+  } catch (error) {
+    if (error instanceof DocumentError) {
+      return jsonError(c, error.status, error.code, error.message);
+    }
+    throw error;
+  }
 }
 
 export async function handleUpdateNote(c: Context<AppEnv>): Promise<Response> {
@@ -463,8 +454,14 @@ export async function handleUpdateNote(c: Context<AppEnv>): Promise<Response> {
     binds.push(title);
   }
   if (body.body !== undefined) {
+    if (typeof body.body !== "string") {
+      return jsonError(c, 400, "invalid_body", "body must be a string");
+    }
+    if (utf8Length(body.body) > 100 * 1024) {
+      return jsonError(c, 413, "payload_too_large", "body exceeds 100 KiB");
+    }
     sets.push("body = ?");
-    binds.push(typeof body.body === "string" ? body.body.slice(0, 100_000) : "");
+    binds.push(body.body);
   }
   if (body.project_id !== undefined) {
     sets.push("project_id = ?");
@@ -482,26 +479,56 @@ export async function handleUpdateNote(c: Context<AppEnv>): Promise<Response> {
     sets.push("pinned = ?");
     binds.push(body.pinned === true || body.pinned === 1 ? 1 : 0);
   }
+  if (body.slug !== undefined) {
+    const rawSlug = optionalString(body.slug, 160);
+    const slug = rawSlug
+      ? rawSlug.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-._]+|[-._]+$/g, "").slice(0, 120)
+      : null;
+    if (rawSlug && !slug) return jsonError(c, 400, "invalid_slug", "slug must contain letters or numbers");
+    sets.push("slug = ?");
+    binds.push(slug);
+  }
+  if (body.category !== undefined || body.folder !== undefined) {
+    const category = optionalString(body.category ?? body.folder, 80);
+    sets.push("category = ?");
+    binds.push(category ?? "general");
+  }
+  if (body.source_agent !== undefined) {
+    sets.push("source_agent = ?");
+    binds.push(optionalString(body.source_agent, 120));
+  }
   if (sets.length === 0) return jsonError(c, 400, "no_changes", "No supported fields provided");
 
   sets.push("updated_at = ?");
   binds.push(nowIso(), id);
 
-  const row = await c.env.DB.prepare(
-    `UPDATE notes SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
-  )
-    .bind(...binds)
-    .first<NoteRow>();
-  if (!row) return jsonError(c, 404, "not_found", "Note not found");
-  return c.json({ note: { ...row, tags_list: safeJsonArray(row.tags) } });
+  try {
+    const row = await c.env.DB.prepare(
+      `UPDATE notes SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
+    )
+      .bind(...binds)
+      .first<NoteRow>();
+    if (!row) return jsonError(c, 404, "not_found", "Note not found");
+    const note = { ...row, tags_list: safeJsonArray(row.tags) };
+    await broadcast(c.env, "note", note);
+    return c.json({ note });
+  } catch {
+    return jsonError(c, 409, "conflict", "slug or note conflicts with an existing note");
+  }
 }
 
 export async function handleDeleteNote(c: Context<AppEnv>): Promise<Response> {
   const denied = rejectObserver(c);
   if (denied) return denied;
   const id = c.req.param("id");
+  const existing = await c.env.DB.prepare("SELECT * FROM notes WHERE id = ?")
+    .bind(id)
+    .first<NoteRow>();
   const res = await c.env.DB.prepare("DELETE FROM notes WHERE id = ?").bind(id).run();
   if (Number(res.meta?.changes ?? 0) === 0) return jsonError(c, 404, "not_found", "Note not found");
+  if (existing) {
+    await broadcast(c.env, "note_deleted", { id: existing.id, slug: existing.slug });
+  }
   return c.json({ id, deleted: true });
 }
 
@@ -758,7 +785,7 @@ export async function searchWorkspaceData(env: Env, query: string, limit = 15) {
         ORDER BY updated_at DESC LIMIT ?`,
     ).bind(like, like, like, limit).all(),
     env.DB.prepare(
-      `SELECT id, title, project_id, pinned, updated_at FROM notes
+      `SELECT id, title, project_id, pinned, slug, category, source_agent, updated_at FROM notes
         WHERE title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\'
         ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
     ).bind(like, like, limit).all(),

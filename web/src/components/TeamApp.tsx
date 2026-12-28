@@ -118,7 +118,7 @@ export function TeamApp() {
     if (me.board_view === 'full') {
       return (
         <App
-          initialConfig={{ apiUrl: teamApiUrl(), authMode: 'bearer', ownerHandle: me.handle, localDaemonUrl: '', demoMode: false }}
+          initialConfig={{ apiUrl: teamApiUrl(), authMode: 'bearer', ownerHandle: me.handle, localDaemonUrl: '' }}
           initialToken={token}
           initialTab="tasks"
           onSignOut={signOut}
@@ -286,7 +286,7 @@ function TeamBoard({ me, client, onSessionCheck, onSignOut }: TeamBoardProps) {
         {me.board_view === 'mine' ? (
           <MyWorkView person={me.person ?? me.handle} state={state} />
         ) : (
-          <CompanyTasksView state={state} showToast={showToast} teamApi={null} linkOrigin={null} isDemo={false} />
+          <CompanyTasksView state={state} showToast={showToast} teamApi={null} linkOrigin={null} />
         )}
       </main>
       <Toast toast={toast} onHide={hideToast} />

@@ -21,7 +21,6 @@ const DEMO_CONFIG: ConnectionConfig = {
   authMode: 'bearer',
   ownerHandle: '@owner',
   localDaemonUrl: '',
-  demoMode: true,
 };
 const BANNER = '[data-testid="staging-banner"]';
 

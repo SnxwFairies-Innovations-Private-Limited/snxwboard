@@ -28,6 +28,7 @@ export type SlashCommand = '/build' | '/review' | '/test' | '/ship';
 export type AuthMode = 'bearer' | 'cloudflare_access';
 
 export type SurfaceTab =
+  | 'documents'
   | 'inbox'
   | 'tasks'
   | 'ops'
@@ -50,7 +51,7 @@ export type StreamStatus =
   | 'auth_error'
   | 'closed';
 
-export type AppStreamStatus = StreamStatus | 'demo';
+export type AppStreamStatus = StreamStatus;
 
 export interface EdgeCardRecord {
   id: string;
@@ -321,7 +322,15 @@ export interface ConnectionConfig {
   authMode: AuthMode;
   ownerHandle: string;
   localDaemonUrl: string;
-  demoMode: boolean;
+}
+
+export interface AuthMe {
+  authenticated?: boolean;
+  handle: string;
+  email?: string | null;
+  role: EdgeRole;
+  board_view: 'full' | 'company' | 'mine';
+  person: string | null;
 }
 
 export interface SSEEvent {
@@ -500,6 +509,9 @@ export interface Note {
   body: string;
   tags_list: string[];
   pinned: boolean;
+  slug?: string | null;
+  category?: string;
+  source_agent?: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -512,6 +524,9 @@ export interface CreateNotePayload {
   card_id?: string | null;
   tags?: string[];
   pinned?: boolean;
+  slug?: string | null;
+  category?: string;
+  source_agent?: string | null;
 }
 
 export interface UpdateNotePayload {
@@ -521,6 +536,9 @@ export interface UpdateNotePayload {
   card_id?: string | null;
   tags?: string[];
   pinned?: boolean;
+  slug?: string | null;
+  category?: string;
+  source_agent?: string | null;
 }
 
 export interface ClipNotePayload {

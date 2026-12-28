@@ -13,7 +13,7 @@ import {
   splitMyWork,
   type CompanyTask,
 } from '../lib/companyTasks';
-import { createDemoCompanyTasks } from '../lib/demoCompanyTasks';
+import { createDemoCompanyTasks } from './fixtures/demoCompanyTasks';
 import { buildSignInUrl, isTeamPath, readInviteCode } from '../lib/team';
 
 const TODAY = '2026-12-23';

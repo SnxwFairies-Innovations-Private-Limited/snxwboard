@@ -20,7 +20,6 @@ export interface TeamDialogProps {
   actions: CompanyTaskActions;
   teamApi: TeamApi | null;
   linkOrigin: string | null;
-  isDemo: boolean;
   onClose: () => void;
 }
 
@@ -30,7 +29,7 @@ const STATUS_LABEL: Record<TeamMember['status'], string> = {
   none: 'Not signed in',
 };
 
-export function TeamDialog({ board, actions, teamApi, linkOrigin, isDemo, onClose }: TeamDialogProps) {
+export function TeamDialog({ board, actions, teamApi, linkOrigin, onClose }: TeamDialogProps) {
   const [members, setMembers] = useState<TeamMember[] | null>(null);
   const [link, setLink] = useState<{ person: string; url: string } | null>(null);
   const [copied, setCopied] = useState(false);
@@ -83,9 +82,7 @@ export function TeamDialog({ board, actions, teamApi, linkOrigin, isDemo, onClos
           <p className="text-ink-muted mt-0.5 text-xs">
             {canManage
               ? 'Choose what each person sees, then send them their sign-in link.'
-              : isDemo
-                ? 'Connect to your board to give people a sign-in.'
-                : 'Only the owner or an admin can choose what each person sees.'}
+              : 'Connect to your board to give people a sign-in.'}
           </p>
           <ul className="mt-3 divide-y divide-[var(--border-subtle)]">
             {board.people.map((person) => {
@@ -134,7 +131,7 @@ export function TeamDialog({ board, actions, teamApi, linkOrigin, isDemo, onClos
                         )}
                       </>
                     )}
-                    {(canManage || isDemo) && (
+                    {canManage && (
                       <button
                         type="button"
                         aria-label={`Remove ${person}`}

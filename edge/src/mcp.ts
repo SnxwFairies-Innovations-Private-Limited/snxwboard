@@ -48,6 +48,14 @@ import {
 import { REPEAT_RULES } from "./recurrence";
 import { RATE_LIMITED_MESSAGE, takeRateLimit } from "./ratelimit";
 import { listProjectsWithCounts, searchWorkspaceData } from "./workspace";
+import {
+  DocumentError,
+  deleteDocument,
+  getDocumentByKey,
+  listDocuments,
+  saveDocument,
+  searchDocuments,
+} from "./documents";
 
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
 const RATE_LIMITED_CODE = -32029;
@@ -329,6 +337,83 @@ const TOOLS: ToolDefinition[] = [
         update: { type: "string", maxLength: 1000, description: "Progress update to post on the task" },
       },
       required: ["task_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "save_document",
+    description:
+      "Create or upsert an unstructured document in the shared snxwboard document and agent-memory layer. Use this instead of writing .md files. Upserts when slug or id matches an existing document. Body up to 100 KiB.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Optional existing document id to update" },
+        slug: { type: "string", description: "Stable slug for upsert (e.g. project-notes)" },
+        title: { type: "string", maxLength: 300 },
+        body: { type: "string", maxLength: 102400, description: "Document content, markdown welcome (max 100 KiB)" },
+        tags: { type: "array", items: { type: "string", maxLength: 64 } },
+        folder: { type: "string", maxLength: 80, description: "Category/folder for library grouping" },
+        category: { type: "string", maxLength: 80, description: "Alias of folder" },
+        pinned: { type: "boolean" },
+        source_agent: { type: "string", maxLength: 120, description: "Agent or author that saved the document" },
+        project_id: { type: "string", maxLength: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_document",
+    description: "Read a shared document by id or slug.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        slug: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_documents",
+    description: "List shared documents, newest or pinned first, filtered by tag, category/folder, project or pinned state.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tag: { type: "string" },
+        category: { type: "string" },
+        folder: { type: "string" },
+        project_id: { type: "string" },
+        pinned: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "search_documents",
+    description: "Full-text search across shared document titles, bodies and tags.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        tag: { type: "string" },
+        category: { type: "string" },
+        project_id: { type: "string" },
+        pinned: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "delete_document",
+    description: "Delete a shared document by id or slug.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        slug: { type: "string" },
+      },
       additionalProperties: false,
     },
   },
@@ -840,6 +925,29 @@ async function updateCompanyTaskTool(env: Env, identity: Identity, args: Record<
   return runTaskTool(() => updateCompanyTask(env, identity, id, fields));
 }
 
+async function runDocumentTool(run: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof DocumentError) {
+      const rpcCode = err.status === 400 ? -32602 : err.status === 404 ? -32024 : -32023;
+      const httpStatus = err.status === 400 ? 200 : err.status;
+      throw new McpToolError(rpcCode, err.message, httpStatus, {
+        status: err.status === 400 ? 400 : err.status,
+        reason: err.code,
+      });
+    }
+    throw err;
+  }
+}
+
+function documentKey(args: Record<string, unknown>): { id?: string | null; slug?: string | null } {
+  const id = asString(args.id) || null;
+  const slug = asString(args.slug) || null;
+  if (!id && !slug) throw new McpToolError(-32602, "id or slug is required", 200);
+  return { id, slug };
+}
+
 const HANDLERS: Record<
   string,
   (env: Env, identity: Identity, args: Record<string, unknown>) => Promise<unknown>
@@ -861,6 +969,48 @@ const HANDLERS: Record<
   list_company_tasks: (env, _identity, args) => runTaskTool(() => queryCompanyTasks(env, args)),
   create_company_task: (env, identity, args) => runTaskTool(() => createCompanyTask(env, identity, args)),
   update_company_task: (env, identity, args) => updateCompanyTaskTool(env, identity, args),
+  save_document: (env, identity, args) => runDocumentTool(() => saveDocument(env, identity, args)),
+  read_document: (env, _identity, args) =>
+    runDocumentTool(async () => {
+      const key = documentKey(args);
+      const document = await getDocumentByKey(env, key);
+      if (!document) {
+        throw new DocumentError(404, "not_found", "Document not found");
+      }
+      return { document };
+    }),
+  list_documents: (env, _identity, args) =>
+    runDocumentTool(async () => {
+      const pinned = typeof args.pinned === "boolean" ? args.pinned : undefined;
+      const limit = args.limit !== undefined ? Number(args.limit) : undefined;
+      const documents = await listDocuments(env, {
+        tag: asString(args.tag) || undefined,
+        category: asString(args.category) || asString(args.folder) || undefined,
+        project_id: asString(args.project_id) || undefined,
+        pinned,
+        limit: Number.isInteger(limit) ? limit : undefined,
+      });
+      return { documents };
+    }),
+  search_documents: (env, _identity, args) =>
+    runDocumentTool(async () => {
+      const query = asString(args.query);
+      const pinned = typeof args.pinned === "boolean" ? args.pinned : undefined;
+      const limit = args.limit !== undefined ? Number(args.limit) : undefined;
+      const documents = await searchDocuments(env, query, {
+        tag: asString(args.tag) || undefined,
+        category: asString(args.category) || asString(args.folder) || undefined,
+        project_id: asString(args.project_id) || undefined,
+        pinned,
+        limit: Number.isInteger(limit) ? limit : undefined,
+      });
+      return { query, documents };
+    }),
+  delete_document: (env, identity, args) =>
+    runDocumentTool(async () => {
+      const key = documentKey(args);
+      return deleteDocument(env, identity, key);
+    }),
 };
 
 async function dispatch(request: RpcRequest, identity: Identity, env: Env): Promise<DispatchResult> {
@@ -883,7 +1033,7 @@ async function dispatch(request: RpcRequest, identity: Identity, env: Env): Prom
       },
       serverInfo: { name: "snxwboard-edge", version: "0.1.0" },
       instructions:
-        "Use whats_running before touching a repo another agent may hold. Claim a card with its current version; post messages with post_message.",
+        "Use whats_running before touching a repo another agent may hold. Claim a card with its current version; post messages with post_message. Save unstructured notes, research and memory with save_document instead of creating .md files.",
     });
   }
   if (method === "ping") return rpcResult(id, {});

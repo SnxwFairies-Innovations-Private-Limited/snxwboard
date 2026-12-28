@@ -37,7 +37,6 @@ const LIVE_CONFIG: ConnectionConfig = {
   authMode: 'bearer',
   ownerHandle: '@owner',
   localDaemonUrl: 'http://127.0.0.1:7766',
-  demoMode: false,
 };
 
 function setupMockApi(cards: EdgeCardRecord[]) {

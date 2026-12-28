@@ -22,7 +22,7 @@ import {
   DEMO_STANDUP,
   DEMO_TEMPLATES,
   DEMO_WORK_LOGS,
-} from '../lib/demoData';
+} from './fixtures/data';
 
 describe('consolidated cockpit views', () => {
   it('renders ops feed and factory pipeline and neutralizes unsafe links/scripts', () => {
