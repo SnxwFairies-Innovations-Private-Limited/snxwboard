@@ -6,6 +6,7 @@ import {
   SESSION_TTL_SECONDS,
   buildCookieHeader,
   clearSessionCookieHeader,
+  constantTimeEqual,
   identityForEmail,
   parseBearer,
   parseCookieValue,
@@ -255,7 +256,7 @@ async function exchangeGoogle(
   if (typeof claims.exp !== "number" || claims.exp <= Math.floor(Date.now() / 1000)) {
     return { error: "oauth_exchange_failed" };
   }
-  if (claims.email_verified === false) return { error: "email_not_verified" };
+  if (claims.email_verified !== true) return { error: "email_not_verified" };
   const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
   if (!email || !EMAIL_RE.test(email)) return { error: "oauth_exchange_failed" };
   return { email };
@@ -313,22 +314,12 @@ async function exchangeGithub(
         entry !== null &&
         typeof (entry as { email?: unknown }).email === "string",
     );
-    const verified = entries.filter((entry) => entry.verified !== false);
+    const verified = entries.filter((entry) => entry.verified === true);
     const chosen = verified.find((entry) => entry.primary) ?? verified[0];
     if (chosen) email = chosen.email.trim().toLowerCase();
   }
-  if (!email) {
-    try {
-      const userResponse = await fetch("https://api.github.com/user", { headers });
-      if (userResponse.ok) {
-        const user = (await userResponse.json()) as { email?: unknown };
-        if (typeof user.email === "string") email = user.email.trim().toLowerCase();
-      }
-    } catch {
-      // No verified email available; fail closed below.
-    }
-  }
-  if (!email || !EMAIL_RE.test(email)) return { error: "email_unavailable" };
+  if (!email) return { error: "email_not_verified" };
+  if (!EMAIL_RE.test(email)) return { error: "email_unavailable" };
   return { email };
 }
 
@@ -382,7 +373,7 @@ function providerCallback(provider: OAuthProvider) {
     const stateValue = parseCookieValue(c.req.header("cookie") ?? null, OAUTH_STATE_COOKIE_NAME);
     const stored = await readState(secret, stateValue);
     const queryState = c.req.query("state") ?? "";
-    if (!stored || stored.provider !== provider || stored.state !== queryState) {
+    if (!stored || stored.provider !== provider || !constantTimeEqual(stored.state, queryState)) {
       return jsonError(c, 400, "invalid_state", "OAuth state is missing, expired or invalid");
     }
     const code = c.req.query("code") ?? "";

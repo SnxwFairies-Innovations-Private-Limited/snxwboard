@@ -7,7 +7,7 @@ function base64Url(value: string): string {
   return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function googleIdToken(email: string, aud: string): string {
+function googleIdToken(email: string, aud: string, overrides: Record<string, unknown> = {}): string {
   const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const payload = base64Url(
     JSON.stringify({
@@ -16,6 +16,7 @@ function googleIdToken(email: string, aud: string): string {
       email,
       email_verified: true,
       exp: Math.floor(Date.now() / 1000) + 3600,
+      ...overrides,
     }),
   );
   return `${header}.${payload}.signature`;
@@ -195,6 +196,103 @@ describe("OAuth cookie sessions", () => {
     expect(body.email).toBe("teammate@example.com");
     expect(body.handle).toBe("@teammate");
     expect(body.role).toBe("admin");
+  });
+
+  it("rejects Google tokens unless email_verified is exactly true", async () => {
+    const { env, db } = createTestContext();
+    const configured = oauthEnv(env);
+    const overridesCases: Record<string, unknown>[] = [
+      { email_verified: undefined },
+      { email_verified: "false" },
+      { email_verified: false },
+    ];
+    for (const overrides of overridesCases) {
+      const start = await call(app, configured, "/v1/auth/google/start");
+      const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
+      const stateCookie = cookiePair(start.headers.get("set-cookie"), "snxw_oauth_state")!;
+
+      globalThis.fetch = (async () =>
+        Response.json({
+          access_token: "google-token",
+          id_token: googleIdToken("owner@example.com", "google-client-id", overrides),
+        })) as typeof fetch;
+      const callback = await call(
+        app,
+        configured,
+        `/v1/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`,
+        { headers: { cookie: stateCookie } },
+      );
+      expect(callback.status).toBe(403);
+      const body = (await callback.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("email_not_verified");
+      expect(callback.headers.get("set-cookie") ?? "").not.toContain("snxw_session=");
+    }
+    expect(db.query("SELECT * FROM identities")).toHaveLength(0);
+  });
+
+  it("rejects GitHub sign-in without a verified email and never falls back to /user", async () => {
+    const { env, db } = createTestContext();
+    const configured = oauthEnv(env);
+    const emailCases: unknown[] = [
+      [{ email: "owner@example.com", primary: true, verified: false }],
+      [{ email: "owner@example.com", primary: true }],
+      [],
+    ];
+    for (const emails of emailCases) {
+      const start = await call(app, configured, "/v1/auth/github/start");
+      const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
+      const stateCookie = cookiePair(start.headers.get("set-cookie"), "snxw_oauth_state")!;
+      const fetched: string[] = [];
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetched.push(url);
+        if (url === "https://github.com/login/oauth/access_token") {
+          return Response.json({ access_token: "gh-token" });
+        }
+        if (url === "https://api.github.com/user/emails") {
+          return Response.json(emails);
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }) as typeof fetch;
+
+      const callback = await call(
+        app,
+        configured,
+        `/v1/auth/github/callback?code=gh-code&state=${encodeURIComponent(state)}`,
+        { headers: { cookie: stateCookie } },
+      );
+      expect(callback.status).toBe(403);
+      const body = (await callback.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("email_not_verified");
+      expect(callback.headers.get("set-cookie") ?? "").not.toContain("snxw_session=");
+      expect(fetched).not.toContain("https://api.github.com/user");
+    }
+    expect(db.query("SELECT * FROM identities")).toHaveLength(0);
+  });
+
+  it("rejects a mismatched OAuth state before exchanging the code", async () => {
+    const { env } = createTestContext();
+    const configured = oauthEnv(env);
+    const start = await call(app, configured, "/v1/auth/google/start");
+    const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
+    const stateCookie = cookiePair(start.headers.get("set-cookie"), "snxw_oauth_state")!;
+    let fetched = false;
+    globalThis.fetch = (async () => {
+      fetched = true;
+      throw new Error("fetch should not run");
+    }) as typeof fetch;
+
+    const callback = await call(
+      app,
+      configured,
+      `/v1/auth/google/callback?code=test-code&state=${encodeURIComponent(`${state}mismatch`)}`,
+      { headers: { cookie: stateCookie } },
+    );
+    expect(callback.status).toBe(400);
+    const body = (await callback.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("invalid_state");
+    expect(fetched).toBe(false);
   });
 
   it("keeps bearer token auth working for agents and denies builder stream access to another handle", async () => {
