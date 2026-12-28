@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import type { AppEnv, Env, OpsDigestRow, OpsEventRow } from "./types";
-import { isPrivileged } from "./auth";
+import { DEVICE_TOKEN_PREFIX, isPrivileged, parseBearer } from "./auth";
+import { deriveDeviceOpsSecret, resolveDeviceBearer, deviceAuthServerKey } from "./device_auth";
 import { broadcast } from "./core";
 import {
   PayloadTooLargeError,
@@ -230,32 +231,39 @@ export async function listNormalizedOpsEvents(
     repo?: string;
     severity?: string;
     unresolved?: boolean;
+    workspaceId?: string;
   } = {},
 ): Promise<NormalizedOpsView[]> {
   const limit = opts.limit ?? 100;
   const fetchLimit = Math.min(500, Math.max(limit * 2, 100));
   const afterSeq = opts.afterSeq ?? 0;
+  const workspaceId = opts.workspaceId?.trim() || "workspace";
 
   const rows = await env.DB.prepare(
     afterSeq > 0
       ? `SELECT seq, id, type, source, payload, received_at
            FROM ops_events
-          WHERE seq > ?
+          WHERE workspace_id = ? AND seq > ?
           ORDER BY seq ASC
           LIMIT ?`
       : `SELECT seq, id, type, source, payload, received_at
            FROM ops_events
+          WHERE workspace_id = ?
           ORDER BY seq DESC
           LIMIT ?`,
   )
-    .bind(...(afterSeq > 0 ? [afterSeq, fetchLimit] : [fetchLimit]))
+    .bind(...(afterSeq > 0 ? [workspaceId, afterSeq, fetchLimit] : [workspaceId, fetchLimit]))
     .all<OpsEventRow>();
 
   const rawRows = rows.results ?? [];
   const resolvedIds = new Set<string>();
   const resolverRows = await env.DB.prepare(
-    `SELECT payload FROM ops_events WHERE payload LIKE '%"resolves"%' ORDER BY seq DESC LIMIT 500`,
-  ).all<{ payload: string }>();
+    `SELECT payload FROM ops_events
+      WHERE workspace_id = ? AND payload LIKE '%"resolves"%'
+      ORDER BY seq DESC LIMIT 500`,
+  )
+    .bind(workspaceId)
+    .all<{ payload: string }>();
   for (const r of resolverRows.results ?? []) {
     const parsed = safeParseJson(r.payload);
     if (isRecord(parsed) && typeof parsed.resolves === "string" && parsed.resolves.trim()) {
@@ -286,18 +294,19 @@ export async function listNormalizedOpsEvents(
   return items.slice(0, limit);
 }
 
-export async function computeFactorySummary(env: Env, windowHours = 24) {
+export async function computeFactorySummary(env: Env, windowHours = 24, workspaceId = "workspace") {
   const safeWindow = Math.max(1, Math.min(168, windowHours));
   const cutoffIso = new Date(Date.now() - safeWindow * 3_600_000).toISOString();
+  const workspace = workspaceId.trim() || "workspace";
 
   const recentRows = await env.DB.prepare(
     `SELECT seq, id, type, source, payload, received_at
        FROM ops_events
-      WHERE received_at >= ?
+      WHERE workspace_id = ? AND received_at >= ?
       ORDER BY seq DESC
       LIMIT 500`,
   )
-    .bind(cutoffIso)
+    .bind(workspace, cutoffIso)
     .all<OpsEventRow>();
 
   const resolvedIds = new Set<string>();
@@ -340,9 +349,10 @@ export async function computeFactorySummary(env: Env, windowHours = 24) {
     `SELECT
        SUM(CASE WHEN status = 'review' AND (snoozed_until IS NULL OR snoozed_until <= ?) THEN 1 ELSE 0 END) AS review_count,
        SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS blocked_count
-     FROM cards`,
+     FROM cards
+     WHERE workspace_id = ?`,
   )
-    .bind(nowIso())
+    .bind(nowIso(), workspace)
     .first<{ review_count: number | null; blocked_count: number | null }>();
 
   const unresolvedNeedsYou = events.filter((e) => !e.resolved && (e.kind === "needs_you" || e.severity === "you")).length;
@@ -381,9 +391,35 @@ export async function computeFactorySummary(env: Env, windowHours = 24) {
 }
 
 export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
-  const secret = c.env.OPS_INGEST_SECRET;
-  if (!secret || !secret.trim()) {
-    return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
+  let secret = "";
+  let workspaceId = "workspace";
+  let deviceId: string | null = null;
+  const authorization = c.req.header("authorization") ?? null;
+  if (authorization !== null) {
+    const bearer = parseBearer(authorization);
+    if (!bearer || !bearer.startsWith(DEVICE_TOKEN_PREFIX)) {
+      return jsonError(c, 401, "unauthorized", "Invalid device bearer token");
+    }
+    const device = await resolveDeviceBearer(c.env, bearer);
+    if (!device) {
+      return jsonError(c, 401, "unauthorized", "Unknown or revoked device token");
+    }
+    if (!deviceAuthServerKey(c.env)) {
+      return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
+    }
+    const derived = await deriveDeviceOpsSecret(c.env, device);
+    if (!derived) {
+      return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
+    }
+    secret = derived;
+    workspaceId = device.workspace_id || "workspace";
+    deviceId = device.id;
+  } else {
+    const configured = c.env.OPS_INGEST_SECRET;
+    if (!configured || !configured.trim()) {
+      return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
+    }
+    secret = configured;
   }
 
   const verified = await verifySignedBody(
@@ -431,9 +467,9 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
 
   const statements = events.map((event) =>
     c.env.DB.prepare(
-      `INSERT OR IGNORE INTO ops_events (id, type, source, payload, received_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).bind(event.id, event.type, event.source, JSON.stringify(event.payload), event.receivedAt),
+      `INSERT OR IGNORE INTO ops_events (workspace_id, id, type, source, payload, received_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).bind(workspaceId, event.id, event.type, event.source, JSON.stringify(event.payload), event.receivedAt),
   );
 
   const results: Array<{
@@ -456,15 +492,31 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
   });
 
   if (inserted.length > 0) {
-    await broadcast(c.env, "ops", {
-      events: inserted.map((event) => ({
-        id: event.id,
-        type: event.type,
-        source: event.source,
-        payload: event.payload,
-        received_at: event.receivedAt,
-      })),
-    });
+    await broadcast(
+      c.env,
+      "ops",
+      {
+        events: inserted.map((event) => ({
+          id: event.id,
+          type: event.type,
+          source: event.source,
+          payload: event.payload,
+          received_at: event.receivedAt,
+        })),
+      },
+      workspaceId,
+    );
+  }
+  if (deviceId) {
+    const now = nowIso();
+    const cutoff = new Date(Date.now() - 60_000).toISOString();
+    await c.env.DB.prepare(
+      `UPDATE devices SET last_seen_at = ?, updated_at = ?
+        WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL
+          AND (last_seen_at IS NULL OR last_seen_at < ?)`,
+    )
+      .bind(now, now, deviceId, workspaceId, cutoff)
+      .run();
   }
 
   return c.json({
@@ -494,22 +546,23 @@ export async function handleListOpsEvents(c: Context<AppEnv>): Promise<Response>
     repo: repo?.trim() || undefined,
     severity: severity?.trim() || undefined,
     unresolved,
+    workspaceId: c.get("identity").workspace_id,
   });
   return c.json({ events });
 }
 
 export async function handleOpsSummary(c: Context<AppEnv>): Promise<Response> {
   const windowHours = parsePositiveInt(c.req.query("window_hours"), 24, 1, 168);
-  const summary = await computeFactorySummary(c.env, windowHours);
+  const summary = await computeFactorySummary(c.env, windowHours, c.get("identity").workspace_id);
   return c.json({ summary });
 }
 
 export async function handleListOpsDigests(c: Context<AppEnv>): Promise<Response> {
   const limit = parsePositiveInt(c.req.query("limit"), 30, 1, 100);
   const rows = await c.env.DB.prepare(
-    `SELECT * FROM ops_digests ORDER BY date DESC, updated_at DESC LIMIT ?`,
+    `SELECT * FROM ops_digests WHERE workspace_id = ? ORDER BY date DESC, updated_at DESC LIMIT ?`,
   )
-    .bind(limit)
+    .bind(c.get("identity").workspace_id, limit)
     .all<OpsDigestRow>();
   const digests = (rows.results ?? []).map((row) => ({
     ...row,
@@ -522,6 +575,7 @@ export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Respons
   const sigHeader = c.req.header("x-ops-signature");
   let parsed: Record<string, unknown> | null = null;
   let actorSource: string | null = null;
+  let workspaceId = "workspace";
 
   if (sigHeader) {
     const secret = c.env.OPS_INGEST_SECRET;
@@ -548,6 +602,7 @@ export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Respons
     if (!isPrivileged(identity)) {
       return jsonError(c, 403, "forbidden", "Only owner or admin may post ops digests");
     }
+    workspaceId = identity.workspace_id;
     try {
       const raw = await readCappedBody(c.req.raw, MAX_BODY_BYTES);
       const json = JSON.parse(new TextDecoder().decode(raw));
@@ -574,8 +629,8 @@ export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Respons
   const now = nowIso();
 
   const row = await c.env.DB.prepare(
-    `INSERT INTO ops_digests (id, date, title, summary, items_json, source, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO ops_digests (workspace_id, id, date, title, summary, items_json, source, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        date = excluded.date,
        title = excluded.title,
@@ -583,14 +638,16 @@ export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Respons
        items_json = excluded.items_json,
        source = excluded.source,
        updated_at = excluded.updated_at
+     WHERE ops_digests.workspace_id = excluded.workspace_id
      RETURNING *`,
   )
-    .bind(id, date, title, summary, JSON.stringify(items), source, now, now)
+    .bind(workspaceId, id, date, title, summary, JSON.stringify(items), source, now, now)
     .first<OpsDigestRow>();
 
-  const digest = row ? { ...row, items } : null;
-  if (digest) {
-    await broadcast(c.env, "ops_digest", { digest });
+  if (!row) {
+    return jsonError(c, 409, "conflict", "Digest id is already used by another workspace");
   }
+  const digest = { ...row, items };
+  await broadcast(c.env, "ops_digest", { digest }, workspaceId);
   return c.json({ digest });
 }

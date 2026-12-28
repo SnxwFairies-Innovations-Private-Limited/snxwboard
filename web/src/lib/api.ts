@@ -32,6 +32,8 @@ import type {
   CreateTemplatePayload,
   CreateWorkLogPayload,
   DecisionPayload,
+  DeviceAuthInfo,
+  DeviceRecord,
   DecisionResponse,
   DispatchSandboxPayload,
   DispatchSandboxResponse,
@@ -500,6 +502,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
   private readonly token?: string;
   private readonly authMode: AuthMode;
   private readonly fetchImpl: typeof fetch;
+  private readonly usesDefaultFetch: boolean;
 
   constructor(options: ApiClientOptions) {
     const normalized = sanitizeApiBaseUrl(options.baseUrl);
@@ -509,6 +512,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
     this.baseUrl = normalized;
     this.token = options.token?.trim() || undefined;
     this.authMode = options.authMode ?? 'bearer';
+    this.usesDefaultFetch = options.fetchImpl === undefined;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -534,9 +538,12 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const hasBody = init.body !== undefined;
-    const headers = this.buildHeaders(
-      hasBody ? { 'Content-Type': 'application/json' } : undefined,
-    );
+    const method = (init.method ?? 'GET').toUpperCase();
+    const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+    const headers = this.buildHeaders({
+      ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+      ...(mutating ? { 'X-Snxw-Csrf': '1' } : {}),
+    });
 
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       ...init,
@@ -1154,6 +1161,50 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
     return this.send('GET', '/v1/auth/me');
   }
 
+  getDeviceAuthInfo(code: string): Promise<DeviceAuthInfo> {
+    return this.request<DeviceAuthInfo>(
+      `/v1/auth/device/info?code=${encodeURIComponent(code)}`,
+      { method: 'GET' },
+    );
+  }
+
+  async approveDeviceAuth(code: string): Promise<{ approved: boolean; device: DeviceRecord }> {
+    return this.request<{ approved: boolean; device: DeviceRecord }>('/v1/auth/device/approve', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  }
+
+  async denyDeviceAuth(code: string): Promise<{ denied: boolean }> {
+    return this.request<{ denied: boolean }>('/v1/auth/device/deny', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  }
+
+  async getDevices(includeRevoked = false): Promise<DeviceRecord[]> {
+    const suffix = includeRevoked ? '?include_revoked=1' : '';
+    const raw = await this.request<{ devices?: DeviceRecord[] }>(`/v1/devices${suffix}`, {
+      method: 'GET',
+    });
+    return Array.isArray(raw?.devices) ? raw.devices : [];
+  }
+
+  async revokeDevice(id: string): Promise<{ revoked: boolean; id: string }> {
+    return this.request<{ revoked: boolean; id: string }>(
+      `/v1/devices/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async createWsTicket(): Promise<string> {
+    const raw = await this.request<{ ticket?: unknown }>('/v1/inbox/ws-ticket', { method: 'POST' });
+    if (typeof raw?.ticket !== 'string' || !raw.ticket) {
+      throw new ApiError(502, 'WebSocket ticket unavailable');
+    }
+    return raw.ticket;
+  }
+
   async logout(): Promise<void> {
     await this.send('POST', '/v1/auth/logout');
   }
@@ -1195,9 +1246,141 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
     let closed = false;
     let authRejected = false;
     let retries = 0;
+    let useWebSocket = this.usesDefaultFetch && typeof WebSocket !== 'undefined';
+    let activeSocket: WebSocket | null = null;
+
+    const wait = (ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+
+    const buildWsUrl = (ticket: string | null): string => {
+      const wsBase = this.baseUrl.replace(/^http/i, 'ws');
+      const params = new URLSearchParams({ handle: options.handle });
+      if (parser.lastEventId && /^\d+$/.test(parser.lastEventId)) {
+        params.set('lastEventId', parser.lastEventId);
+      }
+      if (ticket) params.set('ticket', ticket);
+      return `${wsBase}/v1/inbox/ws?${params.toString()}`;
+    };
+
+    const runWsSession = async (): Promise<{ opened: boolean; authRejected: boolean }> => {
+      let ticket: string | null = null;
+      if (this.authMode === 'bearer' && this.token) {
+        try {
+          ticket = await this.createWsTicket();
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            return { opened: false, authRejected: true };
+          }
+          return { opened: false, authRejected: false };
+        }
+      }
+      if (closed || controller.signal.aborted) return { opened: false, authRejected: false };
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(buildWsUrl(ticket));
+      } catch {
+        return { opened: false, authRejected: false };
+      }
+      activeSocket = ws;
+      options.onStatusChange?.(retries === 0 ? 'connecting' : 'reconnecting');
+      return await new Promise((resolve) => {
+        let opened = false;
+        let settled = false;
+        let openTimer: ReturnType<typeof setTimeout> | undefined;
+        let pingTimer: ReturnType<typeof setInterval> | undefined;
+        const finish = (authError = false) => {
+          if (settled) return;
+          settled = true;
+          if (openTimer !== undefined) clearTimeout(openTimer);
+          if (pingTimer !== undefined) clearInterval(pingTimer);
+          if (activeSocket === ws) activeSocket = null;
+          try {
+            ws.close();
+          } catch {
+          }
+          resolve({ opened, authRejected: authError });
+        };
+        openTimer = setTimeout(() => {
+          if (!opened) finish();
+        }, 5000);
+        ws.onopen = () => {
+          if (closed || controller.signal.aborted) {
+            finish();
+            return;
+          }
+          opened = true;
+          if (openTimer !== undefined) clearTimeout(openTimer);
+          retries = 0;
+          options.onStatusChange?.('connected');
+          pingTimer = setInterval(() => {
+            try {
+              ws.send('ping');
+            } catch {
+            }
+          }, 25000);
+        };
+        ws.onmessage = (event: MessageEvent) => {
+          if (closed || controller.signal.aborted) return;
+          if (typeof event.data !== 'string') return;
+          let frame: unknown;
+          try {
+            frame = JSON.parse(event.data);
+          } catch {
+            return;
+          }
+          if (!isRecord(frame) || typeof frame.event !== 'string') return;
+          if (frame.event === 'ready') return;
+          if (!('data' in frame)) return;
+          const id =
+            typeof frame.id === 'number'
+              ? String(frame.id)
+              : typeof frame.id === 'string'
+                ? frame.id
+                : undefined;
+          if (id && /^\d+$/.test(id)) parser.lastEventId = id;
+          options.onEvent({
+            ...(id ? { id } : {}),
+            event: frame.event,
+            data: typeof frame.data === 'string' ? frame.data : JSON.stringify(frame.data),
+          });
+        };
+        ws.onerror = () => {
+        };
+        ws.onclose = () => finish();
+      });
+    };
 
     const run = async (): Promise<void> => {
       while (!closed && !controller.signal.aborted) {
+        if (useWebSocket) {
+          const result = await runWsSession();
+          if (closed || controller.signal.aborted) break;
+          if (result.authRejected) {
+            authRejected = true;
+            options.onError?.(new ApiError(401, 'WebSocket ticket rejected', 'Signed out / token rejected'));
+            options.onStatusChange?.('auth_error');
+            break;
+          }
+          if (result.opened) {
+            retries += 1;
+            if (retries > maxRetries) break;
+            options.onStatusChange?.('reconnecting');
+            await wait(computeReconnectDelayMs(retries, reconnectDelayMs, maxReconnectDelayMs));
+            continue;
+          }
+          useWebSocket = false;
+        }
+
         options.onStatusChange?.(retries === 0 ? 'connecting' : 'reconnecting');
 
         try {
@@ -1259,17 +1442,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
 
         options.onStatusChange?.('reconnecting');
         const backoff = computeReconnectDelayMs(retries, reconnectDelayMs, maxReconnectDelayMs);
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, backoff);
-          controller.signal.addEventListener(
-            'abort',
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-        });
+        await wait(backoff);
       }
 
       if (!authRejected) {
@@ -1283,6 +1456,10 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
       close: () => {
         closed = true;
         controller.abort();
+        try {
+          activeSocket?.close();
+        } catch {
+        }
       },
       getLastEventId: () => parser.lastEventId,
     };

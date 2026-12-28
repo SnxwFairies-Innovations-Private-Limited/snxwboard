@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/snxwfairies/snxwboard/internal/config"
 	"github.com/snxwfairies/snxwboard/internal/fold"
 	"github.com/snxwfairies/snxwboard/internal/redact"
 	"github.com/snxwfairies/snxwboard/internal/store"
@@ -70,6 +71,36 @@ func ConfigFromEnv() Config {
 	}
 }
 
+func LoadConfig(dir string) Config {
+	var cfg Config
+	if dir != "" {
+		if env, err := config.LoadCloudEnv(dir); err == nil {
+			cfg.CloudURL = strings.TrimSpace(env.CloudURL)
+			cfg.Token = strings.TrimSpace(env.CloudToken)
+			cfg.OpsSecret = strings.TrimSpace(env.OpsSecret)
+			cfg.Handle = strings.TrimSpace(env.Handle)
+			cfg.MachineID = strings.TrimSpace(env.MachineID)
+		}
+	}
+	fromEnv := ConfigFromEnv()
+	if fromEnv.CloudURL != "" {
+		cfg.CloudURL = fromEnv.CloudURL
+	}
+	if fromEnv.Token != "" {
+		cfg.Token = fromEnv.Token
+	}
+	if fromEnv.OpsSecret != "" {
+		cfg.OpsSecret = fromEnv.OpsSecret
+	}
+	if fromEnv.Handle != "" {
+		cfg.Handle = fromEnv.Handle
+	}
+	if fromEnv.MachineID != "" {
+		cfg.MachineID = fromEnv.MachineID
+	}
+	return cfg
+}
+
 func (c Config) Enabled() bool {
 	return strings.TrimSpace(c.CloudURL) != "" &&
 		strings.TrimSpace(c.Token) != "" &&
@@ -79,12 +110,13 @@ func (c Config) Enabled() bool {
 }
 
 type Options struct {
-	Sessions     func(ctx context.Context) ([]fold.Session, error)
-	Ingest       func(ctx context.Context, ev store.Event) error
-	HTTPClient   *http.Client
-	StreamClient *http.Client
-	Logger       *slog.Logger
-	Now          func() time.Time
+	Sessions        func(ctx context.Context) ([]fold.Session, error)
+	Ingest          func(ctx context.Context, ev store.Event) error
+	ConnectedAgents func() []string
+	HTTPClient      *http.Client
+	StreamClient    *http.Client
+	Logger          *slog.Logger
+	Now             func() time.Time
 }
 
 type OutboundItem struct {
@@ -104,12 +136,13 @@ type OpsEvent struct {
 }
 
 type PresencePayload struct {
-	Handle       string `json:"handle"`
-	MachineID    string `json:"machine_id"`
-	Status       string `json:"status"`
-	Repo         string `json:"repo,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	ActiveCardID string `json:"active_card_id,omitempty"`
+	Handle          string   `json:"handle"`
+	MachineID       string   `json:"machine_id"`
+	Status          string   `json:"status"`
+	Repo            string   `json:"repo,omitempty"`
+	Branch          string   `json:"branch,omitempty"`
+	ActiveCardID    string   `json:"active_card_id,omitempty"`
+	ConnectedAgents []string `json:"connected_agents,omitempty"`
 }
 
 type InboxMessage struct {
@@ -133,16 +166,17 @@ type InboxMessage struct {
 }
 
 type Bridge struct {
-	cfg          Config
-	baseURL      string
-	handle       string
-	machineID    string
-	sessionsFn   func(ctx context.Context) ([]fold.Session, error)
-	ingestFn     func(ctx context.Context, ev store.Event) error
-	httpClient   *http.Client
-	streamClient *http.Client
-	log          *slog.Logger
-	now          func() time.Time
+	cfg               Config
+	baseURL           string
+	handle            string
+	machineID         string
+	sessionsFn        func(ctx context.Context) ([]fold.Session, error)
+	ingestFn          func(ctx context.Context, ev store.Event) error
+	connectedAgentsFn func() []string
+	httpClient        *http.Client
+	streamClient      *http.Client
+	log               *slog.Logger
+	now               func() time.Time
 
 	outbox    chan OutboundItem
 	startOnce sync.Once
@@ -217,17 +251,18 @@ func New(cfg Config, opts Options) *Bridge {
 	}
 
 	return &Bridge{
-		cfg:          cfg,
-		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.CloudURL), "/"),
-		handle:       normalizeHandle(cfg.Handle),
-		machineID:    clipLen(strings.TrimSpace(cfg.MachineID), 200),
-		sessionsFn:   opts.Sessions,
-		ingestFn:     opts.Ingest,
-		httpClient:   opts.HTTPClient,
-		streamClient: opts.StreamClient,
-		log:          opts.Logger,
-		now:          opts.Now,
-		outbox:       make(chan OutboundItem, cfg.QueueSize),
+		cfg:               cfg,
+		baseURL:           strings.TrimRight(strings.TrimSpace(cfg.CloudURL), "/"),
+		handle:            normalizeHandle(cfg.Handle),
+		machineID:         clipLen(strings.TrimSpace(cfg.MachineID), 200),
+		sessionsFn:        opts.Sessions,
+		ingestFn:          opts.Ingest,
+		connectedAgentsFn: opts.ConnectedAgents,
+		httpClient:        opts.HTTPClient,
+		streamClient:      opts.StreamClient,
+		log:               opts.Logger,
+		now:               opts.Now,
+		outbox:            make(chan OutboundItem, cfg.QueueSize),
 	}
 }
 
@@ -386,11 +421,15 @@ func (b *Bridge) sendPresence(ctx context.Context) error {
 			sessions = s
 		}
 	}
-	payload := derivePresence(b.handle, b.machineID, sessions)
+	var agents []string
+	if b.connectedAgentsFn != nil {
+		agents = b.connectedAgentsFn()
+	}
+	payload := derivePresence(b.handle, b.machineID, sessions, agents)
 	return b.postBearerJSON(ctx, "/v1/presence", payload)
 }
 
-func derivePresence(handle, machineID string, sessions []fold.Session) PresencePayload {
+func derivePresence(handle, machineID string, sessions []fold.Session, connectedAgents []string) PresencePayload {
 	status := "online"
 	var primary *fold.Session
 	for i := range sessions {
@@ -408,9 +447,10 @@ func derivePresence(handle, machineID string, sessions []fold.Session) PresenceP
 		}
 	}
 	p := PresencePayload{
-		Handle:    handle,
-		MachineID: machineID,
-		Status:    status,
+		Handle:          handle,
+		MachineID:       machineID,
+		Status:          status,
+		ConnectedAgents: connectedAgents,
 	}
 	if primary != nil {
 		p.Repo = clipLen(strings.TrimSpace(primary.Repo), 500)
@@ -631,6 +671,9 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
+	if strings.TrimSpace(b.cfg.Token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(b.cfg.Token))
+	}
 	req.Header.Set(HeaderOpsTimestamp, ts)
 	req.Header.Set(HeaderOpsSignature, "sha256="+sig)
 

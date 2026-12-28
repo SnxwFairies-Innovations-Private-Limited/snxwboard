@@ -5,13 +5,15 @@ import { jsonError } from "./http";
 const WINDOW_MS = 60_000;
 const DEFAULT_LIMIT_PER_MIN = 120;
 const CLIP_LIMIT_PER_MIN = 20;
+const DEVICE_START_LIMIT_PER_MIN = 15;
+const DEVICE_POLL_LIMIT_PER_MIN = 90;
 const MAX_LIMIT_PER_MIN = 10_000;
 export const MAX_TRACKED_KEYS = 5_000;
 
 export const CLIP_PATH = "/v1/notes/clip";
 export const RATE_LIMITED_MESSAGE = "Too many requests";
 
-export type RateBucket = "general" | "clip";
+export type RateBucket = "general" | "clip" | "device_start" | "device_poll";
 
 const windows = new Map<string, number[]>();
 
@@ -56,7 +58,14 @@ export function takeRateLimit(
 ): number | null {
   const general = rateLimitPerMinute(env);
   if (general === 0 || cost < 1) return null;
-  const limit = bucket === "clip" ? Math.min(CLIP_LIMIT_PER_MIN, general) : general;
+  const limit =
+    bucket === "clip"
+      ? Math.min(CLIP_LIMIT_PER_MIN, general)
+      : bucket === "device_start"
+        ? Math.min(DEVICE_START_LIMIT_PER_MIN, general)
+        : bucket === "device_poll"
+          ? Math.min(DEVICE_POLL_LIMIT_PER_MIN, general)
+          : general;
   const key = `${bucket}:${handle.toLowerCase()}`;
   const cutoff = now - WINDOW_MS;
   const hits = (windows.get(key) ?? []).filter((at) => at > cutoff);

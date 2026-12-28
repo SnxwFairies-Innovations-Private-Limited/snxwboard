@@ -259,6 +259,7 @@ export interface PublishPresencePayload {
   repo?: string;
   branch?: string;
   active_card_id?: string;
+  connected_agents?: string[];
 }
 
 export interface PresenceNode {
@@ -326,11 +327,47 @@ export interface ConnectionConfig {
 
 export interface AuthMe {
   authenticated?: boolean;
+  id?: string;
   handle: string;
   email?: string | null;
   role: EdgeRole;
   board_view: 'full' | 'company' | 'mine';
   person: string | null;
+  workspace_id?: string;
+  device_id?: string | null;
+  device_name?: string | null;
+  machine_id?: string | null;
+  mcp_url?: string;
+  hosted_multi_tenant?: boolean;
+  auth_method?: string | null;
+}
+
+export interface DeviceAuthInfo {
+  device_name: string;
+  machine_id: string;
+  os: string;
+  arch: string;
+  expires_at: string;
+  status: 'pending';
+  scopes: string[];
+}
+
+export interface DeviceRecord {
+  id: string;
+  workspace_id: string;
+  device_name: string;
+  machine_id: string;
+  os: string;
+  arch: string;
+  handle: string;
+  connected_agents: string[];
+  last_seen_at: string | null;
+  created_at: string;
+  updated_at: string;
+  revoked_at: string | null;
+  online: boolean;
+  presence_status: EdgePresenceStatus;
+  presence_updated_at: string | null;
 }
 
 export interface SSEEvent {

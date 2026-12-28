@@ -4,6 +4,8 @@ export type Role = "owner" | "admin" | "builder" | "observer";
 
 export type BoardView = "full" | "company" | "mine";
 
+export type AuthMethod = "bearer" | "device" | "session" | "access" | "cookie";
+
 export interface Identity {
   id: string;
   handle: string;
@@ -12,12 +14,18 @@ export interface Identity {
   machine_id: string | null;
   board_view: BoardView;
   person: string | null;
+  workspace_id: string;
+  device_id?: string | null;
+  device_name?: string | null;
+  auth_method?: AuthMethod;
 }
 
 export interface Env {
   DB: D1Database;
   WORKSPACE_HUB: DurableObjectNamespace;
   OPS_INGEST_SECRET?: string;
+  HOSTED_MULTI_TENANT?: string;
+  SANDBOX_ENABLED?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   SANDBOX_DISPATCH_URL?: string;
   SANDBOX_DISPATCH_SECRET?: string;
@@ -55,6 +63,7 @@ export type AppEnv = {
 export interface MessageRow {
   seq: number;
   id: string;
+  workspace_id?: string;
   thread_id: string | null;
   card_id: string | null;
   from_handle: string;
@@ -77,6 +86,7 @@ export const CARD_PRIORITIES: readonly CardPriority[] = [
 
 export interface CardRow {
   id: string;
+  workspace_id?: string;
   title: string;
   description: string | null;
   status: CardStatus;
@@ -235,9 +245,49 @@ export interface CompanyTaskUpdateRow {
   created_at: string;
 }
 
+export interface DeviceRow {
+  id: string;
+  workspace_id: string;
+  owner_identity_id: string;
+  device_name: string;
+  machine_id: string;
+  os: string;
+  arch: string;
+  handle: string;
+  token_hash: string;
+  ops_secret_salt: string;
+  connected_agents: string;
+  last_seen_at: string | null;
+  created_at: string;
+  updated_at: string;
+  revoked_at: string | null;
+}
+
+export interface DeviceAuthRequestRow {
+  device_code_hash: string;
+  user_code_hash: string;
+  user_code_prefix: string;
+  device_name: string;
+  machine_id: string;
+  os: string;
+  arch: string;
+  status: "pending" | "approved" | "denied" | "consumed" | "expired";
+  interval_sec: number;
+  last_polled_at: string | null;
+  workspace_id: string | null;
+  approved_by_identity_id: string | null;
+  device_id: string | null;
+  grant_ciphertext: string | null;
+  created_at: string;
+  approved_at: string | null;
+  consumed_at: string | null;
+  expires_at: string;
+}
+
 export interface AuditEventRow {
   seq: number;
   id: string;
+  workspace_id?: string;
   actor: string;
   action: string;
   subject: string | null;
@@ -267,6 +317,7 @@ export interface StandardRow {
 
 export interface ScheduleRow {
   id: string;
+  workspace_id?: string;
   name: string | null;
   cron: string;
   from_handle: string;
@@ -292,6 +343,7 @@ export interface PresenceRow {
   active_card_id: string | null;
   updated_at: string;
   stale?: boolean;
+  connected_agents?: string[];
 }
 
 export const CARD_STATUSES: readonly CardStatus[] = [
@@ -325,6 +377,7 @@ export type SandboxRunStatus =
 
 export interface SandboxRunRow {
   id: string;
+  workspace_id?: string;
   card_id: string;
   actor: string;
   agent: string;

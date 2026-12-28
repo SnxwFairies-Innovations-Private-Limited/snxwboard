@@ -16,7 +16,9 @@
     { "pattern": "mcp.snxwboard.app", "custom_domain": true }
   ],
   "vars": {
-    "SANDBOX_CALLBACK_URL": "https://api.snxwboard.app/v1/sandbox/callback"
+    "SANDBOX_CALLBACK_URL": "https://api.snxwboard.app/v1/sandbox/callback",
+    "HOSTED_MULTI_TENANT": "true",
+    "SANDBOX_ENABLED": "false"
   },
   "d1_databases": [
     {
@@ -35,7 +37,7 @@
     { "tag": "v1", "new_sqlite_classes": ["WorkspaceHub"] }
   ],
   "triggers": {
-    "crons": ["* * * * *"]
+    "crons": ["*/5 * * * *"]
   },
   "observability": {
     "enabled": true

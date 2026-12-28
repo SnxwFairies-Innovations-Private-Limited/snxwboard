@@ -1,0 +1,779 @@
+import type { Context } from "hono";
+import type { AppEnv, DeviceAuthRequestRow, DeviceRow, Env, Identity, PresenceRow } from "./types";
+import { DEVICE_TOKEN_PREFIX, constantTimeEqual, isPrivileged, sha256Hex } from "./auth";
+import { parseAllowedOrigins } from "./cors";
+import { auditStmt, hubStub } from "./core";
+import { jsonError, newId, nowIso, readJsonObject } from "./http";
+import { webAppOrigin } from "./oauth";
+import { takeRateLimit } from "./ratelimit";
+
+const encoder = new TextEncoder();
+const USER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const USER_CODE_RE = /^SNXW[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+const DEVICE_CODE_TTL_SECONDS = 600;
+const DEFAULT_POLL_INTERVAL_SEC = 5;
+const DEVICE_SCOPES = ["presence", "ops_events", "inbox_sync", "mcp_read_write", "standards_read"];
+
+function randomHex(bytes: number): string {
+  const buf = crypto.getRandomValues(new Uint8Array(bytes));
+  return [...buf].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlDecodeBytes(value: string): Uint8Array<ArrayBuffer> {
+  const padded = value.replace(/-/g, "+").replace(/_/g, "/");
+  const withPadding = padded + "=".repeat((4 - (padded.length % 4)) % 4);
+  const binary = atob(withPadding);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+async function hmacSha256Hex(secret: string, input: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(input));
+  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function deviceAuthServerKey(env: Env): string | null {
+  const key = env.SESSION_SECRET?.trim() || env.OPS_INGEST_SECRET?.trim();
+  return key || null;
+}
+
+export async function deriveDeviceOpsSecret(
+  env: Env,
+  device: Pick<DeviceRow, "id" | "ops_secret_salt">,
+): Promise<string | null> {
+  const key = deviceAuthServerKey(env);
+  if (!key) return null;
+  return hmacSha256Hex(key, `snxw:device:ops:${device.id}:${device.ops_secret_salt}`);
+}
+
+async function grantCryptoKey(serverKey: string): Promise<CryptoKey> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(`snxw:device:grant:${serverKey}`));
+  return crypto.subtle.importKey("raw", new Uint8Array(digest), { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+}
+
+async function encryptGrant(serverKey: string, deviceCodeHash: string, grant: unknown): Promise<string> {
+  const key = await grantCryptoKey(serverKey);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: encoder.encode(deviceCodeHash) },
+    key,
+    encoder.encode(JSON.stringify(grant)),
+  );
+  return `${base64UrlEncodeBytes(iv)}.${base64UrlEncodeBytes(new Uint8Array(ciphertext))}`;
+}
+
+async function decryptGrant(serverKey: string, deviceCodeHash: string, sealed: string): Promise<Record<string, unknown>> {
+  const dot = sealed.indexOf(".");
+  if (dot <= 0 || dot >= sealed.length - 1) throw new Error("invalid grant envelope");
+  const iv = base64UrlDecodeBytes(sealed.slice(0, dot));
+  const ciphertext = base64UrlDecodeBytes(sealed.slice(dot + 1));
+  const key = await grantCryptoKey(serverKey);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv, additionalData: encoder.encode(deviceCodeHash) },
+    key,
+    ciphertext,
+  );
+  const parsed: unknown = JSON.parse(new TextDecoder().decode(plain));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("invalid grant payload");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export function normalizeUserCode(raw: string): string | null {
+  const normalized = raw.trim().toUpperCase().replace(/[\s-]+/g, "");
+  return USER_CODE_RE.test(normalized) ? normalized : null;
+}
+
+function formatUserCode(normalized: string): string {
+  return `${normalized.slice(0, 4)}-${normalized.slice(4, 8)}-${normalized.slice(8, 12)}`;
+}
+
+function generateUserCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  let out = "SNXW";
+  for (const byte of bytes) out += USER_CODE_ALPHABET[byte & 31];
+  return out;
+}
+
+export function isInteractiveBrowserIdentity(request: Request, identity: Identity): boolean {
+  if (request.headers.get("authorization") !== null) return false;
+  return identity.auth_method === "cookie" || identity.auth_method === "access";
+}
+
+function clientIp(request: Request): string {
+  const cf = request.headers.get("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || "unknown";
+}
+
+function requestApiOrigin(request: Request): string {
+  try {
+    return new URL(request.url).origin;
+  } catch {
+    return "https://api.snxwboard.app";
+  }
+}
+
+function deviceError(
+  c: Context<AppEnv>,
+  status: 400 | 401 | 403 | 404 | 409 | 410 | 429 | 503,
+  code: string,
+  message: string,
+  extra?: Record<string, unknown>,
+): Response {
+  return c.json({ error: { code, message, ...(extra ?? {}) } }, status);
+}
+
+function csrfOriginAllowed(c: Context<AppEnv>): boolean {
+  const origin = c.req.header("origin")?.trim();
+  if (!origin) return false;
+  if (origin === webAppOrigin(c.env)) return true;
+  return parseAllowedOrigins(c.env.CORS_ALLOWED_ORIGINS).has(origin);
+}
+
+function requireCsrf(
+  c: Context<AppEnv>,
+  options: { requireJson: boolean },
+): Response | null {
+  if (!csrfOriginAllowed(c)) {
+    return jsonError(c, 403, "csrf_origin_mismatch", "Request origin is not allowed");
+  }
+  if (options.requireJson) {
+    const contentType = (c.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+    if (contentType !== "application/json") {
+      return jsonError(c, 403, "csrf_header_required", "Content-Type: application/json and X-Snxw-Csrf: 1 are required");
+    }
+  }
+  if (c.req.header("x-snxw-csrf") !== "1") {
+    return jsonError(c, 403, "csrf_header_required", "X-Snxw-Csrf: 1 is required");
+  }
+  return null;
+}
+
+function rateLimitResponse(c: Context<AppEnv>, retryAfter: number): Response {
+  c.header("retry-after", String(retryAfter));
+  return jsonError(c, 429, "rate_limited", "Too many requests");
+}
+
+async function cleanupExpired(env: Env, now: string): Promise<void> {
+  await env.DB.prepare("DELETE FROM device_auth_requests WHERE expires_at <= ?").bind(now).run();
+}
+
+export async function handleDeviceStart(c: Context<AppEnv>): Promise<Response> {
+  const serverKey = deviceAuthServerKey(c.env);
+  if (!serverKey) {
+    return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
+  }
+  const limit = takeRateLimit(c.env, `device-start:${clientIp(c.req.raw)}`, "device_start");
+  if (limit !== null) return rateLimitResponse(c, limit);
+
+  const parsed = await readJsonObject(c, 32 * 1024);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.value;
+
+  const rawMachineId = typeof body.machine_id === "string" ? body.machine_id.trim() : "";
+  if (!rawMachineId) {
+    return jsonError(c, 400, "invalid_machine_id", "machine_id is required");
+  }
+  if (rawMachineId.length > 200) {
+    return jsonError(c, 400, "invalid_machine_id", "machine_id must be 200 characters or fewer");
+  }
+  const machineId = rawMachineId;
+  const deviceNameRaw = body.device_name === undefined || body.device_name === null ? "" : body.device_name;
+  if (typeof deviceNameRaw !== "string") {
+    return jsonError(c, 400, "invalid_device_name", "device_name must be a string");
+  }
+  const deviceNameTrimmed = deviceNameRaw.trim() || "snxw-device";
+  if (deviceNameTrimmed.length > 120) {
+    return jsonError(c, 400, "invalid_device_name", "device_name must be 120 characters or fewer");
+  }
+  const osRaw = body.os === undefined || body.os === null ? "" : body.os;
+  const archRaw = body.arch === undefined || body.arch === null ? "" : body.arch;
+  if (typeof osRaw !== "string" || typeof archRaw !== "string") {
+    return jsonError(c, 400, "invalid_platform", "os and arch must be strings");
+  }
+  const os = osRaw.trim();
+  const arch = archRaw.trim();
+  if (os.length > 40 || arch.length > 40) {
+    return jsonError(c, 400, "invalid_platform", "os and arch must be 40 characters or fewer");
+  }
+
+  const now = nowIso();
+  const nowMs = Date.parse(now);
+  await cleanupExpired(c.env, now);
+
+  const deviceCode = randomHex(32);
+  const deviceCodeHash = await sha256Hex(deviceCode);
+  const userCode = generateUserCode();
+  const userCodeDisplay = formatUserCode(userCode);
+  const userCodeHash = await sha256Hex(userCode);
+  const expiresAt = new Date(nowMs + DEVICE_CODE_TTL_SECONDS * 1000).toISOString();
+
+  await c.env.DB.prepare(
+    `INSERT INTO device_auth_requests
+       (device_code_hash, user_code_hash, user_code_prefix, device_name, machine_id, os, arch,
+        status, interval_sec, last_polled_at, workspace_id, approved_by_identity_id, device_id,
+        grant_ciphertext, created_at, approved_at, consumed_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, ?)`,
+  )
+    .bind(
+      deviceCodeHash,
+      userCodeHash,
+      userCodeDisplay.slice(0, 9),
+      deviceNameTrimmed,
+      machineId,
+      os,
+      arch,
+      DEFAULT_POLL_INTERVAL_SEC,
+      now,
+      expiresAt,
+    )
+    .run();
+
+  const origin = webAppOrigin(c.env);
+  return c.json(
+    {
+      device_code: deviceCode,
+      user_code: userCodeDisplay,
+      verification_uri: `${origin}/device`,
+      verification_uri_complete: `${origin}/device?code=${encodeURIComponent(userCodeDisplay)}`,
+      expires_in: DEVICE_CODE_TTL_SECONDS,
+      interval: DEFAULT_POLL_INTERVAL_SEC,
+    },
+    200,
+    { "cache-control": "no-store" },
+  );
+}
+
+function requireInteractivePrivileged(
+  c: Context<AppEnv>,
+  options: { json: boolean },
+): Response | null {
+  const identity = c.get("identity");
+  if (!isInteractiveBrowserIdentity(c.req.raw, identity)) {
+    return jsonError(c, 403, "interactive_session_required", "This action requires an interactive browser session");
+  }
+  if (!isPrivileged(identity)) {
+    return jsonError(c, 403, "forbidden", "Only owner or admin may manage devices");
+  }
+  return requireCsrf(c, { requireJson: options.json });
+}
+
+export async function handleDeviceInfo(c: Context<AppEnv>): Promise<Response> {
+  if (!deviceAuthServerKey(c.env)) {
+    return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
+  }
+  const identity = c.get("identity");
+  if (!isInteractiveBrowserIdentity(c.req.raw, identity) || !isPrivileged(identity)) {
+    return jsonError(c, 403, "interactive_session_required", "This action requires an interactive browser session");
+  }
+  const limit = takeRateLimit(c.env, `device-info:${clientIp(c.req.raw)}`, "device_poll");
+  if (limit !== null) return rateLimitResponse(c, limit);
+
+  const rawCode = c.req.query("code") ?? "";
+  const normalized = normalizeUserCode(rawCode);
+  if (!normalized) return jsonError(c, 404, "not_found", "Device authorization request not found");
+  const codeHash = await sha256Hex(normalized);
+  const row = await c.env.DB.prepare("SELECT * FROM device_auth_requests WHERE user_code_hash = ?")
+    .bind(codeHash)
+    .first<DeviceAuthRequestRow>();
+  if (!row) return jsonError(c, 404, "not_found", "Device authorization request not found");
+  if (Date.parse(row.expires_at) <= Date.now()) {
+    return jsonError(c, 410, "expired_token", "Device authorization request has expired");
+  }
+  if (row.status !== "pending") {
+    return jsonError(c, 404, "not_found", "Device authorization request is no longer pending");
+  }
+  return c.json(
+    {
+      device_name: row.device_name,
+      machine_id: row.machine_id,
+      os: row.os,
+      arch: row.arch,
+      expires_at: row.expires_at,
+      status: "pending",
+      scopes: DEVICE_SCOPES,
+    },
+    200,
+    { "cache-control": "no-store" },
+  );
+}
+
+function slugifyDevice(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24) || "device";
+}
+
+async function uniqueDeviceHandle(
+  env: Env,
+  identity: Identity,
+  deviceName: string,
+  machineId: string,
+): Promise<string> {
+  const ownerBase =
+    identity.handle
+      .replace(/^@/, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 20) || "user";
+  const deviceSlug = slugifyDevice(deviceName || machineId);
+  const base = `@${ownerBase}-${deviceSlug}`.slice(0, 64);
+  let candidate = base;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const takenIdentity = await env.DB.prepare("SELECT 1 AS ok FROM identities WHERE handle = ?")
+      .bind(candidate)
+      .first<{ ok: number }>();
+    const takenDevice = await env.DB.prepare(
+      "SELECT 1 AS ok FROM devices WHERE workspace_id = ? AND handle = ? AND revoked_at IS NULL",
+    )
+      .bind(identity.workspace_id, candidate)
+      .first<{ ok: number }>();
+    if (!takenIdentity && !takenDevice) return candidate;
+    const suffix = `-${crypto.randomUUID().slice(0, 6)}`;
+    candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`;
+  }
+  return `${base.slice(0, 46)}-${crypto.randomUUID().slice(0, 16)}`;
+}
+
+export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response> {
+  const serverKey = deviceAuthServerKey(c.env);
+  if (!serverKey) {
+    return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
+  }
+  const denied = requireInteractivePrivileged(c, { json: true });
+  if (denied) return denied;
+  const limit = takeRateLimit(c.env, `device-approve:${clientIp(c.req.raw)}`, "device_poll");
+  if (limit !== null) return rateLimitResponse(c, limit);
+
+  const parsed = await readJsonObject(c, 32 * 1024);
+  if (!parsed.ok) return parsed.response;
+  const rawCode = typeof parsed.value.code === "string" ? parsed.value.code : "";
+  const normalized = normalizeUserCode(rawCode);
+  if (!normalized) return jsonError(c, 400, "invalid_code", "code is invalid");
+  const identity = c.get("identity");
+  const codeHash = await sha256Hex(normalized);
+
+  const pending = await c.env.DB.prepare(
+    "SELECT * FROM device_auth_requests WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?",
+  )
+    .bind(codeHash, nowIso())
+    .first<DeviceAuthRequestRow>();
+  if (!pending) {
+    const existing = await c.env.DB.prepare(
+      "SELECT status, expires_at FROM device_auth_requests WHERE user_code_hash = ?",
+    )
+      .bind(codeHash)
+      .first<{ status: string; expires_at: string }>();
+    if (existing && Date.parse(existing.expires_at) <= Date.now()) {
+      return jsonError(c, 410, "expired_token", "Device authorization request has expired");
+    }
+    if (existing) return jsonError(c, 409, "already_handled", "Device authorization request was already handled");
+    return jsonError(c, 404, "not_found", "Device authorization request not found");
+  }
+
+  const workspaceId = identity.workspace_id;
+  const handle = await uniqueDeviceHandle(c.env, identity, pending.device_name, pending.machine_id);
+  const deviceId = newId("dev");
+  const cloudToken = `${DEVICE_TOKEN_PREFIX}${randomHex(32)}`;
+  const tokenHash = await sha256Hex(cloudToken);
+  const opsSecretSalt = randomHex(16);
+  const opsSecret = (await deriveDeviceOpsSecret(c.env, { id: deviceId, ops_secret_salt: opsSecretSalt }))!;
+  const grantCiphertext = await encryptGrant(serverKey, pending.device_code_hash, {
+    cloud_url: requestApiOrigin(c.req.raw),
+    cloud_token: cloudToken,
+    ops_secret: opsSecret,
+    handle,
+    machine_id: pending.machine_id,
+    device_id: deviceId,
+    workspace_id: workspaceId,
+  });
+  const now = nowIso();
+
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE device_auth_requests
+          SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
+              grant_ciphertext = ?, approved_at = ?
+        WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?`,
+    ).bind(workspaceId, identity.id, deviceId, grantCiphertext, now, codeHash, now),
+    c.env.DB.prepare(
+      `UPDATE devices
+          SET revoked_at = ?, updated_at = ?
+        WHERE workspace_id = ? AND machine_id = ? AND revoked_at IS NULL
+          AND EXISTS (
+            SELECT 1 FROM device_auth_requests
+             WHERE user_code_hash = ? AND device_id = ? AND status = 'approved'
+          )`,
+    ).bind(now, now, workspaceId, pending.machine_id, codeHash, deviceId),
+    c.env.DB.prepare(
+      `INSERT INTO devices
+         (id, workspace_id, owner_identity_id, device_name, machine_id, os, arch, handle,
+          token_hash, ops_secret_salt, connected_agents, last_seen_at, created_at, updated_at, revoked_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?, ?, NULL
+        WHERE EXISTS (
+          SELECT 1 FROM device_auth_requests
+           WHERE user_code_hash = ? AND device_id = ? AND status = 'approved'
+        )`,
+    ).bind(
+      deviceId,
+      workspaceId,
+      identity.id,
+      pending.device_name,
+      pending.machine_id,
+      pending.os,
+      pending.arch,
+      handle,
+      tokenHash,
+      opsSecretSalt,
+      now,
+      now,
+      codeHash,
+      deviceId,
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'device.approved', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM device_auth_requests
+           WHERE user_code_hash = ? AND device_id = ? AND status = 'approved'
+        )`,
+    ).bind(
+      workspaceId,
+      newId("aud"),
+      identity.handle,
+      deviceId,
+      JSON.stringify({ device_name: pending.device_name, machine_id: pending.machine_id, handle }),
+      now,
+      codeHash,
+      deviceId,
+    ),
+  ]);
+
+  if (Number(results[0]?.meta?.changes ?? 0) === 0) {
+    const existing = await c.env.DB.prepare(
+      "SELECT expires_at FROM device_auth_requests WHERE user_code_hash = ?",
+    )
+      .bind(codeHash)
+      .first<{ expires_at: string }>();
+    if (!existing || Date.parse(existing.expires_at) <= Date.now()) {
+      return jsonError(c, 410, "expired_token", "Device authorization request has expired");
+    }
+    return jsonError(c, 409, "already_handled", "Device authorization request was already handled");
+  }
+
+  return c.json({
+    approved: true,
+    device: {
+      id: deviceId,
+      device_name: pending.device_name,
+      machine_id: pending.machine_id,
+      os: pending.os,
+      arch: pending.arch,
+      handle,
+      workspace_id: workspaceId,
+      created_at: now,
+    },
+  });
+}
+
+export async function handleDeviceDeny(c: Context<AppEnv>): Promise<Response> {
+  if (!deviceAuthServerKey(c.env)) {
+    return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
+  }
+  const denied = requireInteractivePrivileged(c, { json: true });
+  if (denied) return denied;
+  const limit = takeRateLimit(c.env, `device-deny:${clientIp(c.req.raw)}`, "device_poll");
+  if (limit !== null) return rateLimitResponse(c, limit);
+
+  const parsed = await readJsonObject(c, 32 * 1024);
+  if (!parsed.ok) return parsed.response;
+  const rawCode = typeof parsed.value.code === "string" ? parsed.value.code : "";
+  const normalized = normalizeUserCode(rawCode);
+  if (!normalized) return jsonError(c, 400, "invalid_code", "code is invalid");
+  const identity = c.get("identity");
+  const codeHash = await sha256Hex(normalized);
+  const now = nowIso();
+
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE device_auth_requests
+          SET status = 'denied', grant_ciphertext = NULL
+        WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?`,
+    ).bind(codeHash, now),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'device.denied', ?, '{}', ?
+        WHERE changes() > 0`,
+    ).bind(identity.workspace_id, newId("aud"), identity.handle, codeHash.slice(0, 16), now),
+  ]);
+  if (Number(results[0]?.meta?.changes ?? 0) === 0) {
+    const existing = await c.env.DB.prepare(
+      "SELECT status, expires_at FROM device_auth_requests WHERE user_code_hash = ?",
+    )
+      .bind(codeHash)
+      .first<{ status: string; expires_at: string }>();
+    if (existing && Date.parse(existing.expires_at) <= Date.now()) {
+      return jsonError(c, 410, "expired_token", "Device authorization request has expired");
+    }
+    if (existing) return jsonError(c, 409, "already_handled", "Device authorization request was already handled");
+    return jsonError(c, 404, "not_found", "Device authorization request not found");
+  }
+  return c.json({ denied: true });
+}
+
+export async function handleDevicePoll(c: Context<AppEnv>): Promise<Response> {
+  const serverKey = deviceAuthServerKey(c.env);
+  if (!serverKey) {
+    return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
+  }
+  const ipLimit = takeRateLimit(c.env, `device-poll-ip:${clientIp(c.req.raw)}`, "device_poll");
+  if (ipLimit !== null) return rateLimitResponse(c, ipLimit);
+
+  const parsed = await readJsonObject(c, 16 * 1024);
+  if (!parsed.ok) return parsed.response;
+  const deviceCode = typeof parsed.value.device_code === "string" ? parsed.value.device_code.trim() : "";
+  if (!deviceCode) {
+    return deviceError(c, 400, "invalid_request", "device_code is required");
+  }
+  const codeHash = await sha256Hex(deviceCode);
+  const codeLimit = takeRateLimit(c.env, `device-poll-code:${codeHash}`, "device_poll");
+  if (codeLimit !== null) return rateLimitResponse(c, codeLimit);
+
+  const row = await c.env.DB.prepare("SELECT * FROM device_auth_requests WHERE device_code_hash = ?")
+    .bind(codeHash)
+    .first<DeviceAuthRequestRow>();
+  if (!row) return deviceError(c, 400, "expired_token", "Device code expired or invalid");
+
+  const now = nowIso();
+  const nowMs = Date.parse(now);
+  if (row.status === "expired" || row.status === "consumed") {
+    return deviceError(c, 400, "expired_token", "Device code expired or invalid");
+  }
+  if (Date.parse(row.expires_at) <= nowMs) {
+    if (row.status === "pending" || row.status === "approved") {
+      await c.env.DB.prepare(
+        `UPDATE device_auth_requests
+            SET status = 'expired', grant_ciphertext = NULL
+          WHERE device_code_hash = ? AND status IN ('pending', 'approved')`,
+      )
+        .bind(codeHash)
+        .run();
+    }
+    return deviceError(c, 400, "expired_token", "Device code expired or invalid");
+  }
+  if (row.status === "denied") {
+    return deviceError(c, 400, "access_denied", "Device authorization was denied");
+  }
+
+  if (row.last_polled_at) {
+    const last = Date.parse(row.last_polled_at);
+    const minGapMs = Math.max(0, (row.interval_sec - 0.5) * 1000);
+    if (Number.isFinite(last) && nowMs - last < minGapMs) {
+      const nextInterval = Math.min(row.interval_sec + 5, 60);
+      await c.env.DB.prepare(
+        `UPDATE device_auth_requests
+            SET interval_sec = ?, last_polled_at = ?
+          WHERE device_code_hash = ? AND status = ?`,
+      )
+        .bind(nextInterval, now, codeHash, row.status)
+        .run();
+      return deviceError(c, 400, "slow_down", "Polling too fast", { interval: nextInterval });
+    }
+  }
+
+  if (row.status === "pending") {
+    await c.env.DB.prepare(
+      "UPDATE device_auth_requests SET last_polled_at = ? WHERE device_code_hash = ? AND status = 'pending'",
+    )
+      .bind(now, codeHash)
+      .run();
+    return deviceError(c, 400, "authorization_pending", "Waiting for user approval", {
+      interval: row.interval_sec,
+    });
+  }
+
+  if (row.status === "approved") {
+    const sealed = row.grant_ciphertext;
+    if (!sealed) return deviceError(c, 400, "expired_token", "Device code expired or invalid");
+    const consumed = await c.env.DB.prepare(
+      `UPDATE device_auth_requests
+          SET status = 'consumed', grant_ciphertext = NULL, consumed_at = ?
+        WHERE device_code_hash = ? AND status = 'approved' AND expires_at > ?`,
+    )
+      .bind(now, codeHash, now)
+      .run();
+    if (Number(consumed.meta?.changes ?? 0) !== 1) {
+      return deviceError(c, 400, "expired_token", "Device code expired or invalid");
+    }
+    let grant: Record<string, unknown>;
+    try {
+      grant = await decryptGrant(serverKey, codeHash, sealed);
+    } catch {
+      return jsonError(c, 500, "grant_failed", "Could not decrypt device grant");
+    }
+    return c.json(grant, 200, { "cache-control": "no-store" });
+  }
+
+  return deviceError(c, 400, "expired_token", "Device code expired or invalid");
+}
+
+export async function resolveDeviceBearer(env: Env, token: string): Promise<DeviceRow | null> {
+  if (!token.startsWith(DEVICE_TOKEN_PREFIX)) return null;
+  const hash = await sha256Hex(token);
+  const row = await env.DB.prepare(
+    "SELECT * FROM devices WHERE token_hash = ? AND revoked_at IS NULL",
+  )
+    .bind(hash)
+    .first<DeviceRow>();
+  if (!row) return null;
+  if (row.token_hash.length !== 64 || !constantTimeEqual(row.token_hash, hash)) return null;
+  return row;
+}
+
+function parseConnectedAgents(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function recordDeviceHeartbeat(
+  env: Env,
+  identity: Identity,
+  connectedAgents?: string[],
+): Promise<void> {
+  if (!identity.device_id) return;
+  const row = await env.DB.prepare(
+    "SELECT last_seen_at, connected_agents FROM devices WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL",
+  )
+    .bind(identity.device_id, identity.workspace_id)
+    .first<{ last_seen_at: string | null; connected_agents: string }>();
+  if (!row) return;
+  const now = nowIso();
+  const lastMs = row.last_seen_at ? Date.parse(row.last_seen_at) : NaN;
+  const stale = !row.last_seen_at || !Number.isFinite(lastMs) || Date.now() - lastMs > 60_000;
+  const agentsChanged =
+    connectedAgents !== undefined &&
+    JSON.stringify(connectedAgents) !== JSON.stringify(parseConnectedAgents(row.connected_agents));
+  const nextAgents = connectedAgents !== undefined ? JSON.stringify(connectedAgents) : row.connected_agents;
+  if (!stale && !agentsChanged) return;
+  await env.DB.prepare(
+    `UPDATE devices
+        SET last_seen_at = CASE WHEN ? = 1 THEN ? ELSE last_seen_at END,
+            connected_agents = ?,
+            updated_at = ?
+      WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+  )
+    .bind(stale ? 1 : 0, now, nextAgents, now, identity.device_id, identity.workspace_id)
+    .run();
+}
+
+export async function handleListDevices(c: Context<AppEnv>): Promise<Response> {
+  const identity = c.get("identity");
+  const includeRevoked = c.req.query("include_revoked") === "1" || c.req.query("include_revoked") === "true";
+  const sql = includeRevoked
+    ? "SELECT * FROM devices WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 200"
+    : "SELECT * FROM devices WHERE workspace_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 200";
+  const rows = await c.env.DB.prepare(sql).bind(identity.workspace_id).all<DeviceRow>();
+
+  const presenceByKey = new Map<string, PresenceRow>();
+  try {
+    const response = await hubStub(c.env, identity.workspace_id).fetch("https://workspace-hub/presence");
+    if (response.ok) {
+      const body = (await response.json()) as { presence?: PresenceRow[] };
+      for (const row of body.presence ?? []) {
+        presenceByKey.set(`${row.handle}::${row.machine_id}`, row);
+      }
+    }
+  } catch {
+  }
+
+  const devices = (rows.results ?? []).map((row: DeviceRow) => {
+    const presence = presenceByKey.get(`${row.handle}::${row.machine_id}`);
+    const online = Boolean(presence && presence.status !== "offline" && !presence.stale);
+    return {
+      id: row.id,
+      workspace_id: row.workspace_id,
+      device_name: row.device_name,
+      machine_id: row.machine_id,
+      os: row.os,
+      arch: row.arch,
+      handle: row.handle,
+      connected_agents: parseConnectedAgents(row.connected_agents),
+      last_seen_at: row.last_seen_at,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      revoked_at: row.revoked_at,
+      online,
+      presence_status: presence?.status ?? "offline",
+      presence_updated_at: presence?.updated_at ?? null,
+    };
+  });
+  return c.json({ devices });
+}
+
+export async function handleRevokeDevice(c: Context<AppEnv>): Promise<Response> {
+  const identity = c.get("identity");
+  if (!isPrivileged(identity)) {
+    return jsonError(c, 403, "forbidden", "Only owner or admin may revoke devices");
+  }
+  if (identity.auth_method === "cookie" || identity.auth_method === "access") {
+    const csrf = requireCsrf(c, { requireJson: false });
+    if (csrf) return csrf;
+  }
+  const id = c.req.param("id") ?? "";
+  if (!id) return jsonError(c, 400, "invalid_id", "device id is required");
+  const device = await c.env.DB.prepare("SELECT * FROM devices WHERE id = ? AND workspace_id = ?")
+    .bind(id, identity.workspace_id)
+    .first<DeviceRow>();
+  if (!device) return jsonError(c, 404, "not_found", "Device not found");
+  const now = nowIso();
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE devices SET revoked_at = ?, updated_at = ?
+        WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+    ).bind(now, now, id, identity.workspace_id),
+    auditStmt(c.env.DB, {
+      actor: identity.handle,
+      action: "device.revoked",
+      subject: id,
+      detail: { device_name: device.device_name, machine_id: device.machine_id, handle: device.handle },
+      workspace_id: device.workspace_id,
+    }),
+  ]);
+  const revoked = Number(results[0]?.meta?.changes ?? 0) > 0;
+  try {
+    await hubStub(c.env, device.workspace_id).fetch(
+      `https://workspace-hub/streams?device_id=${encodeURIComponent(id)}&handle=${encodeURIComponent(device.handle)}`,
+      { method: "DELETE" },
+    );
+  } catch {
+  }
+  return c.json({ revoked: revoked || device.revoked_at !== null, id });
+}
+

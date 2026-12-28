@@ -92,26 +92,31 @@ function parseCategory(value: unknown): string | null {
 async function findDocument(
   env: Env,
   key: { id?: string | null; slug?: string | null },
+  workspaceId = "workspace",
 ): Promise<NoteRow | null> {
   if (key.id) {
-    const byId = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(key.id).first<NoteRow>();
+    const byId = await env.DB.prepare("SELECT * FROM notes WHERE id = ? AND workspace_id = ?")
+      .bind(key.id, workspaceId)
+      .first<NoteRow>();
     if (byId) return byId;
   }
   if (key.slug) {
     const slug = normalizeDocumentSlug(key.slug);
     if (slug) {
-      return env.DB.prepare("SELECT * FROM notes WHERE slug = ?").bind(slug).first<NoteRow>();
+      return env.DB.prepare("SELECT * FROM notes WHERE slug = ? AND workspace_id = ?")
+        .bind(slug, workspaceId)
+        .first<NoteRow>();
     }
   }
   return null;
 }
 
-async function uniqueSlug(env: Env, base: string, excludeId?: string): Promise<string> {
+async function uniqueSlug(env: Env, workspaceId: string, base: string, excludeId?: string): Promise<string> {
   const root = normalizeDocumentSlug(base) || `doc-${crypto.randomUUID().slice(0, 8)}`;
   for (let suffix = 0; suffix < 100; suffix += 1) {
     const candidate = suffix === 0 ? root : `${root}-${suffix + 1}`.slice(0, 120);
-    const existing = await env.DB.prepare("SELECT id FROM notes WHERE slug = ?")
-      .bind(candidate)
+    const existing = await env.DB.prepare("SELECT id FROM notes WHERE workspace_id = ? AND slug = ?")
+      .bind(workspaceId, candidate)
       .first<{ id: string }>();
     if (!existing || existing.id === excludeId) return candidate;
   }
@@ -121,14 +126,19 @@ async function uniqueSlug(env: Env, base: string, excludeId?: string): Promise<s
 export async function getDocumentByKey(
   env: Env,
   key: { id?: string | null; slug?: string | null },
+  workspaceId = "workspace",
 ): Promise<(NoteRow & { tags_list: string[] }) | null> {
-  const row = await findDocument(env, key);
+  const row = await findDocument(env, key, workspaceId);
   return row ? presentDocument(row) : null;
 }
 
-export async function listDocuments(env: Env, filters: DocumentFilters = {}) {
-  const conditions: string[] = [];
-  const binds: unknown[] = [];
+export async function listDocuments(
+  env: Env,
+  filters: DocumentFilters = {},
+  workspaceId = "workspace",
+) {
+  const conditions: string[] = ["workspace_id = ?"];
+  const binds: unknown[] = [workspaceId];
 
   if (filters.project_id) {
     conditions.push("project_id = ?");
@@ -165,8 +175,9 @@ export async function searchDocuments(
   env: Env,
   query: string,
   filters: Omit<DocumentFilters, "q"> = {},
+  workspaceId = "workspace",
 ) {
-  return listDocuments(env, { ...filters, q: query });
+  return listDocuments(env, { ...filters, q: query }, workspaceId);
 }
 
 export async function saveDocument(
@@ -188,11 +199,16 @@ export async function saveDocument(
     throw new DocumentError(400, "invalid_slug", "slug must contain letters or numbers");
   }
 
+  const workspaceId = identity.workspace_id || "workspace";
   const byId = rawId
-    ? await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(rawId).first<NoteRow>()
+    ? await env.DB.prepare("SELECT * FROM notes WHERE id = ? AND workspace_id = ?")
+        .bind(rawId, workspaceId)
+        .first<NoteRow>()
     : null;
   const bySlug = requestedSlug
-    ? await env.DB.prepare("SELECT * FROM notes WHERE slug = ?").bind(requestedSlug).first<NoteRow>()
+    ? await env.DB.prepare("SELECT * FROM notes WHERE slug = ? AND workspace_id = ?")
+        .bind(requestedSlug, workspaceId)
+        .first<NoteRow>()
     : null;
   if (byId && bySlug && byId.id !== bySlug.id) {
     throw new DocumentError(409, "slug_conflict", "id and slug refer to different documents");
@@ -243,8 +259,10 @@ export async function saveDocument(
   if (existing) {
     const nextSlug = requestedSlug ?? existing.slug;
     if (nextSlug && nextSlug !== existing.slug) {
-      const clash = await env.DB.prepare("SELECT id FROM notes WHERE slug = ? AND id <> ?")
-        .bind(nextSlug, existing.id)
+      const clash = await env.DB.prepare(
+        "SELECT id FROM notes WHERE workspace_id = ? AND slug = ? AND id <> ?",
+      )
+        .bind(workspaceId, nextSlug, existing.id)
         .first<{ id: string }>();
       if (clash) throw new DocumentError(409, "slug_conflict", "Another document already uses that slug");
     }
@@ -252,7 +270,7 @@ export async function saveDocument(
       `UPDATE notes
           SET title = ?, body = ?, tags = ?, pinned = ?, slug = ?, category = ?, source_agent = ?,
               project_id = ?, card_id = ?, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND workspace_id = ?
         RETURNING *`,
     )
       .bind(
@@ -267,25 +285,27 @@ export async function saveDocument(
         cardId,
         now,
         existing.id,
+        workspaceId,
       )
       .first<NoteRow>();
     if (!updated) throw new DocumentError(404, "not_found", "Document not found");
     const document = presentDocument(updated);
-    await broadcast(env, "note", document);
+    await broadcast(env, "note", document, workspaceId);
     return { document, created: false };
   }
 
   const id = rawId ?? newId("note");
-  const slug = requestedSlug ?? (await uniqueSlug(env, title));
+  const slug = requestedSlug ?? (await uniqueSlug(env, workspaceId, title));
   try {
     const results = await env.DB.batch([
       env.DB.prepare(
         `INSERT INTO notes
-           (id, project_id, card_id, title, body, tags, pinned, slug, category, source_agent, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (id, workspace_id, project_id, card_id, title, body, tags, pinned, slug, category, source_agent, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING *`,
       ).bind(
         id,
+        workspaceId,
         projectId,
         cardId,
         title,
@@ -304,12 +324,13 @@ export async function saveDocument(
         action: "document.save",
         subject: id,
         detail: { slug, title, category, source_agent: sourceAgent },
+        workspace_id: workspaceId,
       }),
     ]);
     const row = (results[0]?.results?.[0] ?? null) as NoteRow | null;
     if (!row) throw new Error("document insert returned no row");
     const document = presentDocument(row);
-    await broadcast(env, "note", document);
+    await broadcast(env, "note", document, workspaceId);
     return { document, created: true };
   } catch (error) {
     if (error instanceof DocumentError) throw error;
@@ -325,21 +346,23 @@ export async function deleteDocument(
   if (identity.role === "observer") {
     throw new DocumentError(403, "forbidden", "Observer identities are read-only");
   }
-  const existing = await findDocument(env, key);
+  const workspaceId = identity.workspace_id || "workspace";
+  const existing = await findDocument(env, key, workspaceId);
   if (!existing) throw new DocumentError(404, "not_found", "Document not found");
   const results = await env.DB.batch([
-    env.DB.prepare("DELETE FROM notes WHERE id = ?").bind(existing.id),
+    env.DB.prepare("DELETE FROM notes WHERE id = ? AND workspace_id = ?").bind(existing.id, workspaceId),
     auditStmt(env.DB, {
       actor: identity.handle,
       action: "document.delete",
       subject: existing.id,
       detail: { slug: existing.slug },
+      workspace_id: workspaceId,
     }),
   ]);
   if (Number(results[0]?.meta?.changes ?? 0) === 0) {
     throw new DocumentError(404, "not_found", "Document not found");
   }
-  await broadcast(env, "note_deleted", { id: existing.id, slug: existing.slug });
+  await broadcast(env, "note_deleted", { id: existing.id, slug: existing.slug }, workspaceId);
   return { id: existing.id, slug: existing.slug, deleted: true };
 }
 
@@ -364,7 +387,13 @@ function documentErrorResponse(c: Context<AppEnv>, error: unknown): Response {
 
 export async function handleListDocuments(c: Context<AppEnv>): Promise<Response> {
   try {
-    return c.json({ documents: await listDocuments(c.env, filtersFromQuery(c)) });
+    return c.json({
+      documents: await listDocuments(
+        c.env,
+        filtersFromQuery(c),
+        c.get("identity").workspace_id,
+      ),
+    });
   } catch (error) {
     return documentErrorResponse(c, error);
   }
@@ -375,19 +404,28 @@ export async function handleSearchDocuments(c: Context<AppEnv>): Promise<Respons
   const filters = filtersFromQuery(c);
   return c.json({
     query,
-    documents: await searchDocuments(c.env, query, {
-      tag: filters.tag,
-      category: filters.category,
-      project_id: filters.project_id,
-      pinned: filters.pinned,
-      limit: filters.limit,
-    }),
+    documents: await searchDocuments(
+      c.env,
+      query,
+      {
+        tag: filters.tag,
+        category: filters.category,
+        project_id: filters.project_id,
+        pinned: filters.pinned,
+        limit: filters.limit,
+      },
+      c.get("identity").workspace_id,
+    ),
   });
 }
 
 export async function handleGetDocument(c: Context<AppEnv>): Promise<Response> {
   const key = decodeURIComponent(c.req.param("id") ?? "");
-  const document = await getDocumentByKey(c.env, { id: key, slug: key });
+  const document = await getDocumentByKey(
+    c.env,
+    { id: key, slug: key },
+    c.get("identity").workspace_id,
+  );
   if (!document) return jsonError(c, 404, "not_found", "Document not found");
   return c.json({ document });
 }
@@ -407,7 +445,11 @@ export async function handleUpdateDocument(c: Context<AppEnv>): Promise<Response
   const parsed = await readJsonObject(c, MAX_DOCUMENT_BYTES + 32 * 1024);
   if (!parsed.ok) return parsed.response;
   const key = decodeURIComponent(c.req.param("id") ?? "");
-  const existing = await getDocumentByKey(c.env, { id: key, slug: key });
+  const existing = await getDocumentByKey(
+    c.env,
+    { id: key, slug: key },
+    c.get("identity").workspace_id,
+  );
   if (!existing) return jsonError(c, 404, "not_found", "Document not found");
   try {
     const result = await saveDocument(c.env, c.get("identity"), { ...parsed.value, id: existing.id });

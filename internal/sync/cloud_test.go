@@ -223,8 +223,8 @@ func TestCloudBridgeRedactsBeforeSigning(t *testing.T) {
 	if len(sigErrors) > 0 {
 		t.Fatalf("verification errors: %v", sigErrors)
 	}
-	if opsAuthHeader != "" {
-		t.Fatalf("POST /v1/ops/events unexpectedly sent Authorization header")
+	if opsAuthHeader != "Bearer "+cloudToken {
+		t.Fatalf("POST /v1/ops/events Authorization header = %q, want Bearer device token", opsAuthHeader)
 	}
 
 	var presence PresencePayload

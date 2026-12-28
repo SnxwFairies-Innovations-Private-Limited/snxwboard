@@ -10,6 +10,7 @@ const ACCESS_CLOCK_SKEW_SECONDS = 30;
 const JWKS_TTL_MS = 60 * 60 * 1000;
 const JWKS_REFRESH_COOLDOWN_MS = 60 * 1000;
 export const SESSION_TOKEN_PREFIX = "snxs_";
+export const DEVICE_TOKEN_PREFIX = "snxd_";
 export const SESSION_COOKIE_NAME = "snxw_session";
 export const OAUTH_STATE_COOKIE_NAME = "snxw_oauth_state";
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -47,14 +48,20 @@ interface IdentityRow {
   machine_id: string | null;
   board_view: BoardView;
   person: string | null;
+  workspace_id?: string | null;
   token_hash?: string | null;
+  device_id?: string | null;
+  device_name?: string | null;
+  device_handle?: string | null;
+  device_machine_id?: string | null;
+  device_workspace_id?: string | null;
 }
 
-const IDENTITY_COLUMNS = ["id", "handle", "email", "role", "machine_id", "board_view", "person"]
+const IDENTITY_COLUMNS = ["id", "handle", "email", "role", "machine_id", "board_view", "person", "workspace_id"]
   .map((column) => `i.${column}`)
   .join(", ");
 
-function toIdentity(row: IdentityRow | null): Identity | null {
+function toIdentity(row: IdentityRow | null, authMethod?: Identity["auth_method"]): Identity | null {
   if (!row) return null;
   if (!ROLES.includes(row.role as Role)) return null;
   return {
@@ -65,6 +72,8 @@ function toIdentity(row: IdentityRow | null): Identity | null {
     machine_id: row.machine_id,
     board_view: row.board_view,
     person: row.person,
+    workspace_id: row.workspace_id?.trim() || "workspace",
+    ...(authMethod ? { auth_method: authMethod } : {}),
   };
 }
 
@@ -77,7 +86,52 @@ async function identityForToken(db: D1Database, token: string): Promise<Identity
   const storedHash = typeof row?.token_hash === "string" ? row.token_hash : "";
   const matched = constantTimeEqual(storedHash || "0".repeat(64), hash) && storedHash.length === 64;
   if (!matched) return null;
-  return toIdentity(row);
+  return toIdentity(row, "bearer");
+}
+
+interface DeviceIdentityRow {
+  token_hash: string;
+  workspace_id: string;
+  handle: string;
+  machine_id: string;
+  device_id: string;
+  device_name: string;
+  id: string;
+  email: string | null;
+  role: string;
+  board_view: BoardView;
+  person: string | null;
+}
+
+async function identityForDeviceToken(db: D1Database, token: string): Promise<Identity | null> {
+  const hash = await sha256Hex(token);
+  const row = await db
+    .prepare(
+      `SELECT d.token_hash, d.workspace_id, d.handle, d.machine_id, d.id AS device_id, d.device_name,
+              i.id, i.email, i.role, i.board_view, i.person
+         FROM devices d
+         JOIN identities i ON i.id = d.owner_identity_id
+        WHERE d.token_hash = ? AND d.revoked_at IS NULL`,
+    )
+    .bind(hash)
+    .first<DeviceIdentityRow>();
+  if (!row) return null;
+  const storedHash = typeof row.token_hash === "string" ? row.token_hash : "";
+  if (storedHash.length !== 64 || !constantTimeEqual(storedHash, hash)) return null;
+  if (!ROLES.includes(row.role as Role)) return null;
+  return {
+    id: row.id,
+    handle: row.handle,
+    email: row.email,
+    role: "builder",
+    machine_id: row.machine_id,
+    board_view: "full",
+    person: row.person,
+    workspace_id: row.workspace_id || "workspace",
+    device_id: row.device_id,
+    device_name: row.device_name,
+    auth_method: "device",
+  };
 }
 
 async function identityForSession(db: D1Database, token: string): Promise<Identity | null> {
@@ -87,6 +141,14 @@ async function identityForSession(db: D1Database, token: string): Promise<Identi
         WHERE s.token_hash = ? AND s.expires_at > ? AND i.role NOT IN ('owner', 'admin')`,
     )
     .bind(await sha256Hex(token), new Date().toISOString())
+    .first<IdentityRow>();
+  return toIdentity(row, "session");
+}
+
+export async function identityForId(db: D1Database, id: string): Promise<Identity | null> {
+  const row = await db
+    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.id = ?`)
+    .bind(id)
     .first<IdentityRow>();
   return toIdentity(row);
 }
@@ -103,7 +165,7 @@ async function identityForStagingVisitor(env: Env): Promise<Identity | null> {
   const row = await env.DB.prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.handle = ?`)
     .bind(SNXWBOX_OWNER_HANDLE)
     .first<IdentityRow>();
-  return toIdentity(row);
+  return toIdentity(row, "access");
 }
 
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
@@ -207,25 +269,28 @@ async function identityForCookie(db: D1Database, token: string, secret: string):
     .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.id = ?`)
     .bind(payload.sub)
     .first<IdentityRow>();
-  return toIdentity(row);
+  return toIdentity(row, "cookie");
 }
 
-async function authenticate(request: Request, env: Env): Promise<Identity | null> {
+export async function authenticateRequest(request: Request, env: Env): Promise<Identity | null> {
   const authorization = request.headers.get("authorization");
   const bearer = parseBearer(authorization);
   if (authorization !== null && bearer === null) return null;
   if (bearer) {
-    return bearer.startsWith(SESSION_TOKEN_PREFIX)
-      ? identityForSession(env.DB, bearer)
-      : identityForToken(env.DB, bearer);
+    if (bearer.startsWith(DEVICE_TOKEN_PREFIX)) return identityForDeviceToken(env.DB, bearer);
+    if (bearer.startsWith(SESSION_TOKEN_PREFIX)) return identityForSession(env.DB, bearer);
+    return identityForToken(env.DB, bearer);
   }
 
   const accessJwt = request.headers.get("cf-access-jwt-assertion");
   if (accessJwt) {
     const verified = await verifyAccessJwt(accessJwt, env);
     if (verified) {
-      const identity = verified.email ? await identityForEmail(env.DB, verified.email) : null;
-      return identity ?? (isSnxwboxStaging(env) ? identityForStagingVisitor(env) : null);
+      if (verified.email) {
+        const identity = await identityForEmail(env.DB, verified.email);
+        if (identity) return { ...identity, auth_method: "access" };
+      }
+      return isSnxwboxStaging(env) ? identityForStagingVisitor(env) : null;
     }
   }
 
@@ -241,7 +306,7 @@ async function authenticate(request: Request, env: Env): Promise<Identity | null
 }
 
 export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
-  const identity = await authenticate(c.req.raw, c.env);
+  const identity = await authenticateRequest(c.req.raw, c.env);
   if (!identity) {
     return c.json(errorBody("unauthorized", "A valid bearer token or Access JWT is required"), 401);
   }

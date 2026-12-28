@@ -1534,6 +1534,7 @@ export function App(props: AppProps) {
                 onCreateStandard={handleCreateStandard}
                 onSaveConfig={handleSaveConfig}
                 onClearToken={handleClearToken}
+                client={client}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>

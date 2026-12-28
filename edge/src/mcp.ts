@@ -464,10 +464,10 @@ function asString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-async function whatsRunning(env: Env): Promise<unknown> {
+async function whatsRunning(env: Env, workspaceId = "workspace"): Promise<unknown> {
   let presence: PresenceRow[] = [];
   try {
-    const response = await hubStub(env).fetch("https://workspace-hub/presence");
+    const response = await hubStub(env, workspaceId).fetch("https://workspace-hub/presence");
     if (response.ok) {
       const body = (await response.json()) as { presence?: PresenceRow[] };
       presence = Array.isArray(body.presence) ? body.presence : [];
@@ -479,20 +479,24 @@ async function whatsRunning(env: Env): Promise<unknown> {
   const cards = await env.DB.prepare(
     `SELECT id, title, status, assignee, lease_agent, lease_expires_at, version, updated_at
        FROM cards
-      WHERE status IN ('running', 'review', 'blocked')
+      WHERE workspace_id = ? AND status IN ('running', 'review', 'blocked')
       ORDER BY updated_at DESC
       LIMIT 50`,
-  ).all<Pick<CardRow, "id" | "title" | "status" | "assignee" | "lease_agent" | "lease_expires_at" | "version" | "updated_at">>();
+  )
+    .bind(workspaceId)
+    .all<Pick<CardRow, "id" | "title" | "status" | "assignee" | "lease_agent" | "lease_expires_at" | "version" | "updated_at">>();
 
   const unread = await env.DB.prepare(
     `SELECT to_handle, COUNT(*) AS unread
        FROM messages
-      WHERE status = 'unread'
+      WHERE workspace_id = ? AND status = 'unread'
       GROUP BY to_handle
       ORDER BY unread DESC`,
-  ).all<{ to_handle: string; unread: number }>();
+  )
+    .bind(workspaceId)
+    .all<{ to_handle: string; unread: number }>();
 
-  const wipCap = await getWipCapState(env);
+  const wipCap = await getWipCapState(env, nowIso(), workspaceId);
 
   return {
     presence,
@@ -515,15 +519,16 @@ async function claimLease(env: Env, identity: Identity, args: Record<string, unk
     throw new McpToolError(-32003, "Observer identities cannot claim leases", 403, { status: 403 });
   }
   const handle = identity.handle;
+  const workspaceId = identity.workspace_id || "workspace";
   const now = nowIso();
-  const currentBefore = await env.DB.prepare("SELECT * FROM cards WHERE id = ?")
-    .bind(cardId)
+  const currentBefore = await env.DB.prepare("SELECT * FROM cards WHERE id = ? AND workspace_id = ?")
+    .bind(cardId, workspaceId)
     .first<CardRow>();
   if (!currentBefore) {
     throw new McpToolError(-32004, "Card not found", 404, { status: 404 });
   }
 
-  const blockers = await getOpenBlockersForCard(env.DB, cardId);
+  const blockers = await getOpenBlockersForCard(env.DB, cardId, workspaceId);
   if (blockers.length > 0) {
     throw new McpToolError(-32011, "Card is blocked by unfinished dependencies", 409, {
       status: 409,
@@ -539,7 +544,7 @@ async function claimLease(env: Env, identity: Identity, args: Record<string, unk
       currentBefore.status === "todo" ||
       currentBefore.status === "ready")
   ) {
-    const wipCap = await getWipCapState(env, now);
+    const wipCap = await getWipCapState(env, now, workspaceId);
     if (wipCap.paused) {
       throw new McpToolError(
         -32010,
@@ -565,24 +570,26 @@ async function claimLease(env: Env, identity: Identity, args: Record<string, unk
           SET lease_agent = ?, lease_expires_at = ?, revision_token = ?, version = version + 1,
               status = CASE WHEN status IN ('triage','todo','ready') THEN 'running' ELSE status END,
               updated_at = ?
-        WHERE id = ? AND version = ? AND status <> 'done'
+        WHERE id = ? AND workspace_id = ? AND version = ? AND status <> 'done'
           AND (lease_agent IS NULL OR lease_agent = ? OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?))
         RETURNING *`,
-    ).bind(handle, expires, revision, now, cardId, version, handle, now),
+    ).bind(handle, expires, revision, now, cardId, workspaceId, version, handle, now),
     env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'card.lease_claim', ?, ?, ?
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'card.lease_claim', ?, ?, ?
         WHERE EXISTS (
           SELECT 1 FROM cards
-           WHERE id = ? AND revision_token = ? AND version = ? AND lease_agent = ?
+           WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ? AND lease_agent = ?
         )`,
     ).bind(
+      workspaceId,
       newId("aud"),
       handle,
       cardId,
       JSON.stringify({ version_from: version, version_to: nextVersion, lease_expires_at: expires }),
       now,
       cardId,
+      workspaceId,
       revision,
       nextVersion,
       handle,
@@ -591,7 +598,9 @@ async function claimLease(env: Env, identity: Identity, args: Record<string, unk
 
   const card = (results[0]?.results?.[0] ?? null) as CardRow | null;
   if (!card) {
-    const current = await env.DB.prepare("SELECT * FROM cards WHERE id = ?").bind(cardId).first<CardRow>();
+    const current = await env.DB.prepare("SELECT * FROM cards WHERE id = ? AND workspace_id = ?")
+      .bind(cardId, workspaceId)
+      .first<CardRow>();
     if (!current) {
       throw new McpToolError(-32004, "Card not found", 404, { status: 404 });
     }
@@ -603,7 +612,7 @@ async function claimLease(env: Env, identity: Identity, args: Record<string, unk
     });
   }
 
-  await broadcast(env, "card", card);
+  await broadcast(env, "card", card, workspaceId);
   return { card, version: card.version };
 }
 
@@ -640,6 +649,7 @@ async function postMessage(env: Env, identity: Identity, args: Record<string, un
     thread_id: optionalString(args.thread_id, 200),
     card_id: optionalString(args.card_id, 200),
     command: optionalString(args.command, 200),
+    workspace_id: identity.workspace_id,
   });
   return result;
 }
@@ -659,7 +669,10 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
     throw new McpToolError(-32602, 'status must be "review" or "done"', 200);
   }
   const status = args.status === "done" ? "done" : "review";
-  const card = await env.DB.prepare("SELECT * FROM cards WHERE id = ?").bind(cardId).first<CardRow>();
+  const workspaceId = identity.workspace_id || "workspace";
+  const card = await env.DB.prepare("SELECT * FROM cards WHERE id = ? AND workspace_id = ?")
+    .bind(cardId, workspaceId)
+    .first<CardRow>();
   if (!card) throw new McpToolError(-32004, "Card not found", 404, { status: 404 });
 
   if (!isPrivileged(identity)) {
@@ -698,7 +711,7 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
               lease_agent = CASE WHEN ? = 'done' THEN NULL ELSE lease_agent END,
               lease_expires_at = CASE WHEN ? = 'done' THEN NULL ELSE lease_expires_at END,
               updated_at = ?
-        WHERE id = ? AND version = ? AND (? = 1 OR lease_agent = ?)
+        WHERE id = ? AND workspace_id = ? AND version = ? AND (? = 1 OR lease_agent = ?)
         RETURNING *`,
     ).bind(
       status,
@@ -707,18 +720,20 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
       status,
       now,
       cardId,
+      workspaceId,
       expectedVersion,
       isPrivileged(identity) ? 1 : 0,
       identity.handle,
     ),
     env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'card.submit_result', ?, ?, ?
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'card.submit_result', ?, ?, ?
         WHERE EXISTS (
           SELECT 1 FROM cards
-           WHERE id = ? AND revision_token = ? AND version = ?
+           WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?
         )`,
     ).bind(
+      workspaceId,
       newId("aud"),
       identity.handle,
       cardId,
@@ -730,15 +745,17 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
       }),
       now,
       cardId,
+      workspaceId,
       revision,
       nextVersion,
     ),
     env.DB.prepare(
       `INSERT INTO messages
-         (id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at)
-       SELECT ?, NULL, ?, ?, created_by, 'submit_result', ?, 'unread', ?, ?
+         (workspace_id, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at)
+       SELECT workspace_id, ?, NULL, ?, ?, created_by, 'submit_result', ?, 'unread', ?, ?
          FROM cards
-        WHERE id = ? AND revision_token = ? AND version = ? AND created_by IS NOT NULL AND created_by <> ?
+        WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?
+          AND created_by IS NOT NULL AND created_by <> ?
        RETURNING seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at`,
     ).bind(
       messageId,
@@ -748,6 +765,7 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
       now,
       now,
       cardId,
+      workspaceId,
       revision,
       nextVersion,
       identity.handle,
@@ -760,8 +778,8 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
   }
   const message = (results[2]?.results?.[0] ?? null) as MessageRow | null;
 
-  await broadcast(env, "card", updated);
-  if (message) await broadcast(env, "message", messagePayload(message));
+  await broadcast(env, "card", updated, workspaceId);
+  if (message) await broadcast(env, "message", messagePayload(message), workspaceId);
 
   return {
     card: updated,
@@ -769,11 +787,15 @@ async function submitResult(env: Env, identity: Identity, args: Record<string, u
   };
 }
 
-async function readStandards(env: Env, args: Record<string, unknown>): Promise<unknown> {
+async function readStandards(
+  env: Env,
+  args: Record<string, unknown>,
+  workspaceId = "workspace",
+): Promise<unknown> {
   const query = asString(args.query);
   const limitRaw = Number(args.limit);
   const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 200 ? limitRaw : 100;
-  return { standards: await listActiveStandards(env.DB, query || undefined, limit) };
+  return { standards: await listActiveStandards(env.DB, query || undefined, limit, workspaceId) };
 }
 
 async function reportOpsEvent(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
@@ -799,19 +821,27 @@ async function reportOpsEvent(env: Env, identity: Identity, args: Record<string,
     resolves: optionalString(args.resolves, 200),
     actor: identity.handle,
   };
+  const workspaceId = identity.workspace_id || "workspace";
   await env.DB.prepare(
-    `INSERT INTO ops_events (id, type, source, payload, received_at)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
   )
-    .bind(id, kind, identity.handle, JSON.stringify(payload), now)
+    .bind(workspaceId, id, kind, identity.handle, JSON.stringify(payload), now)
     .run();
-  await broadcast(env, "ops", {
-    events: [{ id, type: kind, source: identity.handle, payload, received_at: now }],
-  });
+  await broadcast(
+    env,
+    "ops",
+    { events: [{ id, type: kind, source: identity.handle, payload, received_at: now }] },
+    workspaceId,
+  );
   return { id, type: kind, received_at: now };
 }
 
-async function listOpsEventsTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+async function listOpsEventsTool(
+  env: Env,
+  args: Record<string, unknown>,
+  workspaceId = "workspace",
+): Promise<unknown> {
   const limitRaw = Number(args.limit);
   const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 200 ? limitRaw : 50;
   const events = await listNormalizedOpsEvents(env, {
@@ -819,25 +849,34 @@ async function listOpsEventsTool(env: Env, args: Record<string, unknown>): Promi
     unresolved: args.unresolved === true,
     repo: asString(args.repo) || undefined,
     type: asString(args.kind) || undefined,
+    workspaceId,
   });
   return { events };
 }
 
-async function getFactorySummaryTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+async function getFactorySummaryTool(
+  env: Env,
+  args: Record<string, unknown>,
+  workspaceId = "workspace",
+): Promise<unknown> {
   const windowRaw = Number(args.window_hours);
   const windowHours = Number.isInteger(windowRaw) && windowRaw >= 1 && windowRaw <= 168 ? windowRaw : 24;
-  return { summary: await computeFactorySummary(env, windowHours) };
+  return { summary: await computeFactorySummary(env, windowHours, workspaceId) };
 }
 
-async function listProjectsTool(env: Env): Promise<unknown> {
-  return { projects: await listProjectsWithCounts(env) };
+async function listProjectsTool(env: Env, workspaceId = "workspace"): Promise<unknown> {
+  return { projects: await listProjectsWithCounts(env, workspaceId) };
 }
 
-async function searchWorkspaceTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
+async function searchWorkspaceTool(
+  env: Env,
+  args: Record<string, unknown>,
+  workspaceId = "workspace",
+): Promise<unknown> {
   const query = asString(args.query);
   const limitRaw = Number(args.limit);
   const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 50 ? limitRaw : 15;
-  return { query, results: await searchWorkspaceData(env, query, limit) };
+  return { query, results: await searchWorkspaceData(env, query, limit, workspaceId) };
 }
 
 async function dispatchCardTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
@@ -857,12 +896,20 @@ async function dispatchCardTool(env: Env, identity: Identity, args: Record<strin
   }
 }
 
-async function listRunsTool(env: Env, args: Record<string, unknown>): Promise<unknown> {
-  const runs = await listSandboxRuns(env.DB, {
-    card_id: asString(args.card_id) || undefined,
-    status: asString(args.status) || undefined,
-    limit: args.limit !== undefined ? Number(args.limit) : undefined,
-  });
+async function listRunsTool(
+  env: Env,
+  args: Record<string, unknown>,
+  workspaceId = "workspace",
+): Promise<unknown> {
+  const runs = await listSandboxRuns(
+    env.DB,
+    {
+      card_id: asString(args.card_id) || undefined,
+      status: asString(args.status) || undefined,
+      limit: args.limit !== undefined ? Number(args.limit) : undefined,
+    },
+    workspaceId,
+  );
   return { runs };
 }
 
@@ -952,58 +999,70 @@ const HANDLERS: Record<
   string,
   (env: Env, identity: Identity, args: Record<string, unknown>) => Promise<unknown>
 > = {
-  whats_running: (env) => whatsRunning(env),
+  whats_running: (env, identity) => whatsRunning(env, identity.workspace_id),
   claim_lease: (env, identity, args) => claimLease(env, identity, args),
   post_message: (env, identity, args) => postMessage(env, identity, args),
   submit_result: (env, identity, args) => submitResult(env, identity, args),
-  read_standards: (env, _identity, args) => readStandards(env, args),
+  read_standards: (env, identity, args) => readStandards(env, args, identity.workspace_id),
   report_ops_event: (env, identity, args) => reportOpsEvent(env, identity, args),
-  list_ops_events: (env, _identity, args) => listOpsEventsTool(env, args),
-  get_factory_summary: (env, _identity, args) => getFactorySummaryTool(env, args),
-  list_projects: (env) => listProjectsTool(env),
-  search_workspace: (env, _identity, args) => searchWorkspaceTool(env, args),
+  list_ops_events: (env, identity, args) => listOpsEventsTool(env, args, identity.workspace_id),
+  get_factory_summary: (env, identity, args) =>
+    getFactorySummaryTool(env, args, identity.workspace_id),
+  list_projects: (env, identity) => listProjectsTool(env, identity.workspace_id),
+  search_workspace: (env, identity, args) =>
+    searchWorkspaceTool(env, args, identity.workspace_id),
   dispatch_card: (env, identity, args) => dispatchCardTool(env, identity, args),
-  list_runs: (env, _identity, args) => listRunsTool(env, args),
+  list_runs: (env, identity, args) => listRunsTool(env, args, identity.workspace_id),
   stop_run: (env, identity, args) => stopRunTool(env, identity, args),
   clip_url: (env, identity, args) => clipUrlTool(env, identity, args),
-  list_company_tasks: (env, _identity, args) => runTaskTool(() => queryCompanyTasks(env, args)),
+  list_company_tasks: (env, identity, args) =>
+    runTaskTool(() => queryCompanyTasks(env, args, identity.workspace_id)),
   create_company_task: (env, identity, args) => runTaskTool(() => createCompanyTask(env, identity, args)),
   update_company_task: (env, identity, args) => updateCompanyTaskTool(env, identity, args),
   save_document: (env, identity, args) => runDocumentTool(() => saveDocument(env, identity, args)),
-  read_document: (env, _identity, args) =>
+  read_document: (env, identity, args) =>
     runDocumentTool(async () => {
       const key = documentKey(args);
-      const document = await getDocumentByKey(env, key);
+      const document = await getDocumentByKey(env, key, identity.workspace_id);
       if (!document) {
         throw new DocumentError(404, "not_found", "Document not found");
       }
       return { document };
     }),
-  list_documents: (env, _identity, args) =>
+  list_documents: (env, identity, args) =>
     runDocumentTool(async () => {
       const pinned = typeof args.pinned === "boolean" ? args.pinned : undefined;
       const limit = args.limit !== undefined ? Number(args.limit) : undefined;
-      const documents = await listDocuments(env, {
-        tag: asString(args.tag) || undefined,
-        category: asString(args.category) || asString(args.folder) || undefined,
-        project_id: asString(args.project_id) || undefined,
-        pinned,
-        limit: Number.isInteger(limit) ? limit : undefined,
-      });
+      const documents = await listDocuments(
+        env,
+        {
+          tag: asString(args.tag) || undefined,
+          category: asString(args.category) || asString(args.folder) || undefined,
+          project_id: asString(args.project_id) || undefined,
+          pinned,
+          limit: Number.isInteger(limit) ? limit : undefined,
+        },
+        identity.workspace_id,
+      );
       return { documents };
     }),
-  search_documents: (env, _identity, args) =>
+  search_documents: (env, identity, args) =>
     runDocumentTool(async () => {
       const query = asString(args.query);
       const pinned = typeof args.pinned === "boolean" ? args.pinned : undefined;
       const limit = args.limit !== undefined ? Number(args.limit) : undefined;
-      const documents = await searchDocuments(env, query, {
-        tag: asString(args.tag) || undefined,
-        category: asString(args.category) || asString(args.folder) || undefined,
-        project_id: asString(args.project_id) || undefined,
-        pinned,
-        limit: Number.isInteger(limit) ? limit : undefined,
-      });
+      const documents = await searchDocuments(
+        env,
+        query,
+        {
+          tag: asString(args.tag) || undefined,
+          category: asString(args.category) || asString(args.folder) || undefined,
+          project_id: asString(args.project_id) || undefined,
+          pinned,
+          limit: Number.isInteger(limit) ? limit : undefined,
+        },
+        identity.workspace_id,
+      );
       return { query, documents };
     }),
   delete_document: (env, identity, args) =>
@@ -1075,7 +1134,7 @@ async function dispatch(request: RpcRequest, identity: Identity, env: Env): Prom
     if (uri !== "snxw://standards") {
       return rpcError(id, -32602, `Unknown resource: ${uri || "(missing)"}`, { status: 404 });
     }
-    const standards = await readStandards(env, {});
+    const standards = await readStandards(env, {}, identity.workspace_id);
     return rpcResult(id, {
       contents: [
         { uri, mimeType: "application/json", text: JSON.stringify(standards) },

@@ -197,13 +197,15 @@ export async function clipUrlToNote(
   const now = nowIso();
   const id = newId("note");
 
+  const workspaceId = identity.workspace_id || "workspace";
   const results = await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO notes (id, project_id, card_id, title, body, tags, pinned, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO notes (id, workspace_id, project_id, card_id, title, body, tags, pinned, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING *`,
     ).bind(
       id,
+      workspaceId,
       optionalString(input.project_id, 200),
       optionalString(input.card_id, 200),
       article.title,
@@ -219,11 +221,12 @@ export async function clipUrlToNote(
       action: "note.clip",
       subject: id,
       detail: { url: page.url, chars: article.text.length },
+      workspace_id: workspaceId,
     }),
   ]);
 
   const note = { ...(results[0]!.results[0] as NoteRow), tags_list: tags };
-  await broadcast(env, "note", note);
+  await broadcast(env, "note", note, workspaceId);
   return {
     note,
     extracted: {

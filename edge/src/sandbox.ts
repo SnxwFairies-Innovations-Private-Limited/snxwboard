@@ -200,6 +200,23 @@ export async function dispatchCardSandbox(
   if (!isPrivileged(identity)) {
     throw new SandboxError(403, "forbidden", "Only owner or admin may dispatch a sandbox run");
   }
+  const sandboxFlag = env.SANDBOX_ENABLED?.trim().toLowerCase();
+  if (sandboxFlag === "false") {
+    throw new SandboxError(
+      501,
+      "sandbox_disabled",
+      "Cloud sandbox containers are opt-in and disabled by default",
+    );
+  }
+  const workspaceId = identity.workspace_id || "workspace";
+  if (workspaceId !== "workspace" || env.HOSTED_MULTI_TENANT?.trim().toLowerCase() === "true") {
+    const ws = await env.DB.prepare("SELECT sandbox_enabled FROM workspaces WHERE id = ?")
+      .bind(workspaceId)
+      .first<{ sandbox_enabled: number }>();
+    if (ws?.sandbox_enabled !== 1 && !(sandboxFlag === "true" && workspaceId === "workspace")) {
+      throw new SandboxError(501, "sandbox_not_enabled", "Cloud sandbox containers are not enabled for this workspace");
+    }
+  }
   const dispatchUrl = env.SANDBOX_DISPATCH_URL?.trim().replace(/\/+$/, "") ?? "";
   const dispatchSecret = env.SANDBOX_DISPATCH_SECRET?.trim() ?? "";
   const callbackUrl = resolveCallbackUrl(env.SANDBOX_CALLBACK_URL);
@@ -211,8 +228,8 @@ export async function dispatchCardSandbox(
     );
   }
 
-  const card = await env.DB.prepare("SELECT * FROM cards WHERE id = ?")
-    .bind(cardId)
+  const card = await env.DB.prepare("SELECT * FROM cards WHERE id = ? AND workspace_id = ?")
+    .bind(cardId, workspaceId)
     .first<CardRow>();
   if (!card) {
     throw new SandboxError(404, "not_found", "Card not found");
@@ -225,7 +242,7 @@ export async function dispatchCardSandbox(
     );
   }
 
-  const blockers = await getOpenBlockersForCard(env.DB, cardId);
+  const blockers = await getOpenBlockersForCard(env.DB, cardId, workspaceId);
   if (blockers.length > 0) {
     throw new SandboxError(
       409,
@@ -236,7 +253,7 @@ export async function dispatchCardSandbox(
   }
 
   if (input.override_wip !== true) {
-    const wipCap = await getWipCapState(env);
+    const wipCap = await getWipCapState(env, undefined, workspaceId);
     if (wipCap.paused) {
       throw new SandboxError(
         429,
@@ -324,18 +341,21 @@ export async function dispatchCardSandbox(
       `UPDATE cards
           SET status = 'running', lease_agent = ?, lease_expires_at = ?,
               revision_token = ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND version = ?
+        WHERE id = ? AND workspace_id = ? AND version = ?
         RETURNING *`,
-    ).bind(leaseAgent, leaseExpiresAt, revision, now, card.id, card.version),
+    ).bind(leaseAgent, leaseExpiresAt, revision, now, card.id, workspaceId, card.version),
     env.DB.prepare(
       `INSERT INTO sandbox_runs
-         (id, card_id, actor, agent, repo, branch, tier, vcpu, memory_mib, disk_mb,
+         (id, workspace_id, card_id, actor, agent, repo, branch, tier, vcpu, memory_mib, disk_mb,
           max_duration_sec, status, sandbox_id, prompt, started_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM cards WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?
+        )
        RETURNING *`,
     ).bind(
       runId,
+      workspaceId,
       card.id,
       identity.handle,
       agent,
@@ -351,20 +371,25 @@ export async function dispatchCardSandbox(
       now,
       now,
       card.id,
+      workspaceId,
       revision,
       nextVersion,
     ),
     env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'sandbox.dispatch', ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)`,
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'sandbox.dispatch', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM cards WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?
+        )`,
     ).bind(
+      workspaceId,
       newId("aud"),
       identity.handle,
       card.id,
       JSON.stringify({ run_id: runId, tier, agent, max_duration_sec: maxDurationSec }),
       now,
       card.id,
+      workspaceId,
       revision,
       nextVersion,
     ),
@@ -378,18 +403,19 @@ export async function dispatchCardSandbox(
   }
 
   const cardWithDeps = { ...updatedCard, blocked_by: blockers };
-  await broadcast(env, "card", cardWithDeps);
-  await broadcast(env, "sandbox_run", createdRun);
+  await broadcast(env, "card", cardWithDeps, workspaceId);
+  await broadcast(env, "sandbox_run", createdRun, workspaceId);
   return { run: createdRun, card: cardWithDeps };
 }
 
 export async function listSandboxRuns(
   db: D1Database,
   opts: { card_id?: string; status?: string; limit?: number } = {},
+  workspaceId = "workspace",
 ): Promise<SandboxRunRow[]> {
   const limit = parsePositiveInt(opts.limit, 50, 1, 200);
-  const clauses: string[] = [];
-  const binds: unknown[] = [];
+  const clauses: string[] = ["workspace_id = ?"];
+  const binds: unknown[] = [workspaceId];
   if (opts.card_id) {
     clauses.push("card_id = ?");
     binds.push(opts.card_id);
@@ -406,7 +432,17 @@ export async function listSandboxRuns(
   return rows.results ?? [];
 }
 
-export async function getSandboxRun(db: D1Database, runId: string): Promise<SandboxRunRow | null> {
+export async function getSandboxRun(
+  db: D1Database,
+  runId: string,
+  workspaceId?: string,
+): Promise<SandboxRunRow | null> {
+  if (workspaceId) {
+    return db
+      .prepare("SELECT * FROM sandbox_runs WHERE id = ? AND workspace_id = ?")
+      .bind(runId, workspaceId)
+      .first<SandboxRunRow>();
+  }
   return db.prepare("SELECT * FROM sandbox_runs WHERE id = ?").bind(runId).first<SandboxRunRow>();
 }
 
@@ -419,7 +455,8 @@ export async function stopSandboxRun(
   if (!isPrivileged(identity)) {
     throw new SandboxError(403, "forbidden", "Only owner or admin may stop a sandbox run");
   }
-  const run = await getSandboxRun(env.DB, runId);
+  const workspaceId = identity.workspace_id || "workspace";
+  const run = await getSandboxRun(env.DB, runId, workspaceId);
   if (!run) {
     throw new SandboxError(404, "not_found", "Sandbox run not found");
   }
@@ -440,37 +477,50 @@ export async function stopSandboxRun(
       `UPDATE cards
           SET status = 'ready', lease_agent = NULL, lease_expires_at = NULL,
               revision_token = ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND status = 'running' AND lease_agent = ?
-          AND EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))
+        WHERE id = ? AND workspace_id = ? AND status = 'running' AND lease_agent = ?
+          AND EXISTS (
+            SELECT 1 FROM sandbox_runs WHERE id = ? AND workspace_id = ? AND status IN ('queued', 'running')
+          )
         RETURNING *`,
-    ).bind(newId("rev"), now, run.card_id, leaseAgent, runId),
+    ).bind(newId("rev"), now, run.card_id, workspaceId, leaseAgent, runId, workspaceId),
     env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'sandbox.stop', ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))`,
-    ).bind(newId("aud"), identity.handle, run.card_id, JSON.stringify({ run_id: runId }), now, runId),
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'sandbox.stop', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM sandbox_runs WHERE id = ? AND workspace_id = ? AND status IN ('queued', 'running')
+        )`,
+    ).bind(
+      workspaceId,
+      newId("aud"),
+      identity.handle,
+      run.card_id,
+      JSON.stringify({ run_id: runId }),
+      now,
+      runId,
+      workspaceId,
+    ),
     env.DB.prepare(
       `UPDATE sandbox_runs
           SET status = 'stopped', finished_at = ?, updated_at = ?
-        WHERE id = ? AND status IN ('queued', 'running')
+        WHERE id = ? AND workspace_id = ? AND status IN ('queued', 'running')
         RETURNING *`,
-    ).bind(now, now, runId),
+    ).bind(now, now, runId, workspaceId),
   ]);
 
   const updatedRun = (results[2]?.results?.[0] ?? null) as SandboxRunRow | null;
   if (!updatedRun) {
-    return { run: (await getSandboxRun(env.DB, runId)) ?? run, card: null };
+    return { run: (await getSandboxRun(env.DB, runId, workspaceId)) ?? run, card: null };
   }
   const updatedCardRaw = (results[0]?.results?.[0] ?? null) as CardRow | null;
   let cardWithDeps: (CardRow & { blocked_by: string[] }) | null = null;
   if (updatedCardRaw) {
     cardWithDeps = {
       ...updatedCardRaw,
-      blocked_by: await getOpenBlockersForCard(env.DB, updatedCardRaw.id),
+      blocked_by: await getOpenBlockersForCard(env.DB, updatedCardRaw.id, workspaceId),
     };
-    await broadcast(env, "card", cardWithDeps);
+    await broadcast(env, "card", cardWithDeps, workspaceId);
   }
-  await broadcast(env, "sandbox_run", updatedRun);
+  await broadcast(env, "sandbox_run", updatedRun, workspaceId);
   return { run: updatedRun, card: cardWithDeps };
 }
 
@@ -503,16 +553,24 @@ export async function handleDispatchCard(c: Context<AppEnv>): Promise<Response> 
 }
 
 export async function handleListRuns(c: Context<AppEnv>): Promise<Response> {
-  const runs = await listSandboxRuns(c.env.DB, {
-    card_id: c.req.query("card_id") || undefined,
-    status: c.req.query("status") || undefined,
-    limit: c.req.query("limit") ? Number(c.req.query("limit")) : undefined,
-  });
+  const runs = await listSandboxRuns(
+    c.env.DB,
+    {
+      card_id: c.req.query("card_id") || undefined,
+      status: c.req.query("status") || undefined,
+      limit: c.req.query("limit") ? Number(c.req.query("limit")) : undefined,
+    },
+    c.get("identity").workspace_id,
+  );
   return c.json({ runs });
 }
 
 export async function handleGetRun(c: Context<AppEnv>): Promise<Response> {
-  const run = await getSandboxRun(c.env.DB, c.req.param("id") ?? "");
+  const run = await getSandboxRun(
+    c.env.DB,
+    c.req.param("id") ?? "",
+    c.get("identity").workspace_id,
+  );
   if (!run) return jsonError(c, 404, "not_found", "Sandbox run not found");
   return c.json({ run });
 }
@@ -591,6 +649,7 @@ export async function handleSandboxCallback(c: Context<AppEnv>): Promise<Respons
 
   const existing = await getSandboxRun(c.env.DB, runId);
   if (!existing) return jsonError(c, 404, "not_found", "Sandbox run not found");
+  const workspaceId = existing.workspace_id || "workspace";
   if (TERMINAL_STATUSES.has(existing.status)) {
     return c.json({ run: existing, card: null, duplicate: true });
   }
@@ -625,8 +684,10 @@ export async function handleSandboxCallback(c: Context<AppEnv>): Promise<Respons
               lease_agent = CASE WHEN ? = 'review' THEN lease_agent ELSE NULL END,
               lease_expires_at = CASE WHEN ? = 'review' THEN lease_expires_at ELSE NULL END,
               revision_token = ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND status = 'running' AND lease_agent = ?
-          AND EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))
+        WHERE id = ? AND workspace_id = ? AND status = 'running' AND lease_agent = ?
+          AND EXISTS (
+            SELECT 1 FROM sandbox_runs WHERE id = ? AND workspace_id = ? AND status IN ('queued', 'running')
+          )
         RETURNING *`,
     ).bind(
       nextCardStatus,
@@ -635,39 +696,47 @@ export async function handleSandboxCallback(c: Context<AppEnv>): Promise<Respons
       newId("rev"),
       now,
       existing.card_id,
+      workspaceId,
       leaseAgent,
       runId,
+      workspaceId,
     ),
     c.env.DB.prepare(
-      `INSERT INTO ops_events (id, type, source, payload, received_at)
-       SELECT ?, ?, 'sandbox', ?, ?
-        WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))`,
-    ).bind(opsId, opsKind, JSON.stringify(opsPayload), now, runId),
+      `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
+       SELECT ?, ?, ?, 'sandbox', ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM sandbox_runs WHERE id = ? AND workspace_id = ? AND status IN ('queued', 'running')
+        )`,
+    ).bind(workspaceId, opsId, opsKind, JSON.stringify(opsPayload), now, runId, workspaceId),
     c.env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'sandbox.callback', ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE id = ? AND status IN ('queued', 'running'))`,
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'sandbox.callback', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM sandbox_runs WHERE id = ? AND workspace_id = ? AND status IN ('queued', 'running')
+        )`,
     ).bind(
+      workspaceId,
       newId("aud"),
       leaseAgent,
       existing.card_id,
       JSON.stringify({ run_id: runId, status, exit_code: exitCode }),
       now,
       runId,
+      workspaceId,
     ),
     c.env.DB.prepare(
       `UPDATE sandbox_runs
           SET status = ?, summary = COALESCE(?, summary), diff_excerpt = COALESCE(?, diff_excerpt),
               exit_code = COALESCE(?, exit_code), error = COALESCE(?, error),
               finished_at = ?, updated_at = ?
-        WHERE id = ? AND status IN ('queued', 'running')
+        WHERE id = ? AND workspace_id = ? AND status IN ('queued', 'running')
         RETURNING *`,
-    ).bind(status, summary, diffExcerpt, exitCode, errorMsg, now, now, runId),
+    ).bind(status, summary, diffExcerpt, exitCode, errorMsg, now, now, runId, workspaceId),
   ]);
 
   const updatedRun = (results[3]?.results?.[0] ?? null) as SandboxRunRow | null;
   if (!updatedRun) {
-    const settled = (await getSandboxRun(c.env.DB, runId)) ?? existing;
+    const settled = (await getSandboxRun(c.env.DB, runId, workspaceId)) ?? existing;
     return c.json({ run: settled, card: null, duplicate: true });
   }
   const updatedCardRaw = (results[0]?.results?.[0] ?? null) as CardRow | null;
@@ -675,14 +744,19 @@ export async function handleSandboxCallback(c: Context<AppEnv>): Promise<Respons
   if (updatedCardRaw) {
     cardWithDeps = {
       ...updatedCardRaw,
-      blocked_by: await getOpenBlockersForCard(c.env.DB, updatedCardRaw.id),
+      blocked_by: await getOpenBlockersForCard(c.env.DB, updatedCardRaw.id, workspaceId),
     };
-    await broadcast(c.env, "card", cardWithDeps);
+    await broadcast(c.env, "card", cardWithDeps, workspaceId);
   }
-  await broadcast(c.env, "sandbox_run", updatedRun);
-  await broadcast(c.env, "ops", {
-    events: [{ id: opsId, type: opsKind, source: "sandbox", payload: opsPayload, received_at: now }],
-  });
+  await broadcast(c.env, "sandbox_run", updatedRun, workspaceId);
+  await broadcast(
+    c.env,
+    "ops",
+    {
+      events: [{ id: opsId, type: opsKind, source: "sandbox", payload: opsPayload, received_at: now }],
+    },
+    workspaceId,
+  );
 
   return c.json({ run: updatedRun, card: cardWithDeps });
 }

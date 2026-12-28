@@ -4,7 +4,7 @@ import { errorBody } from "./http";
 
 const CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS =
-  "Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control";
+  "Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control, X-Snxw-Csrf";
 const CORS_MAX_AGE = "600";
 
 function normalizeOrigin(raw: string): string | null {
@@ -71,6 +71,7 @@ export const corsMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   }
 
   await next();
+  if (c.res.status === 101) return;
 
   if (allowedOrigin) {
     c.header("access-control-allow-origin", allowedOrigin);
