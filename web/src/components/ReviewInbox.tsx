@@ -254,8 +254,8 @@ export function ReviewInbox({
               </p>
               <p className="text-ink-muted mt-1 text-xs">
                 {streamStatus === 'auth_error'
-                  ? 'Your token was rejected. Update your credentials in Settings to load live cards.'
-                  : 'Sign in from Settings to load live cards. Sample data is only shown in Demo Mode.'}
+                  ? 'Your sign-in was rejected. Sign in again to load live cards.'
+                  : 'Sign in to load live cards from your workspace.'}
               </p>
             </>
           ) : streamStatus === 'connecting' || streamStatus === 'reconnecting' ? (

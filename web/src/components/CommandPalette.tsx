@@ -56,6 +56,7 @@ type PaletteIcon =
   | 'workspace'
   | 'fleet'
   | 'standards'
+  | 'documents'
   | 'note'
   | 'capture'
   | 'theme';
@@ -123,6 +124,7 @@ export function CommandPalette({
           onClose();
         },
       },
+      { id: 'nav-documents', group: 'Surfaces', label: 'Go to Documents & Knowledge', icon: 'documents', run: go('documents') },
       { id: 'nav-inbox', group: 'Surfaces', label: 'Go to Review Inbox', icon: 'inbox', run: go('inbox') },
       { id: 'nav-tasks', group: 'Surfaces', label: 'Go to Company Tasks', icon: 'tasks', run: go('tasks') },
       { id: 'nav-ops', group: 'Surfaces', label: 'Go to Ops Feed', icon: 'ops', run: go('ops') },
@@ -165,11 +167,11 @@ export function CommandPalette({
 
     const noteItems: PaletteItem[] = notes.map((note) => ({
       id: `note-${note.id}`,
-      group: 'Notes',
+      group: 'Documents',
       label: note.title,
-      hint: note.tags_list.join(', '),
+      hint: note.source_agent ?? note.tags_list.join(', '),
       icon: 'note',
-      run: go('workspace'),
+      run: go('documents'),
     }));
 
     const stdItems: PaletteItem[] = standards.map((std) => ({
@@ -227,6 +229,7 @@ export function CommandPalette({
       );
     }
     const icons: Record<Exclude<PaletteIcon, 'theme'>, ReactNode> = {
+      documents: <FileText className="text-ink-muted h-4 w-4" />,
       inbox: <Inbox className="h-4 w-4 text-[#C25E0A] dark:text-[#FCD34D]" />,
       tasks: <Building2 className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,
       ops: <Activity className="h-4 w-4 text-[#124DA3] dark:text-[#85D0FF]" />,

@@ -15,6 +15,7 @@ import type {
   AgentPresenceStatus,
   AppStreamStatus,
   AuditEvent,
+  AuthMe,
   AuthMode,
   BoardColumnStatus,
   Card,
@@ -388,6 +389,9 @@ export function mapEdgeNote(raw: RawNoteInput): Note {
   return {
     ...raw,
     pinned: Boolean(raw.pinned),
+    slug: raw.slug ?? null,
+    category: raw.category?.trim() || 'general',
+    source_agent: raw.source_agent ?? raw.created_by ?? null,
     tags_list: Array.isArray(raw.tags_list) ? raw.tags_list : [],
   };
 }
@@ -520,7 +524,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
   }
 
   private getCredentials(): RequestCredentials {
-    return this.authMode === 'cloudflare_access' ? 'include' : 'same-origin';
+    return 'include';
   }
 
   private async toApiError(response: Response, message?: string): Promise<ApiError> {
@@ -1144,6 +1148,14 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
 
   getMe(): Promise<Me> {
     return this.send('GET', '/v1/me');
+  }
+
+  getAuthMe(): Promise<AuthMe> {
+    return this.send('GET', '/v1/auth/me');
+  }
+
+  async logout(): Promise<void> {
+    await this.send('POST', '/v1/auth/logout');
   }
 
   async signOut(): Promise<void> {

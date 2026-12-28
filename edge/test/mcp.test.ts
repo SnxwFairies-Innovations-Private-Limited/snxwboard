@@ -83,6 +83,11 @@ describe("MCP", () => {
       "list_company_tasks",
       "create_company_task",
       "update_company_task",
+      "save_document",
+      "read_document",
+      "list_documents",
+      "search_documents",
+      "delete_document",
     ]);
 
     const resources = await rpc(env, owner.token, { jsonrpc: "2.0", id: 3, method: "resources/list" });

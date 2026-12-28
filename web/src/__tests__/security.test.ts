@@ -120,10 +120,9 @@ describe('browser security controls', () => {
       authMode: 'bearer' as const,
       ownerHandle: '@owner',
       localDaemonUrl: 'http://127.0.0.1:7766',
-      demoMode: false,
     };
 
-    for (const tab of ['inbox', 'board', 'fleet', 'standards'] as const) {
+    for (const tab of ['documents', 'inbox', 'board', 'fleet', 'standards'] as const) {
       const html = renderToStaticMarkup(
         createElement(App, {
           initialConfig: liveConfig,
@@ -144,7 +143,6 @@ describe('browser security controls', () => {
         onCreateStandard: async () => undefined,
         onSaveConfig: () => undefined,
         onClearToken: () => undefined,
-        onResetDemo: () => undefined,
       }),
     );
     expect(settingsHtml).not.toContain(fakeToken);

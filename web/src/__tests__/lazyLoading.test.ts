@@ -1,19 +1,47 @@
 /** @vitest-environment happy-dom */
 import React, { Suspense, lazy, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App, ChunkLoadErrorBoundary } from '../App';
 import type { ConnectionConfig } from '../lib/types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const DEMO_CONFIG: ConnectionConfig = {
-  apiUrl: '',
+const LIVE_CONFIG: ConnectionConfig = {
+  apiUrl: 'https://api.example.com',
   authMode: 'bearer',
   ownerHandle: '@owner',
   localDaemonUrl: 'http://127.0.0.1:8787',
-  demoMode: true,
 };
+
+function stubLiveFetch(): void {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/inbox/stream')) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(':ok\n\n'));
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        );
+      }
+      if (url.includes('/v1/tasks')) {
+        return new Response(JSON.stringify({ tasks: [], companies: [], people: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }),
+  );
+}
 
 function render(ui: React.ReactElement) {
   const container = document.createElement('div');
@@ -98,6 +126,10 @@ describe('ChunkLoadErrorBoundary', () => {
 describe('App lazy-loaded surfaces', () => {
   let mounted: ReturnType<typeof render> | null = null;
 
+  beforeEach(() => {
+    stubLiveFetch();
+  });
+
   afterEach(() => {
     mounted?.unmount();
     mounted = null;
@@ -106,7 +138,7 @@ describe('App lazy-loaded surfaces', () => {
 
   it('lazy-loads a tab on navigation and renders its content', async () => {
     mounted = render(
-      React.createElement(App, { initialConfig: DEMO_CONFIG, initialToken: '', initialTab: 'inbox' }),
+      React.createElement(App, { initialConfig: LIVE_CONFIG, initialToken: 'test-token-live', initialTab: 'inbox' }),
     );
     await flush();
 
@@ -126,7 +158,7 @@ describe('App lazy-loaded surfaces', () => {
 
   it('mounts the command palette on open and unmounts it on close', async () => {
     mounted = render(
-      React.createElement(App, { initialConfig: DEMO_CONFIG, initialToken: '', initialTab: 'inbox' }),
+      React.createElement(App, { initialConfig: LIVE_CONFIG, initialToken: 'test-token-live', initialTab: 'inbox' }),
     );
     await flush();
 
@@ -147,7 +179,7 @@ describe('App lazy-loaded surfaces', () => {
 
   it('mounts quick capture on open and unmounts it on close', async () => {
     mounted = render(
-      React.createElement(App, { initialConfig: DEMO_CONFIG, initialToken: '', initialTab: 'inbox' }),
+      React.createElement(App, { initialConfig: LIVE_CONFIG, initialToken: 'test-token-live', initialTab: 'inbox' }),
     );
     await flush();
 

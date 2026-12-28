@@ -88,7 +88,7 @@ export function FleetAndSchedules({
           <div className="surface-panel rounded-2xl border border-dashed p-8 text-center">
             <p className="text-ink-muted text-xs">
               {isStreamDisconnected(streamStatus)
-                ? 'Connect from Settings to load live fleet presence. Sample data is only shown in Demo Mode.'
+                ? 'Sign in to load live fleet presence.'
                 : 'No agents have published presence yet. Connected daemons report via POST /v1/presence.'}
             </p>
           </div>
@@ -275,7 +275,7 @@ export function FleetAndSchedules({
             {schedules.length === 0 && (
               <p className="text-ink-muted p-6 text-center text-xs">
                 {isStreamDisconnected(streamStatus)
-                  ? 'Connect from Settings to load live schedules. Sample data is only shown in Demo Mode.'
+                  ? 'Sign in to load live schedules.'
                   : 'No recurring schedules configured yet.'}
               </p>
             )}

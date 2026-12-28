@@ -9,12 +9,11 @@ import type { ConnectionConfig } from '../lib/types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const DEMO_CONFIG: ConnectionConfig = {
-  apiUrl: '',
+const LIVE_CONFIG: ConnectionConfig = {
+  apiUrl: 'https://api.example.com',
   authMode: 'bearer',
   ownerHandle: '@owner',
   localDaemonUrl: '',
-  demoMode: true,
 };
 const TOKEN_KEY = 'snxwboard.team.token.v1';
 
@@ -57,8 +56,60 @@ afterEach(async () => {
 });
 
 describe('Company Tasks tab', () => {
+  let liveTasks: Array<Record<string, unknown>>;
+
   beforeEach(async () => {
-    await act(async () => root.render(createElement(App, { initialConfig: DEMO_CONFIG, initialTab: 'tasks' })));
+    liveTasks = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+        const url = new URL(String(input));
+        const json = (body: unknown, status = 200) =>
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { 'content-type': 'application/json' },
+          });
+        if (url.pathname === '/v1/inbox/stream') {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(':ok\n\n'));
+                init.signal?.addEventListener('abort', () => {
+                  try {
+                    controller.close();
+                  } catch {
+                  }
+                });
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          );
+        }
+        if (url.pathname === '/v1/team') return json({ members: [] });
+        if (url.pathname === '/v1/tasks' && (init.method ?? 'GET') === 'POST') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+          const task = {
+            ...BLANK_TASK,
+            id: `t${liveTasks.length + 1}`,
+            ...body,
+            due_day: null,
+            last_update: null,
+            last_update_by: null,
+            last_update_at: null,
+            done_at: null,
+            created_at: '',
+            updated_at: '',
+          };
+          liveTasks = [...liveTasks, task];
+          return json({ task });
+        }
+        if (url.pathname === '/v1/tasks') {
+          return json({ tasks: liveTasks, companies: [], people: [] });
+        }
+        return json({});
+      }),
+    );
+    await act(async () => root.render(createElement(App, { initialConfig: LIVE_CONFIG, initialToken: 'test-token-live', initialTab: 'tasks' })));
     await settle();
   });
 
@@ -89,10 +140,10 @@ describe('Company Tasks tab', () => {
     expect(document.querySelector('button[aria-label="Next month"]')).toBeTruthy();
   });
 
-  it('does not offer sign-ins in Demo Mode', async () => {
+  it('opens the live team dialog and never shows Demo Mode copy', async () => {
     await click(button('Team'));
-    expect(page()).toContain('Connect to your board to give people a sign-in.');
-    expect(button('New link')).toBeUndefined();
+    expect(page()).toContain('Choose what each person sees');
+    expect(page()).not.toContain('Demo Mode');
   });
 });
 

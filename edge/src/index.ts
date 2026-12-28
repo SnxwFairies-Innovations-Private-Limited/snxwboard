@@ -43,6 +43,22 @@ import {
   handleUpsertOpsDigest,
 } from "./ops";
 import { handleClipNote } from "./clip";
+import {
+  handleDeleteDocument,
+  handleGetDocument,
+  handleListDocuments,
+  handleSaveDocument,
+  handleSearchDocuments,
+  handleUpdateDocument,
+} from "./documents";
+import {
+  handleAuthLogout,
+  handleAuthMe,
+  handleGithubCallback,
+  handleGithubStart,
+  handleGoogleCallback,
+  handleGoogleStart,
+} from "./oauth";
 import { handleGithubWebhook } from "./github";
 import {
   handleDispatchCard,
@@ -193,6 +209,14 @@ app.use("*", async (c, next) => {
   return next();
 });
 
+const PUBLIC_AUTH_PATHS = new Set([
+  "/v1/auth/google/start",
+  "/v1/auth/google/callback",
+  "/v1/auth/github/start",
+  "/v1/auth/github/callback",
+  "/v1/auth/logout",
+]);
+
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/webhooks/github") return next();
@@ -201,6 +225,7 @@ app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/digests" && c.req.header("x-ops-signature")) {
     return next();
   }
+  if (PUBLIC_AUTH_PATHS.has(c.req.path)) return next();
   return requireAuth(c, next);
 });
 app.use("/v1/*", rateLimit, enforceBoardView);
@@ -232,6 +257,13 @@ app.post("/v1/notes", handleCreateNote);
 app.post("/v1/notes/clip", handleClipNote);
 app.patch("/v1/notes/:id", handleUpdateNote);
 app.delete("/v1/notes/:id", handleDeleteNote);
+app.get("/v1/documents", handleListDocuments);
+app.get("/v1/documents/search", handleSearchDocuments);
+app.post("/v1/documents", handleSaveDocument);
+app.get("/v1/documents/:id", handleGetDocument);
+app.patch("/v1/documents/:id", handleUpdateDocument);
+app.put("/v1/documents/:id", handleUpdateDocument);
+app.delete("/v1/documents/:id", handleDeleteDocument);
 app.get("/v1/templates", handleListTemplates);
 app.post("/v1/templates", handleCreateTemplate);
 app.delete("/v1/templates/:id", handleDeleteTemplate);
@@ -249,6 +281,12 @@ app.post("/v1/tasks/:id/restore", handleRestoreTask);
 app.get("/v1/tasks/:id/updates", handleListTaskUpdates);
 app.post("/v1/tasks/:id/updates", handleAddTaskUpdate);
 app.post("/v1/tasks/:id/test-result", handleRecordTestResult);
+app.get("/v1/auth/google/start", handleGoogleStart);
+app.get("/v1/auth/google/callback", handleGoogleCallback);
+app.get("/v1/auth/github/start", handleGithubStart);
+app.get("/v1/auth/github/callback", handleGithubCallback);
+app.get("/v1/auth/me", handleAuthMe);
+app.post("/v1/auth/logout", handleAuthLogout);
 app.get("/v1/me", handleMe);
 app.post("/v1/me/sign-out", handleSignOut);
 app.get("/v1/team", handleListTeam);
@@ -1310,8 +1348,12 @@ app.patch("/v1/identities/:handle", async (c) => {
 
 app.get("/v1/inbox/stream", async (c) => {
   const identity = c.get("identity");
-  const handle = normalizeHandle(c.req.query("handle"));
-  if (!handle) return jsonError(c, 400, "invalid_handle", "handle is required");
+  const rawHandle = c.req.query("handle");
+  const handle =
+    rawHandle === undefined || rawHandle.trim() === ""
+      ? identity.handle
+      : normalizeHandle(rawHandle);
+  if (!handle) return jsonError(c, 400, "invalid_handle", "handle is invalid");
   if (!canActFor(identity, handle)) {
     return jsonError(c, 403, "forbidden", "Caller may not read another handle's inbox");
   }

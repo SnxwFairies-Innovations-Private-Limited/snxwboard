@@ -11,8 +11,8 @@ import {
   type CompanyTaskPresetsPayload,
   type CompanyTasksApi,
   type CompanyTaskUpdate,
-} from './companyTasks';
-import { addDays, COMPLIANCE_NOTE, COMPLIANCE_PRESETS, nextDueDate, todayInIndia } from './recurrence';
+} from '../../lib/companyTasks';
+import { addDays, COMPLIANCE_NOTE, COMPLIANCE_PRESETS, nextDueDate, todayInIndia } from '../../lib/recurrence';
 
 const dayOf = (date: string | null) => (date ? Number(date.slice(8)) : null);
 

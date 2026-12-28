@@ -6,7 +6,6 @@ import {
   KeyRound,
   Plus,
   Radio,
-  RotateCcw,
   Save,
   Server,
   Trash2,
@@ -33,7 +32,6 @@ export interface StandardsAndSettingsProps {
   onCreateStandard: (payload: CreateStandardPayload) => Promise<void>;
   onSaveConfig: (next: ConnectionConfig, newToken?: string) => void;
   onClearToken: () => void;
-  onResetDemo: () => void;
 }
 
 function escapeCsvCell(value: string): string {
@@ -54,7 +52,6 @@ function validateOptionalUrl(
 }
 
 const STREAM_LABEL: Record<AppStreamStatus, string> = {
-  demo: 'Zero-Config Demo Mode',
   connected: 'Connected (Live SSE)',
   auth_required: 'Sign in required',
   auth_error: 'Signed out / token rejected',
@@ -82,7 +79,6 @@ export function StandardsAndSettings({
   onCreateStandard,
   onSaveConfig,
   onClearToken,
-  onResetDemo,
 }: StandardsAndSettingsProps) {
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState('delivery');
@@ -183,7 +179,6 @@ export function StandardsAndSettings({
       apiUrl: apiCheck.url,
       ownerHandle: draftConfig.ownerHandle.trim() || '@owner',
       localDaemonUrl: daemonCheck.url,
-      demoMode: apiCheck.url === '' ? true : draftConfig.demoMode,
     };
     setDraftConfig(next);
     onSaveConfig(next, rawToken || undefined);
@@ -300,7 +295,7 @@ export function StandardsAndSettings({
             <div className="surface-panel rounded-2xl border border-dashed p-6 text-center">
               <p className="text-ink-muted text-xs">
                 {isStreamDisconnected(streamStatus)
-                  ? 'Connect from Settings to load live standards. Sample data is only shown in Demo Mode.'
+                  ? 'Sign in to load live standards from your workspace.'
                   : 'No active standards yet.'}
               </p>
             </div>
@@ -314,7 +309,7 @@ export function StandardsAndSettings({
           <div>
             <h2 className="text-ink text-base font-semibold">Connection &amp; Sign-In</h2>
             <p className="text-ink-muted text-xs">
-              Connect to your edge control plane or explore in zero-config Demo Mode.
+              Live edge control plane connection. Sign-in cookies work automatically; bearer tokens remain available for CLI and MCP agents.
             </p>
           </div>
         </div>
@@ -328,17 +323,6 @@ export function StandardsAndSettings({
               <Radio className="text-ink-secondary h-4 w-4" />
               <span className="text-ink font-medium">{STREAM_LABEL[streamStatus]}</span>
             </div>
-            <label className="text-ink-secondary flex cursor-pointer items-center gap-1.5 text-xs">
-              <input
-                type="checkbox"
-                checked={draftConfig.demoMode}
-                onChange={(e) =>
-                  setDraftConfig((prev) => ({ ...prev, demoMode: e.target.checked }))
-                }
-                className="h-4 w-4"
-              />
-              Demo Mode
-            </label>
           </div>
 
           {validationError && (
@@ -362,7 +346,6 @@ export function StandardsAndSettings({
                     setDraftConfig((prev) => ({
                       ...prev,
                       apiUrl: defaultApiUrl(),
-                      demoMode: false,
                     }))
                   }
                   className="signal-running rounded border px-2 py-0.5 font-mono text-[11px] font-medium transition hover:opacity-90"
@@ -380,7 +363,6 @@ export function StandardsAndSettings({
                   setDraftConfig((prev) => ({
                     ...prev,
                     apiUrl: e.target.value,
-                    demoMode: e.target.value.trim() === '' ? true : false,
                   }))
                 }
                 placeholder="https://api.snxwboard.app"
@@ -503,16 +485,7 @@ export function StandardsAndSettings({
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <button
-              type="button"
-              onClick={onResetDemo}
-              className="surface-muted text-ink-secondary inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition hover:opacity-90"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Reset Demo
-            </button>
-
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
             <button
               type="submit"
               className="btn-cruising inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition"

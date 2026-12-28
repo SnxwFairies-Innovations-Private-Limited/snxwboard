@@ -10,6 +10,9 @@ const ACCESS_CLOCK_SKEW_SECONDS = 30;
 const JWKS_TTL_MS = 60 * 60 * 1000;
 const JWKS_REFRESH_COOLDOWN_MS = 60 * 1000;
 export const SESSION_TOKEN_PREFIX = "snxs_";
+export const SESSION_COOKIE_NAME = "snxw_session";
+export const OAUTH_STATE_COOKIE_NAME = "snxw_oauth_state";
+export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -88,7 +91,7 @@ async function identityForSession(db: D1Database, token: string): Promise<Identi
   return toIdentity(row);
 }
 
-async function identityForEmail(db: D1Database, email: string): Promise<Identity | null> {
+export async function identityForEmail(db: D1Database, email: string): Promise<Identity | null> {
   const row = await db
     .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.email = ?`)
     .bind(email.toLowerCase())
@@ -99,6 +102,110 @@ async function identityForEmail(db: D1Database, email: string): Promise<Identity
 async function identityForStagingVisitor(env: Env): Promise<Identity | null> {
   const row = await env.DB.prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.handle = ?`)
     .bind(SNXWBOX_OWNER_HANDLE)
+    .first<IdentityRow>();
+  return toIdentity(row);
+}
+
+function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlEncodeText(value: string): string {
+  return base64UrlEncodeBytes(encoder.encode(value));
+}
+
+async function hmacSha256(input: string, secret: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(input));
+  return base64UrlEncodeBytes(new Uint8Array(signature));
+}
+
+export async function signCookieValue(payload: string, secret: string): Promise<string> {
+  const encoded = base64UrlEncodeText(payload);
+  const signature = await hmacSha256(encoded, secret);
+  return `${encoded}.${signature}`;
+}
+
+export async function verifyCookieValue(value: string, secret: string): Promise<string | null> {
+  const dot = value.lastIndexOf(".");
+  if (dot <= 0 || dot >= value.length - 1) return null;
+  const encoded = value.slice(0, dot);
+  const signature = value.slice(dot + 1);
+  if (!BASE64URL_RE.test(encoded) || !BASE64URL_RE.test(signature)) return null;
+  const expected = await hmacSha256(encoded, secret);
+  if (!constantTimeEqual(signature, expected)) return null;
+  try {
+    return new TextDecoder().decode(base64UrlToBytes(encoded));
+  } catch {
+    return null;
+  }
+}
+
+export function parseCookieValue(header: string | null, name: string): string | null {
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key !== name) continue;
+    const raw = part.slice(eq + 1).trim();
+    if (!raw) return null;
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return null;
+}
+
+export function buildCookieHeader(
+  name: string,
+  value: string,
+  maxAgeSeconds: number,
+  sameSite: "Lax" | "None" = "None",
+): string {
+  const maxAge = maxAgeSeconds <= 0 ? 0 : Math.floor(maxAgeSeconds);
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    "Path=/",
+    `Max-Age=${maxAge}`,
+    "HttpOnly",
+    "Secure",
+    `SameSite=${sameSite}`,
+  ];
+  if (maxAge === 0) parts.push("Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+  return parts.join("; ");
+}
+
+export function clearSessionCookieHeader(sameSite: "Lax" | "None" = "None"): string {
+  return buildCookieHeader(SESSION_COOKIE_NAME, "", 0, sameSite);
+}
+
+async function identityForCookie(db: D1Database, token: string, secret: string): Promise<Identity | null> {
+  const payloadText = await verifyCookieValue(token, secret);
+  if (!payloadText) return null;
+  let payload: { sub?: unknown; exp?: unknown };
+  try {
+    payload = JSON.parse(payloadText) as { sub?: unknown; exp?: unknown };
+  } catch {
+    return null;
+  }
+  if (typeof payload.sub !== "string" || !payload.sub) return null;
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) {
+    return null;
+  }
+  const row = await db
+    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.id = ?`)
+    .bind(payload.sub)
     .first<IdentityRow>();
   return toIdentity(row);
 }
@@ -114,11 +221,23 @@ async function authenticate(request: Request, env: Env): Promise<Identity | null
   }
 
   const accessJwt = request.headers.get("cf-access-jwt-assertion");
-  if (!accessJwt) return null;
-  const verified = await verifyAccessJwt(accessJwt, env);
-  if (!verified) return null;
-  const identity = verified.email ? await identityForEmail(env.DB, verified.email) : null;
-  return identity ?? (isSnxwboxStaging(env) ? identityForStagingVisitor(env) : null);
+  if (accessJwt) {
+    const verified = await verifyAccessJwt(accessJwt, env);
+    if (verified) {
+      const identity = verified.email ? await identityForEmail(env.DB, verified.email) : null;
+      return identity ?? (isSnxwboxStaging(env) ? identityForStagingVisitor(env) : null);
+    }
+  }
+
+  const secret = env.SESSION_SECRET?.trim();
+  if (secret) {
+    const sessionValue = parseCookieValue(request.headers.get("cookie"), SESSION_COOKIE_NAME);
+    if (sessionValue) {
+      const identity = await identityForCookie(env.DB, sessionValue, secret);
+      if (identity) return identity;
+    }
+  }
+  return null;
 }
 
 export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -130,7 +249,7 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
 };
 
-const LIMITED_VIEW_PATHS = /^\/v1\/(me|tasks|companies|people|inbox\/stream)(\/|$)/;
+const LIMITED_VIEW_PATHS = /^\/v1\/(me|auth|tasks|companies|people|inbox\/stream)(\/|$)/;
 
 export const enforceBoardView: MiddlewareHandler<AppEnv> = async (c, next) => {
   const identity = c.get("identity") as Identity | undefined;

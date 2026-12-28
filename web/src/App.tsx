@@ -5,6 +5,7 @@ import {
   BookOpen,
   Building2,
   Factory,
+  FileText,
   FolderKanban,
   GitFork,
   Inbox,
@@ -18,7 +19,7 @@ import {
   Sun,
   Zap,
 } from 'lucide-react';
-import { CockpitHero } from './components/CockpitHero';
+import { SignInScreen } from './components/SignInScreen';
 import { StagingBanner } from './components/StagingBanner';
 import { Toast, useToast } from './components/Toast';
 import {
@@ -118,6 +119,15 @@ const loadGraphAndTimelineView = () =>
       throw err;
     }));
 
+let documentsViewPromise: Promise<{ default: typeof import('./components/DocumentsView').DocumentsView }> | null = null;
+const loadDocumentsView = () =>
+  (documentsViewPromise ??= import('./components/DocumentsView')
+    .then((m) => ({ default: m.DocumentsView }))
+    .catch((err) => {
+      documentsViewPromise = null;
+      throw err;
+    }));
+
 let workspaceToolsPromise: Promise<{ default: typeof import('./components/WorkspaceToolsView').WorkspaceToolsView }> | null = null;
 const loadWorkspaceToolsView = () =>
   (workspaceToolsPromise ??= import('./components/WorkspaceToolsView')
@@ -137,9 +147,11 @@ const OpsAndFactoryView = lazy(loadOpsAndFactoryView);
 const ShipMatrixView = lazy(loadShipMatrixView);
 const ProjectsAndBacklogView = lazy(loadProjectsAndBacklogView);
 const GraphAndTimelineView = lazy(loadGraphAndTimelineView);
+const DocumentsView = lazy(loadDocumentsView);
 const WorkspaceToolsView = lazy(loadWorkspaceToolsView);
 
 const TAB_PRELOADERS: Partial<Record<SurfaceTab, () => Promise<unknown>>> = {
+  documents: loadDocumentsView,
   tasks: loadCompanyTasksView,
   ops: loadOpsAndFactoryView,
   factory: loadOpsAndFactoryView,
@@ -228,7 +240,6 @@ function ModalLoadingOverlay({ label }: { label: string }) {
 import {
   ApiError,
   getApiErrorMessage,
-  mapBoardStatusToEdge,
   mapEdgeCard,
   mapEdgeMessage,
   mapEdgeNote,
@@ -240,24 +251,7 @@ import {
   type RawNoteInput,
   type RawPresenceInput,
 } from './lib/api';
-import {
-  DEFAULT_CONNECTION_CONFIG,
-  DEMO_CARDS,
-  DEMO_FACTORY_SUMMARY,
-  DEMO_MESSAGES,
-  DEMO_NOTES,
-  DEMO_OPS_DIGESTS,
-  DEMO_OPS_EVENTS,
-  DEMO_PRESENCE,
-  DEMO_PROJECTS,
-  DEMO_SANDBOX_RUNS,
-  DEMO_SCHEDULES,
-  DEMO_SHIP_REPOS,
-  DEMO_STANDARDS,
-  DEMO_STANDUP,
-  DEMO_TEMPLATES,
-  DEMO_WORK_LOGS,
-} from './lib/demoData';
+import { DEFAULT_CONNECTION_CONFIG } from './lib/snxwbox';
 import { isOverdue, localToday } from './lib/companyTasks';
 import { sanitizeApiBaseUrl } from './lib/security';
 import { safeStorageGet, safeStorageSet, THEME_STORAGE_KEY } from './lib/storage';
@@ -273,6 +267,7 @@ import {
 } from './lib/snxwbox';
 import type {
   AppStreamStatus,
+  AuthMe,
   Card,
   CardTemplate,
   ClipNotePayload,
@@ -296,7 +291,6 @@ import type {
   PresenceNode,
   Project,
   SandboxRun,
-  SandboxTier,
   Schedule,
   ShipStatusResponse,
   Standard,
@@ -311,57 +305,42 @@ import type {
   WorkLog,
 } from './lib/types';
 
-const DEMO_SANDBOX_TIERS: Record<
-  SandboxTier,
-  Pick<SandboxRun, 'vcpu' | 'memory_mib' | 'disk_mb' | 'max_duration_sec'>
-> = {
-  lite: { vcpu: 1, memory_mib: 2048, disk_mb: 8000, max_duration_sec: 600 },
-  standard: { vcpu: 4, memory_mib: 8192, disk_mb: 20000, max_duration_sec: 900 },
-  heavy: { vcpu: 8, memory_mib: 24576, disk_mb: 40000, max_duration_sec: 1200 },
-};
-
 const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
 const TOKEN_SESSION_KEY = 'snxwboard.session.token.v1';
 
 function loadInitialConfig(): ConnectionConfig {
+  const envApi = (import.meta.env?.VITE_SNXWBOARD_API_URL as string | undefined)?.trim();
+  const safeEnvApi = envApi ? sanitizeApiBaseUrl(envApi) : null;
+  const fallback: ConnectionConfig = isSnxwboxStaging()
+    ? {
+        ...DEFAULT_CONNECTION_CONFIG,
+        apiUrl: SNXWBOX_API_URL,
+        authMode: 'cloudflare_access',
+        ownerHandle: SNXWBOX_OWNER_HANDLE,
+      }
+    : safeEnvApi
+      ? { ...DEFAULT_CONNECTION_CONFIG, apiUrl: safeEnvApi }
+      : { ...DEFAULT_CONNECTION_CONFIG, apiUrl: defaultApiUrl() };
+
   const raw = safeStorageGet('local', CONFIG_STORAGE_KEY);
   if (raw) {
     try {
       const parsed = JSON.parse(raw) as Partial<ConnectionConfig>;
-      const safeApi = parsed.apiUrl ? sanitizeApiBaseUrl(parsed.apiUrl) ?? '' : '';
+      const safeApi = parsed.apiUrl ? sanitizeApiBaseUrl(parsed.apiUrl) : null;
       const safeDaemon = parsed.localDaemonUrl
         ? sanitizeApiBaseUrl(parsed.localDaemonUrl) ?? ''
         : DEFAULT_CONNECTION_CONFIG.localDaemonUrl;
       return {
-        apiUrl: safeApi,
-        authMode: parsed.authMode === 'cloudflare_access' ? 'cloudflare_access' : 'bearer',
-        ownerHandle: parsed.ownerHandle?.trim() || '@owner',
+        apiUrl: safeApi || fallback.apiUrl,
+        authMode: parsed.authMode === 'cloudflare_access' ? 'cloudflare_access' : fallback.authMode,
+        ownerHandle: parsed.ownerHandle?.trim() || fallback.ownerHandle,
         localDaemonUrl: safeDaemon,
-        demoMode: safeApi === '' ? true : Boolean(parsed.demoMode),
       };
     } catch {
+      // Ignore malformed stored settings and use live defaults.
     }
   }
-
-  const envApi = (import.meta.env?.VITE_SNXWBOARD_API_URL as string | undefined)?.trim();
-  const safeEnvApi = envApi ? sanitizeApiBaseUrl(envApi) : null;
-  if (safeEnvApi) {
-    return {
-      ...DEFAULT_CONNECTION_CONFIG,
-      apiUrl: safeEnvApi,
-      demoMode: false,
-    };
-  }
-  if (isSnxwboxStaging()) {
-    return {
-      ...DEFAULT_CONNECTION_CONFIG,
-      apiUrl: SNXWBOX_API_URL,
-      authMode: 'cloudflare_access',
-      ownerHandle: SNXWBOX_OWNER_HANDLE,
-      demoMode: false,
-    };
-  }
-  return DEFAULT_CONNECTION_CONFIG;
+  return fallback;
 }
 
 function loadSessionToken(): string {
@@ -404,7 +383,6 @@ const STREAM_STATUS_BADGE: Record<
   { badge: string; dot: string; label: string; alwaysShow?: boolean }
 > = {
   connected: { badge: 'signal-shipped', dot: 'dot-shipped', label: 'Live SSE' },
-  demo: { badge: 'signal-running', dot: 'dot-running', label: 'Demo Mode (sample)' },
   auth_required: {
     badge: 'signal-needs-you',
     dot: 'dot-needs-you animate-pulse',
@@ -434,105 +412,97 @@ const STREAM_STATUS_BADGE: Record<
   },
 };
 
-const DEMO_DECISION_OUTCOME = {
-  approve: { status: 'shipped', edge_status: 'done', toast: 'Card approved and moved to Shipped.' },
-  revise: { status: 'ready', edge_status: 'todo', toast: 'Revision feedback dispatched.' },
-  revert: { status: 'ready', edge_status: 'ready', toast: 'Card reverted to Ready.' },
-} as const;
-
 export function App(props: AppProps) {
   const { initialConfig, initialToken, initialTab, onSignOut, onSessionCheck } = props;
   const [config, setConfig] = useState<ConnectionConfig>(() => initialConfig ?? loadInitialConfig());
   const [sessionToken, setSessionToken] = useState<string>(() => initialToken ?? loadSessionToken());
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [activeTab, setActiveTab] = useState<SurfaceTab>(initialTab ?? 'inbox');
+  const [identity, setIdentity] = useState<AuthMe | null>(null);
+  const [authPhase, setAuthPhase] = useState<'checking' | 'authenticated' | 'unauthenticated'>(() =>
+    (initialToken ?? loadSessionToken()).trim() ? 'authenticated' : 'checking',
+  );
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
-  const initialIsDemo = config.demoMode || !config.apiUrl.trim();
-  const [cards, setCards] = useState<Card[]>(() => (initialIsDemo ? DEMO_CARDS : []));
-  const [messages, setMessages] = useState<ThreadMessage[]>(() =>
-    initialIsDemo ? DEMO_MESSAGES : [],
-  );
-  const [presence, setPresence] = useState<PresenceNode[]>(() =>
-    initialIsDemo ? DEMO_PRESENCE : [],
-  );
-  const [standards, setStandards] = useState<Standard[]>(() =>
-    initialIsDemo ? DEMO_STANDARDS : [],
-  );
-  const [schedules, setSchedules] = useState<Schedule[]>(() =>
-    initialIsDemo ? DEMO_SCHEDULES : [],
-  );
-  const [opsEvents, setOpsEvents] = useState<OpsEvent[]>(() =>
-    initialIsDemo ? DEMO_OPS_EVENTS : [],
-  );
-  const [opsDigests, setOpsDigests] = useState<OpsDigest[]>(() =>
-    initialIsDemo ? DEMO_OPS_DIGESTS : [],
-  );
-  const [factorySummary, setFactorySummary] = useState<FactorySummary | null>(() =>
-    initialIsDemo ? DEMO_FACTORY_SUMMARY : null,
-  );
-  const [shipStatus, setShipStatus] = useState<ShipStatusResponse>(() =>
-    initialIsDemo
-      ? DEMO_SHIP_REPOS
-      : { repos: [], counts: { total: 0, ok: 0, stale: 0, never_synced: 0, error: 0 } },
-  );
-  const [projects, setProjects] = useState<Project[]>(() =>
-    initialIsDemo ? DEMO_PROJECTS : [],
-  );
-  const [notes, setNotes] = useState<Note[]>(() => (initialIsDemo ? DEMO_NOTES : []));
-  const [runs, setRuns] = useState<SandboxRun[]>(() => (initialIsDemo ? DEMO_SANDBOX_RUNS : []));
-  const [templates, setTemplates] = useState<CardTemplate[]>(() =>
-    initialIsDemo ? DEMO_TEMPLATES : [],
-  );
-  const [workLogs, setWorkLogs] = useState<WorkLog[]>(() =>
-    initialIsDemo ? DEMO_WORK_LOGS : [],
-  );
-  const [totalWorkSeconds, setTotalWorkSeconds] = useState<number>(() =>
-    initialIsDemo ? DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0) : 0,
-  );
-  const [standup, setStandup] = useState<StandupSummary | null>(() =>
-    initialIsDemo ? DEMO_STANDUP : null,
-  );
+  const [cards, setCards] = useState<Card[]>([]);
+  const [messages, setMessages] = useState<ThreadMessage[]>([]);
+  const [presence, setPresence] = useState<PresenceNode[]>([]);
+  const [standards, setStandards] = useState<Standard[]>([]);
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [opsEvents, setOpsEvents] = useState<OpsEvent[]>([]);
+  const [opsDigests, setOpsDigests] = useState<OpsDigest[]>([]);
+  const [factorySummary, setFactorySummary] = useState<FactorySummary | null>(null);
+  const [shipStatus, setShipStatus] = useState<ShipStatusResponse>({
+    repos: [],
+    counts: { total: 0, ok: 0, stale: 0, never_synced: 0, error: 0 },
+  });
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [runs, setRuns] = useState<SandboxRun[]>([]);
+  const [templates, setTemplates] = useState<CardTemplate[]>([]);
+  const [workLogs, setWorkLogs] = useState<WorkLog[]>([]);
+  const [totalWorkSeconds, setTotalWorkSeconds] = useState<number>(0);
+  const [standup, setStandup] = useState<StandupSummary | null>(null);
 
   const [showOtherInboxCards, setShowOtherInboxCards] = useState(false);
   const [selectedInboxCardId, setSelectedInboxCardId] = useState<string | null>(null);
   const [reviseCardId, setReviseCardId] = useState<string | null>(null);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
   const [wipCap, setWipCap] = useState<WipCapState | undefined>(undefined);
-  const [heroDismissed, setHeroDismissed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
   const { toast, showToast, hideToast } = useToast();
-  const [streamStatus, setStreamStatus] = useState<AppStreamStatus>(() => {
-    if (initialIsDemo) return 'demo';
-    if (config.authMode === 'bearer' && !sessionToken.trim()) return 'auth_required';
-    return 'connecting';
-  });
+  const [streamStatus, setStreamStatus] = useState<AppStreamStatus>('connecting');
 
-  const isDemo = config.demoMode || !config.apiUrl.trim();
   const isStaging = isSnxwboxStaging();
+  const activeHandle = (identity?.handle ?? config.ownerHandle ?? '@owner').trim() || '@owner';
 
   useEffect(() => {
     if (isStaging) document.title = withStagingTitle(document.title);
   }, [isStaging]);
 
   const client = useMemo(() => {
-    if (isDemo) return null;
-    try {
-      return new SnxwBoardClient({
-        baseUrl: resolveApiTransportUrl(config.apiUrl),
-        token: sessionToken,
-        authMode: config.authMode,
+    const apiUrl = sanitizeApiBaseUrl(config.apiUrl) ?? defaultApiUrl();
+    return new SnxwBoardClient({
+      baseUrl: resolveApiTransportUrl(apiUrl),
+      token: sessionToken || undefined,
+      authMode: config.authMode,
+    });
+  }, [config.apiUrl, sessionToken, config.authMode]);
+
+  useEffect(() => {
+    if (authPhase !== 'checking') return;
+    let cancelled = false;
+    void client
+      .getAuthMe()
+      .then((me) => {
+        if (cancelled) return;
+        setIdentity(me);
+        setAuthNotice(null);
+        setConfig((prev) => ({ ...prev, ownerHandle: me.handle }));
+        setAuthPhase('authenticated');
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setIdentity(null);
+          setAuthPhase('unauthenticated');
+          return;
+        }
+        setIdentity(null);
+        setAuthNotice('Could not reach the live board. Check your connection and try again.');
+        setAuthPhase('unauthenticated');
       });
-    } catch {
-      return null;
-    }
-  }, [isDemo, config.apiUrl, sessionToken, config.authMode]);
+    return () => {
+      cancelled = true;
+    };
+  }, [authPhase, client]);
 
   const companyTasks = useCompanyTasks({
     client,
-    enabled: isDemo || config.authMode === 'cloudflare_access' || Boolean(sessionToken.trim()),
+    enabled: authPhase === 'authenticated',
     connected: streamStatus === 'connected',
-    ownerHandle: config.ownerHandle,
+    ownerHandle: activeHandle,
     showToast,
   });
   const onCompanyTasksChange = companyTasks.onRemoteChange;
@@ -552,28 +522,7 @@ export function App(props: AppProps) {
   }, [theme]);
 
   useEffect(() => {
-    if (!client) {
-      setStreamStatus('demo');
-      setWipCap(undefined);
-      setCards(DEMO_CARDS);
-      setMessages(DEMO_MESSAGES);
-      setPresence(DEMO_PRESENCE);
-      setStandards(DEMO_STANDARDS);
-      setSchedules(DEMO_SCHEDULES);
-      setOpsEvents(DEMO_OPS_EVENTS);
-      setOpsDigests(DEMO_OPS_DIGESTS);
-      setFactorySummary(DEMO_FACTORY_SUMMARY);
-      setShipStatus(DEMO_SHIP_REPOS);
-      setProjects(DEMO_PROJECTS);
-      setNotes(DEMO_NOTES);
-      setRuns(DEMO_SANDBOX_RUNS);
-      setTemplates(DEMO_TEMPLATES);
-      setWorkLogs(DEMO_WORK_LOGS);
-      setTotalWorkSeconds(DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0));
-      setStandup(DEMO_STANDUP);
-      return;
-    }
-
+    if (authPhase !== 'authenticated') return;
     let cancelled = false;
     setWipCap(undefined);
     setCards([]);
@@ -592,14 +541,9 @@ export function App(props: AppProps) {
     setWorkLogs([]);
     setTotalWorkSeconds(0);
     setStandup(null);
+    setStreamStatus('connecting');
 
     const hasToken = sessionToken.trim().length > 0;
-    if (config.authMode === 'bearer' && !hasToken) {
-      setStreamStatus('auth_required');
-      return;
-    }
-
-    setStreamStatus('connecting');
 
     void Promise.all([
       client.getCardsWithMeta(),
@@ -645,23 +589,21 @@ export function App(props: AppProps) {
       .catch((err: unknown) => {
         if (cancelled) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          if (config.authMode === 'bearer' && !hasToken) {
-            setStreamStatus('auth_required');
-          } else if (hasToken) {
+          if (hasToken) {
             setStreamStatus('auth_error');
             showToast('Signed out / token rejected. Check your credentials in Settings.');
           } else {
-            setStreamStatus('auth_required');
-            showToast('Sign in required. Connect with your credentials in Settings.');
+            setIdentity(null);
+            setAuthPhase('unauthenticated');
           }
         } else {
           setStreamStatus('closed');
-          showToast('Could not reach edge API. Verify URL, token, and CORS settings.');
+          showToast('Could not reach edge API. Verify URL and CORS settings.');
         }
       });
 
     const sub = client.subscribeInboxStream({
-      handle: config.ownerHandle || '@owner',
+      handle: activeHandle,
       onStatusChange: (status) => {
         if (cancelled) return;
         setStreamStatus(status);
@@ -677,7 +619,8 @@ export function App(props: AppProps) {
             setStreamStatus('auth_error');
             showToast('Signed out / token rejected. Update credentials in Settings.');
           } else {
-            setStreamStatus('auth_required');
+            setIdentity(null);
+            setAuthPhase('unauthenticated');
           }
         }
       },
@@ -715,6 +658,11 @@ export function App(props: AppProps) {
           } else if (evt.event === 'note') {
             const incoming = mapEdgeNote(unwrapEnvelope<RawNoteInput>(JSON.parse(evt.data), 'note'));
             setNotes((prev) => upsertById(prev, incoming, true));
+          } else if (evt.event === 'note_deleted') {
+            const deleted = JSON.parse(evt.data) as { id?: unknown };
+            if (typeof deleted.id === 'string') {
+              setNotes((prev) => prev.filter((note) => note.id !== deleted.id));
+            }
           } else if (evt.event === 'company_tasks') {
             onCompanyTasksChange();
           } else if (evt.event === 'ops') {
@@ -742,7 +690,7 @@ export function App(props: AppProps) {
       cancelled = true;
       sub.close();
     };
-  }, [client, config.ownerHandle, config.authMode, sessionToken, showToast, onCompanyTasksChange, onSessionCheck]);
+  }, [authPhase, client, activeHandle, sessionToken, showToast, onCompanyTasksChange, onSessionCheck]);
 
   const needsYouCards = useMemo(
     () => cards.filter(isCardAwaitingDecision),
@@ -766,71 +714,22 @@ export function App(props: AppProps) {
       if (busyCardId) return;
       setBusyCardId(cardId);
       try {
-        if (client) {
-          const res = await client.decideCard(cardId, payload);
-          setCards((prev) => prev.map((c) => (c.id === cardId ? res.card : c)));
-          if (res.promoted_standard) {
-            const promoted = res.promoted_standard;
-            setStandards((prev) =>
-              prev.some((s) => s.id === promoted.id) ? prev : [promoted, ...prev],
-            );
-          }
-        } else {
-          setCards((prev) =>
-            prev.map((c) =>
-              c.id === cardId
-                ? {
-                    ...c,
-                    status: DEMO_DECISION_OUTCOME[payload.action].status,
-                    edge_status: DEMO_DECISION_OUTCOME[payload.action].edge_status,
-                    lease_agent: null,
-                    lease_expires_at: null,
-                    version: c.version + 1,
-                    updated_at: new Date().toISOString(),
-                  }
-                : c,
-            ),
+        const res = await client.decideCard(cardId, payload);
+        setCards((prev) => prev.map((c) => (c.id === cardId ? res.card : c)));
+        if (res.promoted_standard) {
+          const promoted = res.promoted_standard;
+          setStandards((prev) =>
+            prev.some((s) => s.id === promoted.id) ? prev : [promoted, ...prev],
           );
-          if (payload.action === 'revise' && payload.feedback) {
-            const targetCard = cards.find((c) => c.id === cardId);
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `msg_demo_${Date.now()}`,
-                card_id: cardId,
-                from_handle: config.ownerHandle,
-                to_handle: targetCard?.lease_agent ?? targetCard?.assignee_handle ?? '@builder-1',
-                command: 'decision:revise',
-                body: payload.feedback!,
-                status: 'unread',
-                created_at: new Date().toISOString(),
-              },
-            ]);
-          }
-          if (payload.promote_to_standard && payload.standard_title) {
-            const id = `std_demo_${Date.now()}`;
-            setStandards((prev) => [
-              {
-                id,
-                uri: `snxw://standards/${id}`,
-                title: payload.standard_title!,
-                category: 'promoted',
-                tags: [`card:${cardId}`],
-                status: 'active',
-                body: payload.feedback ?? payload.standard_title!,
-                source_card_id: cardId,
-                created_by: config.ownerHandle,
-                updated_at: new Date().toISOString(),
-              },
-              ...prev,
-            ]);
-          }
         }
-
         const label =
           payload.action === 'revise' && payload.promote_to_standard
             ? 'Revision sent and promoted to snxw://standards.'
-            : DEMO_DECISION_OUTCOME[payload.action].toast;
+            : payload.action === 'approve'
+              ? 'Card approved and moved to Shipped.'
+              : payload.action === 'revise'
+                ? 'Revision feedback dispatched.'
+                : 'Card reverted to Ready.';
         showToast(label);
       } catch (err: unknown) {
         if (err instanceof ApiError) {
@@ -842,7 +741,7 @@ export function App(props: AppProps) {
         setBusyCardId(null);
       }
     },
-    [busyCardId, cards, client, config.ownerHandle, showToast],
+    [busyCardId, client, showToast],
   );
 
   const handleSnooze = useCallback(
@@ -850,22 +749,8 @@ export function App(props: AppProps) {
       if (busyCardId) return;
       setBusyCardId(cardId);
       try {
-        if (client) {
-          const updated = await client.snoozeCard(cardId, durationMinutes);
-          setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-        } else {
-          const snoozedUntil =
-            durationMinutes === null || durationMinutes <= 0
-              ? null
-              : new Date(Date.now() + durationMinutes * 60_000).toISOString();
-          setCards((prev) =>
-            prev.map((c) =>
-              c.id === cardId
-                ? { ...c, snoozed_until: snoozedUntil, version: c.version + 1 }
-                : c,
-            ),
-          );
-        }
+        const updated = await client.snoozeCard(cardId, durationMinutes);
+        setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
         showToast(
           durationMinutes === null || durationMinutes <= 0
             ? 'Card returned to Review Inbox.'
@@ -955,28 +840,8 @@ export function App(props: AppProps) {
 
   const handleCreateCard = async (payload: CreateCardPayload) => {
     try {
-      if (client) {
-        const created = await client.createCard(payload);
-        setCards((prev) => upsertById(prev, created, true));
-      } else {
-        const now = new Date().toISOString();
-        const edgeStatus = mapBoardStatusToEdge(payload.status);
-        const created = mapEdgeCard({
-          id: `card_demo_${Date.now()}`,
-          title: payload.title,
-          description: payload.summary ?? '',
-          repo: payload.repo ?? '',
-          branch: payload.branch ?? '',
-          status: edgeStatus,
-          assignee: payload.assignee_handle ?? '@builder-1',
-          lease_agent: payload.lease_agent ?? null,
-          version: 1,
-          created_by: config.ownerHandle,
-          created_at: now,
-          updated_at: now,
-        });
-        setCards((prev) => [created, ...prev]);
-      }
+      const created = await client.createCard(payload);
+      setCards((prev) => upsertById(prev, created, true));
       showToast(`Card created for ${payload.assignee_handle ?? '@builder-1'}.`);
     } catch {
       showToast('Failed to create card.');
@@ -985,20 +850,8 @@ export function App(props: AppProps) {
 
   const handlePostMessage = async (payload: CreateMessagePayload) => {
     try {
-      if (client) {
-        const created = await client.postMessage(payload);
-        setMessages((prev) => upsertById(prev, created));
-      } else {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `msg_demo_${Date.now()}`,
-            ...payload,
-            status: 'unread',
-            created_at: new Date().toISOString(),
-          },
-        ]);
-      }
+      const created = await client.postMessage(payload);
+      setMessages((prev) => upsertById(prev, created));
       showToast(`Dispatched to ${payload.to_handle}.`);
     } catch {
       showToast('Failed to send message.');
@@ -1021,7 +874,7 @@ export function App(props: AppProps) {
       });
     }
     await handlePostMessage({
-      from_handle: config.ownerHandle,
+      from_handle: activeHandle,
       to_handle: parsed.toHandle,
       command: parsed.command,
       body: parsed.body,
@@ -1030,27 +883,8 @@ export function App(props: AppProps) {
 
   const handleCreateStandard = async (payload: CreateStandardPayload) => {
     try {
-      if (client) {
-        const created = await client.createStandard(payload);
-        setStandards((prev) => [created, ...prev]);
-      } else {
-        const id = `std_demo_${Date.now()}`;
-        const tag = payload.category?.trim().toLowerCase() || 'general';
-        setStandards((prev) => [
-          {
-            id,
-            uri: `snxw://standards/${id}`,
-            title: payload.title,
-            category: tag,
-            tags: [tag],
-            status: 'active',
-            body: payload.body,
-            created_by: config.ownerHandle,
-            updated_at: new Date().toISOString(),
-          },
-          ...prev,
-        ]);
-      }
+      const created = await client.createStandard(payload);
+      setStandards((prev) => [created, ...prev]);
       showToast('Standard saved.');
     } catch {
       showToast('Failed to save standard.');
@@ -1059,24 +893,8 @@ export function App(props: AppProps) {
 
   const handleCreateSchedule = async (payload: CreateSchedulePayload) => {
     try {
-      if (client) {
-        const created = await client.createSchedule(payload);
-        setSchedules((prev) => [created, ...prev]);
-      } else {
-        setSchedules((prev) => [
-          {
-            id: `sch_demo_${Date.now()}`,
-            name: payload.name || payload.cron,
-            cron: payload.cron,
-            from_handle: config.ownerHandle,
-            to_handle: payload.to_handle,
-            command: payload.command,
-            body: payload.body,
-            enabled: true,
-          },
-          ...prev,
-        ]);
-      }
+      const created = await client.createSchedule(payload);
+      setSchedules((prev) => [created, ...prev]);
       showToast(`Schedule "${payload.name || payload.cron}" added.`);
     } catch (err: unknown) {
       if (err instanceof ApiError && err.status === 400) {
@@ -1089,9 +907,7 @@ export function App(props: AppProps) {
 
   const handleDeleteSchedule = async (scheduleId: string) => {
     try {
-      if (client) {
-        await client.deleteSchedule(scheduleId);
-      }
+      await client.deleteSchedule(scheduleId);
       setSchedules((prev) => prev.filter((s) => s.id !== scheduleId));
       showToast('Schedule deleted.');
     } catch {
@@ -1105,39 +921,60 @@ export function App(props: AppProps) {
     if (newToken !== undefined) {
       setSessionToken(newToken);
       safeStorageSet('session', TOKEN_SESSION_KEY, newToken);
+      if (newToken.trim()) setAuthPhase('authenticated');
     }
-    showToast(next.demoMode || !next.apiUrl ? 'Demo Mode active.' : 'Connected to edge API.');
+    showToast('Connected to edge API.');
   };
 
   const handleClearToken = () => {
     setSessionToken('');
     safeStorageSet('session', TOKEN_SESSION_KEY, null);
+    setIdentity(null);
+    setAuthPhase('checking');
     showToast('Session token cleared.');
   };
 
-  const handleResetDemo = () => {
-    setCards(DEMO_CARDS);
-    setMessages(DEMO_MESSAGES);
-    setPresence(DEMO_PRESENCE);
-    setStandards(DEMO_STANDARDS);
-    setSchedules(DEMO_SCHEDULES);
-    setOpsEvents(DEMO_OPS_EVENTS);
-    setOpsDigests(DEMO_OPS_DIGESTS);
-    setFactorySummary(DEMO_FACTORY_SUMMARY);
-    setShipStatus(DEMO_SHIP_REPOS);
-    setProjects(DEMO_PROJECTS);
-    setNotes(DEMO_NOTES);
-    setRuns(DEMO_SANDBOX_RUNS);
-    setTemplates(DEMO_TEMPLATES);
-    setWorkLogs(DEMO_WORK_LOGS);
-    setTotalWorkSeconds(DEMO_WORK_LOGS.reduce((sum, l) => sum + l.duration_sec, 0));
-    setStandup(DEMO_STANDUP);
-    handleClearToken();
-    handleSaveConfig(DEFAULT_CONNECTION_CONFIG);
+  const handleTokenSubmit = (token: string) => {
+    setSessionToken(token);
+    safeStorageSet('session', TOKEN_SESSION_KEY, token);
+    setAuthNotice(null);
+    setAuthPhase('authenticated');
+    showToast('Connected with API token.');
+  };
+
+  const handleLogout = async () => {
+    if (onSignOut) {
+      const problem = await onSignOut();
+      if (problem) showToast(problem);
+      return;
+    }
+    try {
+      await client.logout();
+    } catch {
+    }
+    setSessionToken('');
+    safeStorageSet('session', TOKEN_SESSION_KEY, null);
+    setIdentity(null);
+    setAuthPhase('unauthenticated');
+    setStreamStatus('connecting');
+    setCards([]);
+    setMessages([]);
+    setPresence([]);
+    setStandards([]);
+    setSchedules([]);
+    setOpsEvents([]);
+    setOpsDigests([]);
+    setFactorySummary(null);
+    setProjects([]);
+    setNotes([]);
+    setRuns([]);
+    setTemplates([]);
+    setWorkLogs([]);
+    setStandup(null);
+    showToast('Signed out.');
   };
 
   const handleRefreshOps = async (windowHours = 24) => {
-    if (!client) return;
     try {
       const [events, digests, summary] = await Promise.all([
         client.getOpsEvents({ limit: 80 }),
@@ -1154,44 +991,8 @@ export function App(props: AppProps) {
 
   const handleUpsertShipRepo = async (payload: UpsertShipRepoPayload) => {
     try {
-      if (client) {
-        await client.upsertShipRepo(payload);
-        setShipStatus(await client.getShipStatus());
-      } else {
-        const now = new Date().toISOString();
-        setShipStatus((prev) => {
-          const exists = prev.repos.some((r) => r.repo === payload.repo);
-          const nextRow = {
-            repo: payload.repo,
-            product: payload.product ?? null,
-            deploy_target: payload.deploy_target ?? null,
-            default_branch: payload.default_branch ?? 'main',
-            last_commit_sha: null,
-            last_commit_msg: null,
-            last_deploy_status: null,
-            last_event_at: null,
-            last_error: null,
-            open_prs: 0,
-            failing_checks: 0,
-            state: 'never-synced' as const,
-            age_minutes: null,
-            updated_at: now,
-          };
-          const repos = exists
-            ? prev.repos.map((r) => (r.repo === payload.repo ? { ...r, ...nextRow } : r))
-            : [nextRow, ...prev.repos];
-          return {
-            repos,
-            counts: {
-              total: repos.length,
-              ok: repos.filter((r) => r.state === 'ok').length,
-              stale: repos.filter((r) => r.state === 'stale').length,
-              never_synced: repos.filter((r) => r.state === 'never-synced').length,
-              error: repos.filter((r) => r.state === 'error').length,
-            },
-          };
-        });
-      }
+      await client.upsertShipRepo(payload);
+      setShipStatus(await client.getShipStatus());
       showToast(`Tracked ${payload.repo}.`);
     } catch {
       showToast('Failed to save tracked repo.');
@@ -1200,24 +1001,8 @@ export function App(props: AppProps) {
 
   const handleDeleteShipRepo = async (repo: string) => {
     try {
-      if (client) {
-        await client.deleteShipRepo(repo);
-        setShipStatus(await client.getShipStatus());
-      } else {
-        setShipStatus((prev) => {
-          const repos = prev.repos.filter((r) => r.repo !== repo);
-          return {
-            repos,
-            counts: {
-              total: repos.length,
-              ok: repos.filter((r) => r.state === 'ok').length,
-              stale: repos.filter((r) => r.state === 'stale').length,
-              never_synced: repos.filter((r) => r.state === 'never-synced').length,
-              error: repos.filter((r) => r.state === 'error').length,
-            },
-          };
-        });
-      }
+      await client.deleteShipRepo(repo);
+      setShipStatus(await client.getShipStatus());
       showToast(`Removed ${repo}.`);
     } catch {
       showToast('Failed to remove tracked repo.');
@@ -1226,30 +1011,8 @@ export function App(props: AppProps) {
 
   const handlePatchCard = async (cardId: string, payload: PatchCardPayload) => {
     try {
-      if (client) {
-        const updated = await client.patchCard(cardId, payload);
-        setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
-      } else {
-        setCards((prev) =>
-          prev.map((c) =>
-            c.id === cardId
-              ? {
-                  ...c,
-                  ...(payload.status
-                    ? {
-                        edge_status: mapBoardStatusToEdge(payload.status),
-                        status: payload.status === 'ready' || payload.status === 'todo' || payload.status === 'triage' ? 'ready' : c.status,
-                      }
-                    : {}),
-                  ...(payload.priority ? { priority: payload.priority } : {}),
-                  ...(payload.project_id !== undefined ? { project_id: payload.project_id } : {}),
-                  version: c.version + 1,
-                  updated_at: new Date().toISOString(),
-                }
-              : c,
-          ),
-        );
-      }
+      const updated = await client.patchCard(cardId, payload);
+      setCards((prev) => prev.map((c) => (c.id === cardId ? updated : c)));
       showToast('Card updated.');
     } catch {
       showToast('Failed to update card.');
@@ -1258,29 +1021,8 @@ export function App(props: AppProps) {
 
   const handleCreateProject = async (payload: CreateProjectPayload) => {
     try {
-      if (client) {
-        const created = await client.createProject(payload);
-        setProjects((prev) => [created, ...prev]);
-      } else {
-        const now = new Date().toISOString();
-        setProjects((prev) => [
-          {
-            id: `prj_demo_${Date.now()}`,
-            slug: payload.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-            name: payload.name,
-            repo: payload.repo ?? null,
-            description: payload.description ?? null,
-            status: payload.status ?? 'active',
-            color: payload.color ?? '#3D6BFF',
-            target_date: payload.target_date ?? null,
-            created_by: config.ownerHandle,
-            created_at: now,
-            updated_at: now,
-            counts: { total: 0, done: 0, running: 0, blocked: 0, review: 0 },
-          },
-          ...prev,
-        ]);
-      }
+      const created = await client.createProject(payload);
+      setProjects((prev) => [created, ...prev]);
       showToast(`Project "${payload.name}" created.`);
     } catch {
       showToast('Failed to create project.');
@@ -1289,14 +1031,8 @@ export function App(props: AppProps) {
 
   const handleUpdateProject = async (id: string, payload: UpdateProjectPayload) => {
     try {
-      if (client) {
-        await client.updateProject(id, payload);
-        setProjects(await client.getProjects());
-      } else {
-        setProjects((prev) =>
-          prev.map((p) => (p.id === id ? { ...p, ...payload, updated_at: new Date().toISOString() } : p)),
-        );
-      }
+      await client.updateProject(id, payload);
+      setProjects(await client.getProjects());
       showToast('Project updated.');
     } catch {
       showToast('Failed to update project.');
@@ -1305,7 +1041,7 @@ export function App(props: AppProps) {
 
   const handleDeleteProject = async (id: string) => {
     try {
-      if (client) await client.deleteProject(id);
+      await client.deleteProject(id);
       setProjects((prev) => prev.filter((p) => p.id !== id));
       showToast('Project deleted.');
     } catch {
@@ -1315,63 +1051,19 @@ export function App(props: AppProps) {
 
   const handleCreateNote = async (payload: CreateNotePayload) => {
     try {
-      if (client) {
-        const created = await client.createNote(payload);
-        setNotes((prev) => [created, ...prev]);
-      } else {
-        const now = new Date().toISOString();
-        setNotes((prev) => [
-          {
-            id: `note_demo_${Date.now()}`,
-            project_id: payload.project_id ?? null,
-            card_id: payload.card_id ?? null,
-            title: payload.title,
-            body: payload.body ?? '',
-            tags_list: payload.tags ?? [],
-            pinned: Boolean(payload.pinned),
-            created_by: config.ownerHandle,
-            created_at: now,
-            updated_at: now,
-          },
-          ...prev,
-        ]);
-      }
-      showToast('Note saved.');
+      const created = await client.createNote(payload);
+      setNotes((prev) => upsertById(prev, created, true));
+      showToast('Document saved.');
     } catch {
-      showToast('Failed to save note.');
+      showToast('Failed to save document.');
     }
   };
 
   const handleClipNote = async (payload: ClipNotePayload): Promise<boolean> => {
     try {
-      if (client) {
-        const { note } = await client.clipNote(payload);
-        setNotes((prev) => upsertById(prev, note, true));
-        showToast(`Clipped "${note.title}".`);
-        return true;
-      }
-      const parsed = URL.canParse(payload.url) ? new URL(payload.url) : null;
-      if (parsed?.protocol !== 'https:') {
-        showToast('Enter a public https:// URL.');
-        return false;
-      }
-      const now = new Date().toISOString();
-      setNotes((prev) => [
-        {
-          id: `note_demo_${Date.now()}`,
-          project_id: payload.project_id ?? null,
-          card_id: payload.card_id ?? null,
-          title: `Clip from ${parsed.hostname}`,
-          body: `Source: ${parsed.toString()}\n\nSample clip. Connect a board to extract the article text.`,
-          tags_list: [...new Set(['web-clip', ...(payload.tags ?? [])])],
-          pinned: Boolean(payload.pinned),
-          created_by: config.ownerHandle,
-          created_at: now,
-          updated_at: now,
-        },
-        ...prev,
-      ]);
-      showToast('Sample clip added.');
+      const { note } = await client.clipNote(payload);
+      setNotes((prev) => upsertById(prev, note, true));
+      showToast(`Clipped "${note.title}".`);
       return true;
     } catch (err: unknown) {
       showToast(getApiErrorMessage(err) ?? 'Could not clip that page.');
@@ -1381,55 +1073,10 @@ export function App(props: AppProps) {
 
   const handleDispatchCard = async (cardId: string, payload: DispatchSandboxPayload) => {
     try {
-      if (client) {
-        const { run, card } = await client.dispatchCard(cardId, payload);
-        setRuns((prev) => upsertById(prev, run, true));
-        setCards((prev) => upsertById(prev, card, true));
-        showToast('Sandbox started.');
-        return;
-      }
-      const now = new Date().toISOString();
-      const tier = payload.tier ?? 'standard';
-      const agent = payload.agent ?? 'opencode';
-      const id = `run_demo_${Date.now()}`;
-      setRuns((prev) => [
-        {
-          id,
-          card_id: cardId,
-          actor: config.ownerHandle,
-          agent,
-          repo: payload.repo ?? null,
-          branch: payload.branch ?? null,
-          tier,
-          ...DEMO_SANDBOX_TIERS[tier],
-          status: 'running',
-          sandbox_id: id,
-          prompt: payload.prompt ?? '',
-          summary: 'Simulated in Demo Mode. No container was started.',
-          diff_excerpt: null,
-          exit_code: null,
-          error: null,
-          started_at: now,
-          finished_at: null,
-          updated_at: now,
-        },
-        ...prev,
-      ]);
-      setCards((prev) =>
-        prev.map((c) =>
-          c.id === cardId
-            ? {
-                ...c,
-                status: 'running',
-                edge_status: 'running',
-                lease_agent: `@sandbox-${agent}`,
-                version: c.version + 1,
-                updated_at: now,
-              }
-            : c,
-        ),
-      );
-      showToast('Simulated sandbox started.');
+      const { run, card } = await client.dispatchCard(cardId, payload);
+      setRuns((prev) => upsertById(prev, run, true));
+      setCards((prev) => upsertById(prev, card, true));
+      showToast('Sandbox started.');
     } catch (err: unknown) {
       if (err instanceof ApiError && err.status === 501) {
         showToast('No sandbox runner is configured for this board. See sandbox setup in the README.');
@@ -1441,34 +1088,9 @@ export function App(props: AppProps) {
 
   const handleStopRun = async (runId: string) => {
     try {
-      if (client) {
-        const { run, card } = await client.stopRun(runId);
-        setRuns((prev) => upsertById(prev, run, true));
-        if (card) setCards((prev) => upsertById(prev, card, true));
-      } else {
-        const now = new Date().toISOString();
-        const cardId = runs.find((run) => run.id === runId)?.card_id;
-        setRuns((prev) =>
-          prev.map((run) =>
-            run.id === runId ? { ...run, status: 'stopped', finished_at: now, updated_at: now } : run,
-          ),
-        );
-        setCards((prev) =>
-          prev.map((c) =>
-            c.id === cardId
-              ? {
-                  ...c,
-                  status: 'ready',
-                  edge_status: 'ready',
-                  lease_agent: null,
-                  lease_expires_at: null,
-                  version: c.version + 1,
-                  updated_at: now,
-                }
-              : c,
-          ),
-        );
-      }
+      const { run, card } = await client.stopRun(runId);
+      setRuns((prev) => upsertById(prev, run, true));
+      if (card) setCards((prev) => upsertById(prev, card, true));
       showToast('Sandbox stopped.');
     } catch (err: unknown) {
       showToast(getApiErrorMessage(err) ?? 'Could not stop the sandbox.');
@@ -1477,61 +1099,27 @@ export function App(props: AppProps) {
 
   const handleUpdateNote = async (id: string, payload: UpdateNotePayload) => {
     try {
-      if (client) {
-        const updated = await client.updateNote(id, payload);
-        setNotes((prev) => prev.map((n) => (n.id === id ? updated : n)));
-      } else {
-        setNotes((prev) =>
-          prev.map((n) =>
-            n.id === id
-              ? {
-                  ...n,
-                  ...payload,
-                  tags_list: payload.tags ?? n.tags_list,
-                  updated_at: new Date().toISOString(),
-                }
-              : n,
-          ),
-        );
-      }
+      const updated = await client.updateNote(id, payload);
+      setNotes((prev) => prev.map((n) => (n.id === id ? updated : n)));
     } catch {
-      showToast('Failed to update note.');
+      showToast('Failed to update document.');
     }
   };
 
   const handleDeleteNote = async (id: string) => {
     try {
-      if (client) await client.deleteNote(id);
+      await client.deleteNote(id);
       setNotes((prev) => prev.filter((n) => n.id !== id));
-      showToast('Note deleted.');
+      showToast('Document deleted.');
     } catch {
-      showToast('Failed to delete note.');
+      showToast('Failed to delete document.');
     }
   };
 
   const handleCreateTemplate = async (payload: CreateTemplatePayload) => {
     try {
-      if (client) {
-        const created = await client.createTemplate(payload);
-        setTemplates((prev) => [created, ...prev]);
-      } else {
-        const now = new Date().toISOString();
-        setTemplates((prev) => [
-          {
-            id: `tpl_demo_${Date.now()}`,
-            name: payload.name,
-            description: payload.description ?? '',
-            default_status: payload.default_status ?? 'ready',
-            default_priority: payload.default_priority ?? 'medium',
-            labels: payload.default_labels ?? [],
-            checklist: payload.checklist ?? [],
-            created_by: config.ownerHandle,
-            created_at: now,
-            updated_at: now,
-          },
-          ...prev,
-        ]);
-      }
+      const created = await client.createTemplate(payload);
+      setTemplates((prev) => [created, ...prev]);
       showToast('Template saved.');
     } catch {
       showToast('Failed to save template.');
@@ -1540,7 +1128,7 @@ export function App(props: AppProps) {
 
   const handleDeleteTemplate = async (id: string) => {
     try {
-      if (client) await client.deleteTemplate(id);
+      await client.deleteTemplate(id);
       setTemplates((prev) => prev.filter((t) => t.id !== id));
       showToast('Template deleted.');
     } catch {
@@ -1550,26 +1138,9 @@ export function App(props: AppProps) {
 
   const handleCreateWorkLog = async (payload: CreateWorkLogPayload) => {
     try {
-      if (client) {
-        const created = await client.createWorkLog(payload);
-        setWorkLogs((prev) => [created, ...prev]);
-        setTotalWorkSeconds((prev) => prev + created.duration_sec);
-      } else {
-        const now = new Date().toISOString();
-        const entry: WorkLog = {
-          id: `log_demo_${Date.now()}`,
-          card_id: payload.card_id ?? null,
-          project_id: payload.project_id ?? null,
-          actor: config.ownerHandle,
-          started_at: payload.started_at ?? now,
-          ended_at: payload.ended_at ?? now,
-          duration_sec: payload.duration_sec,
-          note: payload.note ?? null,
-          created_at: now,
-        };
-        setWorkLogs((prev) => [entry, ...prev]);
-        setTotalWorkSeconds((prev) => prev + entry.duration_sec);
-      }
+      const created = await client.createWorkLog(payload);
+      setWorkLogs((prev) => [created, ...prev]);
+      setTotalWorkSeconds((prev) => prev + created.duration_sec);
       showToast('Time logged.');
     } catch {
       showToast('Failed to log time.');
@@ -1578,7 +1149,7 @@ export function App(props: AppProps) {
 
   const handleDeleteWorkLog = async (id: string) => {
     try {
-      if (client) await client.deleteWorkLog(id);
+      await client.deleteWorkLog(id);
       setWorkLogs((prev) => {
         const target = prev.find((l) => l.id === id);
         if (target) setTotalWorkSeconds((sum) => Math.max(0, sum - target.duration_sec));
@@ -1591,26 +1162,11 @@ export function App(props: AppProps) {
   };
 
   const handleRefreshStandup = async (windowHours: number) => {
-    if (!client) {
-      setStandup((prev) => (prev ? { ...prev, window_hours: windowHours } : prev));
-      return;
-    }
     try {
       setStandup(await client.getStandup(windowHours));
     } catch {
       showToast('Failed to load standup.');
     }
-  };
-
-  const handleConnectEdgeFromHero = () => {
-    const next: ConnectionConfig = {
-      ...config,
-      apiUrl: config.apiUrl.trim() || defaultApiUrl(),
-      demoMode: false,
-    };
-    setConfig(next);
-    safeStorageSet('local', CONFIG_STORAGE_KEY, JSON.stringify(next));
-    setActiveTab('standards');
   };
 
   const streamBadge = STREAM_STATUS_BADGE[streamStatus];
@@ -1619,6 +1175,7 @@ export function App(props: AppProps) {
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
 
   const tabs: { id: SurfaceTab; label: string; shortLabel?: string; count?: number; icon: typeof Inbox }[] = [
+    { id: 'documents', label: 'Documents', shortLabel: 'Docs', count: notes.length || undefined, icon: FileText },
     { id: 'inbox', label: 'Review Inbox', shortLabel: 'Inbox', count: needsYouCards.length, icon: Inbox },
     { id: 'tasks', label: 'Tasks', count: overdueTasks || undefined, icon: Building2 },
     { id: 'ops', label: 'Ops', count: opsEvents.length, icon: Activity },
@@ -1633,8 +1190,20 @@ export function App(props: AppProps) {
   ];
 
   const mobileTabs = tabs.filter((t) =>
-    ['inbox', 'tasks', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
+    ['documents', 'inbox', 'tasks', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
   );
+
+  if (authPhase !== 'authenticated') {
+    return (
+      <SignInScreen
+        apiUrl={config.apiUrl || defaultApiUrl()}
+        checking={authPhase === 'checking'}
+        notice={authNotice}
+        isStaging={isStaging}
+        onTokenSubmit={handleTokenSubmit}
+      />
+    );
+  }
 
   return (
     <div className="altitude-canvas text-ink min-h-screen pb-20 md:pb-10">
@@ -1664,17 +1233,10 @@ export function App(props: AppProps) {
           </div>
 
           <div className="flex items-center gap-2">
-            {isDemo && heroDismissed && (
-              <button
-                type="button"
-                onClick={() => {
-                  setHeroDismissed(false);
-                  setActiveTab('inbox');
-                }}
-                className="surface-muted text-ink-secondary hidden rounded-xl border px-2.5 py-1.5 text-xs font-medium transition hover:opacity-90 sm:inline-flex"
-              >
-                Overview
-              </button>
+            {identity && (
+              <span className="surface-muted text-ink-secondary hidden items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] sm:inline-flex">
+                {identity.handle}
+              </span>
             )}
             <button
               type="button"
@@ -1713,16 +1275,14 @@ export function App(props: AppProps) {
             >
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
-            {onSignOut && (
-              <button
-                type="button"
-                onClick={() => void onSignOut().then((problem) => problem && showToast(problem))}
-                aria-label="Sign out"
-                className="surface-muted text-ink-secondary inline-flex h-8 w-8 items-center justify-center rounded-xl border transition hover:opacity-90"
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              aria-label="Sign out"
+              className="surface-muted text-ink-secondary inline-flex h-8 w-8 items-center justify-center rounded-xl border transition hover:opacity-90"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
           </div>
         </div>
 
@@ -1773,24 +1333,6 @@ export function App(props: AppProps) {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-7 sm:px-6">
-        {streamStatus === 'auth_required' && !isDemo && (
-          <div className="surface-panel mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs">
-            <div>
-              <p className="text-ink font-semibold">Connect to your board</p>
-              <p className="text-ink-muted mt-0.5">
-                Enter your bearer token in Settings to load live data from this board.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setActiveTab('standards')}
-              className="btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition hover:opacity-90"
-            >
-              Open Settings
-            </button>
-          </div>
-        )}
-
         {streamStatus === 'auth_error' && (
           <div
             role="alert"
@@ -1810,12 +1352,19 @@ export function App(props: AppProps) {
           </div>
         )}
 
-        {isDemo && activeTab === 'inbox' && !heroDismissed && (
-          <CockpitHero
-            onExploreDemo={() => setHeroDismissed(true)}
-            onConnectEdge={handleConnectEdgeFromHero}
-            onDismiss={() => setHeroDismissed(true)}
-          />
+        {activeTab === 'documents' && (
+          <ChunkLoadErrorBoundary label="Documents & Knowledge">
+            <Suspense fallback={<TabSkeleton label="Loading Documents…" />}>
+              <DocumentsView
+                notes={notes}
+                projects={projects}
+                streamStatus={streamStatus}
+                onCreateNote={handleCreateNote}
+                onUpdateNote={handleUpdateNote}
+                onDeleteNote={handleDeleteNote}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
         )}
 
         {activeTab === 'inbox' && (
@@ -1843,7 +1392,6 @@ export function App(props: AppProps) {
                 showToast={showToast}
                 teamApi={onSignOut ? null : client}
                 linkOrigin={config.apiUrl === teamApiUrl() ? window.location.origin : null}
-                isDemo={isDemo}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>
@@ -1858,7 +1406,7 @@ export function App(props: AppProps) {
                 digests={opsDigests}
                 summary={factorySummary}
                 streamStatus={streamStatus}
-                onRefresh={client ? handleRefreshOps : undefined}
+                onRefresh={handleRefreshOps}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>
@@ -1873,7 +1421,7 @@ export function App(props: AppProps) {
                 digests={opsDigests}
                 summary={factorySummary}
                 streamStatus={streamStatus}
-                onRefresh={client ? handleRefreshOps : undefined}
+                onRefresh={handleRefreshOps}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>
@@ -1897,7 +1445,7 @@ export function App(props: AppProps) {
               <DeliveryBoard
                 cards={cards}
                 messages={messages}
-                ownerHandle={config.ownerHandle}
+                ownerHandle={activeHandle}
                 availableHandles={availableHandles}
                 onCreateCard={handleCreateCard}
                 onPostMessage={handlePostMessage}
@@ -1986,7 +1534,6 @@ export function App(props: AppProps) {
                 onCreateStandard={handleCreateStandard}
                 onSaveConfig={handleSaveConfig}
                 onClearToken={handleClearToken}
-                onResetDemo={handleResetDemo}
               />
             </Suspense>
           </ChunkLoadErrorBoundary>
@@ -1995,7 +1542,7 @@ export function App(props: AppProps) {
 
       <nav
         aria-label="Mobile Navigation"
-        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t backdrop-blur-md md:hidden"
+        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-7 border-t backdrop-blur-md md:hidden"
       >
         {mobileTabs.map((tab) => {
           const Icon = tab.icon;

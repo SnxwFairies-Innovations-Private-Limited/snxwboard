@@ -34,6 +34,13 @@ export interface Env {
   SANDBOX_MODE?: string;
   SNXWBOX_RESET_TOKEN?: string;
   SNXWBOX_BUCKET?: R2Bucket;
+  OWNER_EMAILS?: string;
+  SESSION_SECRET?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  WEB_APP_URL?: string;
 }
 
 interface AppVars {
@@ -146,6 +153,9 @@ export interface NoteRow {
   body: string;
   tags: string;
   pinned: number;
+  slug: string | null;
+  category: string;
+  source_agent: string | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
