@@ -89,7 +89,7 @@ async function mcpCall(
 ): Promise<{ status: number; structured?: Record<string, unknown> }> {
   const res = await call(app, env, "/mcp", {
     method: "POST",
-    headers: { cookie },
+    headers: csrfHeaders(cookie),
     body: {
       jsonrpc: "2.0",
       id: 1,
@@ -134,8 +134,8 @@ describe("hosted multi-tenant workspace isolation", () => {
     expect(workspaces).toHaveLength(2);
     expect(workspaces.every((row) => row.sandbox_enabled === 0)).toBe(true);
 
-    const meA = await call(app, env, "/v1/auth/me", { headers: { cookie: aliceCookie } });
-    const meB = await call(app, env, "/v1/auth/me", { headers: { cookie: bobCookie } });
+    const meA = await call(app, env, "/v1/auth/me", { headers: csrfHeaders(aliceCookie) });
+    const meB = await call(app, env, "/v1/auth/me", { headers: csrfHeaders(bobCookie) });
     const bodyA = (await meA.json()) as { handle: string; workspace_id: string; hosted_multi_tenant: boolean };
     const bodyB = (await meB.json()) as { handle: string; workspace_id: string; hosted_multi_tenant: boolean };
     expect(bodyA).toMatchObject({ handle: "@alice", hosted_multi_tenant: true });
@@ -144,7 +144,7 @@ describe("hosted multi-tenant workspace isolation", () => {
 
     const cardA = await call(app, env, "/v1/cards", {
       method: "POST",
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
       body: { title: "Alice secret card", status: "running" },
     });
     expect(cardA.status).toBe(200);
@@ -152,14 +152,14 @@ describe("hosted multi-tenant workspace isolation", () => {
 
     const projectA = await call(app, env, "/v1/projects", {
       method: "POST",
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
       body: { name: "Shared", description: "alice project" },
     });
     expect(projectA.status).toBe(200);
     const projectAId = ((await projectA.json()) as { project: { id: string; slug: string } }).project.id;
     const projectB = await call(app, env, "/v1/projects", {
       method: "POST",
-      headers: { cookie: bobCookie },
+      headers: csrfHeaders(bobCookie),
       body: { name: "Shared", description: "bob project" },
     });
     expect(projectB.status).toBe(200);
@@ -168,63 +168,70 @@ describe("hosted multi-tenant workspace isolation", () => {
 
     const docA = await call(app, env, "/v1/documents", {
       method: "POST",
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
       body: { slug: "notes", title: "Alice notes", body: "top-secret-alice" },
     });
     expect(docA.status).toBe(200);
     const docAId = ((await docA.json()) as { document: { id: string } }).document.id;
-    const bobDocs = await call(app, env, "/v1/documents", { headers: { cookie: bobCookie } });
+    const bobDocs = await call(app, env, "/v1/documents", { headers: csrfHeaders(bobCookie) });
     expect(await bobDocs.json()).toEqual({ documents: [] });
-    expect((await call(app, env, "/v1/documents/notes", { headers: { cookie: bobCookie } })).status).toBe(404);
+    expect((await call(app, env, "/v1/documents/notes", { headers: csrfHeaders(bobCookie) })).status).toBe(404);
     const docB = await call(app, env, "/v1/documents", {
       method: "POST",
-      headers: { cookie: bobCookie },
+      headers: csrfHeaders(bobCookie),
       body: { slug: "notes", title: "Bob notes", body: "top-secret-bob" },
     });
     expect(docB.status).toBe(200);
     const docBId = ((await docB.json()) as { document: { id: string } }).document.id;
     expect(docBId).not.toBe(docAId);
-    expect(((await (await call(app, env, "/v1/documents/notes", { headers: { cookie: aliceCookie } })).json()) as { document: { id: string; body: string } }).document).toMatchObject({
+    expect(((await (await call(app, env, "/v1/documents/notes", { headers: csrfHeaders(aliceCookie) })).json()) as { document: { id: string; body: string } }).document).toMatchObject({
       id: docAId,
       body: "top-secret-alice",
     });
 
     const standardA = await call(app, env, "/v1/standards", {
       method: "POST",
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
       body: { title: "Alice standard", body: "alice-only-rule" },
     });
     expect(standardA.status).toBe(200);
-    const bobStandards = await call(app, env, "/v1/standards", { headers: { cookie: bobCookie } });
+    const bobStandards = await call(app, env, "/v1/standards", { headers: csrfHeaders(bobCookie) });
     expect(((await bobStandards.json()) as { standards: unknown[] }).standards).toEqual([]);
-    const aliceStandards = await call(app, env, "/v1/standards", { headers: { cookie: aliceCookie } });
+    const aliceStandards = await call(app, env, "/v1/standards", { headers: csrfHeaders(aliceCookie) });
     expect(((await aliceStandards.json()) as { standards: unknown[] }).standards).toHaveLength(1);
 
     const digestA = await call(app, env, "/v1/ops/digests", {
       method: "POST",
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
       body: { id: "dig_shared", date: "2026-12-29", title: "Alice digest", summary: "private summary" },
     });
     expect(digestA.status).toBe(200);
-    const bobDigests = await call(app, env, "/v1/ops/digests", { headers: { cookie: bobCookie } });
+    const bobDigests = await call(app, env, "/v1/ops/digests", { headers: csrfHeaders(bobCookie) });
     expect(((await bobDigests.json()) as { digests: unknown[] }).digests).toEqual([]);
-    const bobDigestClash = await call(app, env, "/v1/ops/digests", {
+    const bobDigestSameId = await call(app, env, "/v1/ops/digests", {
       method: "POST",
-      headers: { cookie: bobCookie },
-      body: { id: "dig_shared", date: "2026-12-29", title: "Bob digest", summary: "nope" },
+      headers: csrfHeaders(bobCookie),
+      body: { id: "dig_shared", date: "2026-12-29", title: "Bob digest", summary: "bob summary" },
     });
-    expect(bobDigestClash.status).toBe(409);
-    expect(
-      db.one<{ title: string; workspace_id: string }>("SELECT title, workspace_id FROM ops_digests WHERE id = ?", "dig_shared")?.title,
-    ).toBe("Alice digest");
+    expect(bobDigestSameId.status).toBe(200);
+    const digestRows = db.query<{ title: string; workspace_id: string }>(
+      "SELECT title, workspace_id FROM ops_digests WHERE id = ? ORDER BY title",
+      "dig_shared",
+    );
+    expect(digestRows.map((row) => row.title)).toEqual(["Alice digest", "Bob digest"]);
+    expect(new Set(digestRows.map((row) => row.workspace_id)).size).toBe(2);
+    const bobDigestsAfter = await call(app, env, "/v1/ops/digests", { headers: csrfHeaders(bobCookie) });
+    expect(((await bobDigestsAfter.json()) as { digests: Array<{ title: string }> }).digests.map((d) => d.title)).toEqual([
+      "Bob digest",
+    ]);
 
-    const bobCards = await call(app, env, "/v1/cards", { headers: { cookie: bobCookie } });
+    const bobCards = await call(app, env, "/v1/cards", { headers: csrfHeaders(bobCookie) });
     expect(((await bobCards.json()) as { cards: unknown[] }).cards).toEqual([]);
     expect(
       (
         await call(app, env, `/v1/cards/${cardAId}`, {
           method: "PATCH",
-          headers: { cookie: bobCookie },
+          headers: csrfHeaders(bobCookie),
           body: { title: "Hijacked" },
         })
       ).status,
@@ -233,7 +240,7 @@ describe("hosted multi-tenant workspace isolation", () => {
       (
         await call(app, env, `/v1/cards/${cardAId}/decision`, {
           method: "POST",
-          headers: { cookie: bobCookie },
+          headers: csrfHeaders(bobCookie),
           body: { action: "approve" },
         })
       ).status,
@@ -242,56 +249,132 @@ describe("hosted multi-tenant workspace isolation", () => {
       (
         await call(app, env, `/v1/documents/${docAId}`, {
           method: "PATCH",
-          headers: { cookie: bobCookie },
+          headers: csrfHeaders(bobCookie),
           body: { title: "Hijacked" },
         })
       ).status,
     ).toBe(404);
     expect(
-      (await call(app, env, `/v1/documents/${docAId}`, { method: "DELETE", headers: { cookie: bobCookie } })).status,
+      (await call(app, env, `/v1/documents/${docAId}`, { method: "DELETE", headers: csrfHeaders(bobCookie) })).status,
     ).toBe(404);
     expect(
       (
         await call(app, env, `/v1/projects/${projectAId}`, {
           method: "PATCH",
-          headers: { cookie: bobCookie },
+          headers: csrfHeaders(bobCookie),
           body: { name: "Hijacked" },
         })
       ).status,
     ).toBe(404);
 
-    const aliceDeviceStart = await call(app, env, "/v1/auth/device/start", {
-      method: "POST",
-      body: { device_name: "Alice Laptop", machine_id: "alice-machine" },
-    });
-    expect(aliceDeviceStart.status).toBe(200);
-    const aliceCode = ((await aliceDeviceStart.json()) as { user_code: string }).user_code;
-    const aliceApprove = await call(app, env, "/v1/auth/device/approve", {
-      method: "POST",
-      headers: csrfHeaders(aliceCookie),
-      body: { code: aliceCode },
-    });
-    expect(aliceApprove.status).toBe(200);
-    const aliceDeviceId = ((await aliceApprove.json()) as { device: { id: string } }).device.id;
-    const bobDevices = await call(app, env, "/v1/devices", { headers: { cookie: bobCookie } });
-    expect(((await bobDevices.json()) as { devices: unknown[] }).devices).toEqual([]);
+    const provisionDevice = async (
+      cookie: string,
+      deviceName: string,
+      machineId: string,
+    ): Promise<{ id: string; grant: { cloud_token: string; ops_secret: string; handle: string } }> => {
+      const startRes = await call(app, env, "/v1/auth/device/start", {
+        method: "POST",
+        body: { device_name: deviceName, machine_id: machineId },
+      });
+      expect(startRes.status).toBe(200);
+      const start = (await startRes.json()) as { device_code: string; user_code: string };
+      const approveRes = await call(app, env, "/v1/auth/device/approve", {
+        method: "POST",
+        headers: csrfHeaders(cookie),
+        body: { code: start.user_code },
+      });
+      expect(approveRes.status).toBe(200);
+      const approved = (await approveRes.json()) as { device: { id: string } };
+      const pollRes = await call(app, env, "/v1/auth/device/poll", {
+        method: "POST",
+        body: { device_code: start.device_code },
+      });
+      expect(pollRes.status).toBe(200);
+      const grant = (await pollRes.json()) as { cloud_token: string; ops_secret: string; handle: string };
+      return { id: approved.device.id, grant };
+    };
+    const aliceDevice = await provisionDevice(aliceCookie, "Alice Laptop", "alice-machine");
+    const bobDevice = await provisionDevice(bobCookie, "Bob Laptop", "bob-machine");
+    const aliceDeviceId = aliceDevice.id;
+    const aliceDevices = await call(app, env, "/v1/devices", { headers: csrfHeaders(aliceCookie) });
+    expect(((await aliceDevices.json()) as { devices: Array<{ id: string }> }).devices.map((d) => d.id)).toEqual([
+      aliceDevice.id,
+    ]);
+    const bobDevices = await call(app, env, "/v1/devices", { headers: csrfHeaders(bobCookie) });
+    expect(((await bobDevices.json()) as { devices: Array<{ id: string }> }).devices.map((d) => d.id)).toEqual([
+      bobDevice.id,
+    ]);
     const bobRevoke = await call(app, env, `/v1/devices/${aliceDeviceId}`, {
       method: "DELETE",
       headers: csrfHeaders(bobCookie),
     });
     expect(bobRevoke.status).toBe(404);
-    const aliceDevices = await call(app, env, "/v1/devices", { headers: { cookie: aliceCookie } });
-    expect(((await aliceDevices.json()) as { devices: unknown[] }).devices).toHaveLength(1);
+
+    const opsBody = JSON.stringify({
+      events: [{ id: "evt-1", type: "deploy", source: "tenant-test", payload: { same: true } }],
+    });
+    const postSignedOps = async (opsSecret: string, cloudToken: string) => {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const key = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(opsSecret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const sigBuf = await crypto.subtle.sign(
+        "HMAC",
+        key,
+        new TextEncoder().encode(`${timestamp}.${opsBody}`),
+      );
+      const signature = [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      return call(app, env, "/v1/ops/events", {
+        method: "POST",
+        token: cloudToken,
+        headers: { "x-ops-timestamp": timestamp, "x-ops-signature": `sha256=${signature}` },
+        body: JSON.parse(opsBody),
+      });
+    };
+    expect((await postSignedOps(aliceDevice.grant.ops_secret, aliceDevice.grant.cloud_token)).status).toBe(200);
+    expect((await postSignedOps(bobDevice.grant.ops_secret, bobDevice.grant.cloud_token)).status).toBe(200);
+    expect(
+      db.query<{ workspace_id: string }>("SELECT workspace_id FROM ops_events WHERE id = 'evt-1' ORDER BY workspace_id"),
+    ).toHaveLength(2);
+    expect(new Set(db.query<{ workspace_id: string }>("SELECT workspace_id FROM ops_events WHERE id = 'evt-1'").map((r) => r.workspace_id)).size).toBe(2);
+    const aliceOps = await call(app, env, "/v1/ops/events", { headers: { cookie: aliceCookie } });
+    const bobOps = await call(app, env, "/v1/ops/events", { headers: { cookie: bobCookie } });
+    expect(((await aliceOps.json()) as { events: Array<{ id: string }> }).events.map((e) => e.id)).toEqual(["evt-1"]);
+    expect(((await bobOps.json()) as { events: Array<{ id: string }> }).events.map((e) => e.id)).toEqual(["evt-1"]);
+
+    for (const cookie of [aliceCookie, bobCookie]) {
+      const personRes = await call(app, env, "/v1/people", {
+        method: "POST",
+        headers: csrfHeaders(cookie),
+        body: { name: "Priya" },
+      });
+      expect(personRes.status).toBe(200);
+      const teamRes = await call(app, env, "/v1/team", {
+        method: "POST",
+        headers: csrfHeaders(cookie),
+        body: { person: "Priya", view: "mine" },
+      });
+      expect(teamRes.status).toBe(200);
+    }
+    const priyas = db.query<{ workspace_id: string; handle: string }>(
+      "SELECT workspace_id, handle FROM identities WHERE person = 'Priya' ORDER BY workspace_id",
+    );
+    expect(priyas).toHaveLength(2);
+    expect(new Set(priyas.map((row) => row.workspace_id)).size).toBe(2);
 
     const alicePresence = await call(app, env, "/v1/presence", {
       method: "POST",
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
       body: { machine_id: "alice-machine", status: "running" },
     });
     expect(alicePresence.status).toBe(200);
-    const bobPresence = await call(app, env, "/v1/presence", { headers: { cookie: bobCookie } });
+    const bobPresence = await call(app, env, "/v1/presence", { headers: csrfHeaders(bobCookie) });
     expect(((await bobPresence.json()) as { presence: unknown[] }).presence).toEqual([]);
-    const alicePresenceList = await call(app, env, "/v1/presence", { headers: { cookie: aliceCookie } });
+    const alicePresenceList = await call(app, env, "/v1/presence", { headers: csrfHeaders(aliceCookie) });
     expect(((await alicePresenceList.json()) as { presence: Array<{ handle: string }> }).presence[0]?.handle).toBe(
       "@alice",
     );
@@ -317,18 +400,18 @@ describe("hosted multi-tenant workspace isolation", () => {
     expect((bobProjects.structured?.projects as Array<{ id: string }>).map((p) => p.id)).toEqual([projectBId]);
 
     const stream = await call(app, env, "/v1/inbox/stream?handle=@alice", {
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
     });
     expect(stream.status).toBe(200);
     const crossMessage = await call(app, env, "/v1/messages", {
       method: "POST",
-      headers: { cookie: bobCookie },
+      headers: csrfHeaders(bobCookie),
       body: { from_handle: "@bob", to_handle: "@alice", body: "cross-tenant-should-not-leak" },
     });
     expect(crossMessage.status).toBe(200);
     const sameMessage = await call(app, env, "/v1/messages", {
       method: "POST",
-      headers: { cookie: aliceCookie },
+      headers: csrfHeaders(aliceCookie),
       body: { from_handle: "@alice", to_handle: "@alice", body: "same-tenant-visible" },
     });
     expect(sameMessage.status).toBe(200);

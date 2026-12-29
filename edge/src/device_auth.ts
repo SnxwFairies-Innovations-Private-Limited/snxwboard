@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 import type { AppEnv, DeviceAuthRequestRow, DeviceRow, Env, Identity, PresenceRow } from "./types";
-import { DEVICE_TOKEN_PREFIX, constantTimeEqual, isPrivileged, sha256Hex } from "./auth";
+import { DEVICE_TOKEN_PREFIX, constantTimeEqual, derivePurposeKey, isPrivileged, sha256Hex } from "./auth";
 import { parseAllowedOrigins } from "./cors";
 import { auditStmt, hubStub } from "./core";
 import { jsonError, newId, nowIso, readJsonObject } from "./http";
@@ -34,20 +34,8 @@ function base64UrlDecodeBytes(value: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-async function hmacSha256Hex(secret: string, input: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(input));
-  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 export function deviceAuthServerKey(env: Env): string | null {
-  const key = env.SESSION_SECRET?.trim() || env.OPS_INGEST_SECRET?.trim();
+  const key = env.SESSION_SECRET?.trim();
   return key || null;
 }
 
@@ -55,14 +43,27 @@ export async function deriveDeviceOpsSecret(
   env: Env,
   device: Pick<DeviceRow, "id" | "ops_secret_salt">,
 ): Promise<string | null> {
-  const key = deviceAuthServerKey(env);
-  if (!key) return null;
-  return hmacSha256Hex(key, `snxw:device:ops:${device.id}:${device.ops_secret_salt}`);
+  const serverKey = deviceAuthServerKey(env);
+  if (!serverKey) return null;
+  const purposeKey = await derivePurposeKey(serverKey, "device-ops");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    purposeKey,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(`snxw:device:ops:${device.id}:${device.ops_secret_salt}`),
+  );
+  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function grantCryptoKey(serverKey: string): Promise<CryptoKey> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(`snxw:device:grant:${serverKey}`));
-  return crypto.subtle.importKey("raw", new Uint8Array(digest), { name: "AES-GCM" }, false, [
+  const purposeKey = await derivePurposeKey(serverKey, "device-grant");
+  return crypto.subtle.importKey("raw", purposeKey, { name: "AES-GCM" }, false, [
     "encrypt",
     "decrypt",
   ]);
@@ -118,11 +119,36 @@ export function isInteractiveBrowserIdentity(request: Request, identity: Identit
   return identity.auth_method === "cookie" || identity.auth_method === "access";
 }
 
-function clientIp(request: Request): string {
-  const cf = request.headers.get("cf-connecting-ip")?.trim();
-  if (cf) return cf;
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  return forwarded || "unknown";
+function normalizeIp(raw: string): string {
+  let ip = raw.trim().toLowerCase();
+  if (ip.startsWith("[")) {
+    const end = ip.indexOf("]");
+    if (end > 0) ip = ip.slice(1, end);
+  }
+  const zone = ip.indexOf("%");
+  if (zone >= 0) ip = ip.slice(0, zone);
+  if (!ip.includes(":")) return ip || "unknown";
+  const halves = ip.split("::");
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves[1] ? halves[1].split(":") : [];
+    const missing = Math.max(0, 8 - left.length - right.length);
+    groups = [...left, ...Array(missing).fill("0"), ...right];
+  } else {
+    groups = ip.split(":");
+  }
+  const parsed = groups.slice(0, 4).map((group) => Number.parseInt(group, 16));
+  if (parsed.some((value) => !Number.isFinite(value) || value < 0 || value > 0xffff)) {
+    return ip;
+  }
+  return `${parsed.map((value) => value.toString(16)).join(":")}::/64`;
+}
+
+export function clientIp(request: Request): string {
+  const cf = request.headers.get("cf-connecting-ip");
+  if (!cf || !cf.trim()) return "unknown";
+  return normalizeIp(cf);
 }
 
 function requestApiOrigin(request: Request): string {
@@ -220,6 +246,24 @@ export async function handleDeviceStart(c: Context<AppEnv>): Promise<Response> {
   const now = nowIso();
   const nowMs = Date.parse(now);
   await cleanupExpired(c.env, now);
+  const ip = clientIp(c.req.raw);
+  const globalPending = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM device_auth_requests WHERE status = 'pending' AND expires_at > ?",
+  )
+    .bind(now)
+    .first<{ c: number }>();
+  if (Number(globalPending?.c ?? 0) >= 500) {
+    return deviceError(c, 429, "too_many_pending", "Too many pending device authorization requests");
+  }
+  const ipPending = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM device_auth_requests
+      WHERE client_ip = ? AND status = 'pending' AND expires_at > ?`,
+  )
+    .bind(ip, now)
+    .first<{ c: number }>();
+  if (Number(ipPending?.c ?? 0) >= 5) {
+    return deviceError(c, 429, "too_many_pending", "Too many pending device authorization requests from this network");
+  }
 
   const deviceCode = randomHex(32);
   const deviceCodeHash = await sha256Hex(deviceCode);
@@ -232,8 +276,8 @@ export async function handleDeviceStart(c: Context<AppEnv>): Promise<Response> {
     `INSERT INTO device_auth_requests
        (device_code_hash, user_code_hash, user_code_prefix, device_name, machine_id, os, arch,
         status, interval_sec, last_polled_at, workspace_id, approved_by_identity_id, device_id,
-        grant_ciphertext, created_at, approved_at, consumed_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, ?)`,
+        grant_ciphertext, client_ip, created_at, approved_at, consumed_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, ?)`,
   )
     .bind(
       deviceCodeHash,
@@ -244,6 +288,7 @@ export async function handleDeviceStart(c: Context<AppEnv>): Promise<Response> {
       os,
       arch,
       DEFAULT_POLL_INTERVAL_SEC,
+      ip,
       now,
       expiresAt,
     )
@@ -303,6 +348,13 @@ export async function handleDeviceInfo(c: Context<AppEnv>): Promise<Response> {
   if (row.status !== "pending") {
     return jsonError(c, 404, "not_found", "Device authorization request is no longer pending");
   }
+  const replacing = await c.env.DB.prepare(
+    `SELECT id, device_name, handle, last_seen_at FROM devices
+      WHERE workspace_id = ? AND machine_id = ? AND revoked_at IS NULL
+      ORDER BY created_at DESC LIMIT 1`,
+  )
+    .bind(identity.workspace_id, row.machine_id)
+    .first<{ id: string; device_name: string; handle: string; last_seen_at: string | null }>();
   return c.json(
     {
       device_name: row.device_name,
@@ -310,8 +362,10 @@ export async function handleDeviceInfo(c: Context<AppEnv>): Promise<Response> {
       os: row.os,
       arch: row.arch,
       expires_at: row.expires_at,
+      created_at: row.created_at,
       status: "pending",
       scopes: DEVICE_SCOPES,
+      replaces_device: replacing ?? null,
     },
     200,
     { "cache-control": "no-store" },
@@ -358,6 +412,29 @@ async function uniqueDeviceHandle(
   return `${base.slice(0, 46)}-${crypto.randomUUID().slice(0, 16)}`;
 }
 
+async function closeDeviceStreams(
+  env: Env,
+  workspaceId: string,
+  deviceId: string,
+): Promise<{ closed: number; error?: string }> {
+  let lastError = "";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await hubStub(env, workspaceId).fetch(
+        `https://workspace-hub/streams?device_id=${encodeURIComponent(deviceId)}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error(`hub status ${response.status}`);
+      const body = (await response.json()) as { closed?: unknown };
+      return { closed: typeof body.closed === "number" ? body.closed : 0 };
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : "hub error";
+    }
+  }
+  console.error("failed to close device streams", { deviceId, error: lastError });
+  return { closed: 0, error: "hub_unreachable" };
+}
+
 export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response> {
   const serverKey = deviceAuthServerKey(c.env);
   if (!serverKey) {
@@ -395,7 +472,15 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
   }
 
   const workspaceId = identity.workspace_id;
-  const handle = await uniqueDeviceHandle(c.env, identity, pending.device_name, pending.machine_id);
+  const replaced = await c.env.DB.prepare(
+    `SELECT * FROM devices
+      WHERE workspace_id = ? AND machine_id = ? AND revoked_at IS NULL
+      ORDER BY created_at DESC LIMIT 1`,
+  )
+    .bind(workspaceId, pending.machine_id)
+    .first<DeviceRow>();
+  const handle =
+    replaced?.handle ?? (await uniqueDeviceHandle(c.env, identity, pending.device_name, pending.machine_id));
   const deviceId = newId("dev");
   const cloudToken = `${DEVICE_TOKEN_PREFIX}${randomHex(32)}`;
   const tokenHash = await sha256Hex(cloudToken);
@@ -412,7 +497,7 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
   });
   const now = nowIso();
 
-  const results = await c.env.DB.batch([
+  const statements = [
     c.env.DB.prepare(
       `UPDATE device_auth_requests
           SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
@@ -465,12 +550,43 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
       newId("aud"),
       identity.handle,
       deviceId,
-      JSON.stringify({ device_name: pending.device_name, machine_id: pending.machine_id, handle }),
+      JSON.stringify({
+        device_name: pending.device_name,
+        machine_id: pending.machine_id,
+        handle,
+        ...(replaced ? { replaced_device_id: replaced.id } : {}),
+      }),
       now,
       codeHash,
       deviceId,
     ),
-  ]);
+  ];
+  if (replaced) {
+    statements.push(
+      c.env.DB.prepare(
+        `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+         SELECT ?, ?, ?, 'device.replaced', ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM device_auth_requests
+             WHERE user_code_hash = ? AND device_id = ? AND status = 'approved'
+          )`,
+      ).bind(
+        workspaceId,
+        newId("aud"),
+        identity.handle,
+        deviceId,
+        JSON.stringify({
+          replaced_device_id: replaced.id,
+          replaced_device_name: replaced.device_name,
+          machine_id: pending.machine_id,
+        }),
+        now,
+        codeHash,
+        deviceId,
+      ),
+    );
+  }
+  const results = await c.env.DB.batch(statements);
 
   if (Number(results[0]?.meta?.changes ?? 0) === 0) {
     const existing = await c.env.DB.prepare(
@@ -484,6 +600,13 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
     return jsonError(c, 409, "already_handled", "Device authorization request was already handled");
   }
 
+  let streamsClosed = 0;
+  let streamsError: string | undefined;
+  if (replaced) {
+    const closed = await closeDeviceStreams(c.env, workspaceId, replaced.id);
+    streamsClosed = closed.closed;
+    streamsError = closed.error;
+  }
   return c.json({
     approved: true,
     device: {
@@ -496,6 +619,11 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
       workspace_id: workspaceId,
       created_at: now,
     },
+    replaces_device: replaced
+      ? { id: replaced.id, device_name: replaced.device_name, handle: replaced.handle }
+      : null,
+    ...(replaced ? { streams_closed: streamsClosed } : {}),
+    ...(streamsError ? { streams_error: streamsError } : {}),
   });
 }
 
@@ -695,6 +823,9 @@ export async function recordDeviceHeartbeat(
 
 export async function handleListDevices(c: Context<AppEnv>): Promise<Response> {
   const identity = c.get("identity");
+  if (!isPrivileged(identity)) {
+    return jsonError(c, 403, "forbidden", "Only owner or admin may list connected devices");
+  }
   const includeRevoked = c.req.query("include_revoked") === "1" || c.req.query("include_revoked") === "true";
   const sql = includeRevoked
     ? "SELECT * FROM devices WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 200"
@@ -767,13 +898,47 @@ export async function handleRevokeDevice(c: Context<AppEnv>): Promise<Response> 
     }),
   ]);
   const revoked = Number(results[0]?.meta?.changes ?? 0) > 0;
-  try {
-    await hubStub(c.env, device.workspace_id).fetch(
-      `https://workspace-hub/streams?device_id=${encodeURIComponent(id)}&handle=${encodeURIComponent(device.handle)}`,
-      { method: "DELETE" },
-    );
-  } catch {
+  const closed = await closeDeviceStreams(c.env, device.workspace_id, id);
+  return c.json({
+    revoked: revoked || device.revoked_at !== null,
+    id,
+    streams_closed: closed.closed,
+    ...(closed.error ? { streams_error: closed.error } : {}),
+  });
+}
+
+export async function handleSelfRevokeDevice(c: Context<AppEnv>): Promise<Response> {
+  const identity = c.get("identity");
+  if (identity.auth_method !== "device" || !identity.device_id) {
+    return jsonError(c, 403, "device_token_required", "A device bearer token is required");
   }
-  return c.json({ revoked: revoked || device.revoked_at !== null, id });
+  const device = await c.env.DB.prepare(
+    "SELECT * FROM devices WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL",
+  )
+    .bind(identity.device_id, identity.workspace_id)
+    .first<DeviceRow>();
+  if (!device) return jsonError(c, 404, "not_found", "Device not found");
+  const now = nowIso();
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE devices SET revoked_at = ?, updated_at = ?
+        WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+    ).bind(now, now, device.id, identity.workspace_id),
+    auditStmt(c.env.DB, {
+      actor: identity.handle,
+      action: "device.revoked",
+      subject: device.id,
+      detail: { device_name: device.device_name, machine_id: device.machine_id, self: true },
+      workspace_id: device.workspace_id,
+    }),
+  ]);
+  const revoked = Number(results[0]?.meta?.changes ?? 0) > 0;
+  const closed = await closeDeviceStreams(c.env, device.workspace_id, device.id);
+  return c.json({
+    revoked,
+    id: device.id,
+    streams_closed: closed.closed,
+    ...(closed.error ? { streams_error: closed.error } : {}),
+  });
 }
 

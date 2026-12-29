@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Loader2, ShieldCheck, XCircle } from 'lucide-react';
+import { CheckCircle2, Loader2, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
 import { ApiError, SnxwBoardClient, getApiErrorMessage } from '../lib/api';
 import { defaultApiUrl, resolveApiTransportUrl } from '../lib/snxwbox';
 import type { AuthMe, DeviceAuthInfo } from '../lib/types';
@@ -12,6 +12,16 @@ const SCOPE_LABELS: Record<string, string> = {
   mcp_read_write: 'Use hosted MCP tools',
   standards_read: 'Read team standards',
 };
+
+function formatRequestAge(iso: string | undefined): string {
+  if (!iso) return 'just now';
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return 'just now';
+  const ageMs = Date.now() - parsed;
+  if (ageMs < 60_000) return `${Math.max(1, Math.round(ageMs / 1000))}s ago`;
+  if (ageMs < 3_600_000) return `${Math.round(ageMs / 60_000)}m ago`;
+  return `${Math.round(ageMs / 3_600_000)}h ago`;
+}
 
 function initialCode(): string {
   if (typeof window === 'undefined') return '';
@@ -247,6 +257,22 @@ export function DeviceApprovePage() {
                 </p>
               ) : info ? (
                 <div className="space-y-4">
+                  <div
+                    role="note"
+                    className="signal-needs-you flex items-start gap-2 rounded-xl border px-3.5 py-3 text-xs leading-relaxed"
+                  >
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>
+                      Only approve if you ran <code className="font-mono">snxw login</code> on this machine and
+                      the code matches your terminal.
+                    </span>
+                  </div>
+                  {info.replaces_device && (
+                    <p role="alert" className="signal-needs-you rounded-xl border px-3.5 py-2.5 text-xs">
+                      This will replace the existing device {info.replaces_device.device_name} (
+                      <code className="font-mono">{info.replaces_device.handle}</code>).
+                    </p>
+                  )}
                   <dl className="surface-muted grid gap-2 rounded-2xl border p-4 text-xs sm:grid-cols-2">
                     <div>
                       <dt className="text-ink-muted">Device</dt>
@@ -266,6 +292,10 @@ export function DeviceApprovePage() {
                     <div>
                       <dt className="text-ink-muted">Code</dt>
                       <dd className="text-ink font-mono">{code}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-ink-muted">Requested</dt>
+                      <dd className="text-ink font-mono">{formatRequestAge(info.created_at)}</dd>
                     </div>
                   </dl>
 

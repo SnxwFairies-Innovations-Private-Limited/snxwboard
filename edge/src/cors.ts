@@ -2,7 +2,7 @@ import type { MiddlewareHandler } from "hono";
 import type { AppEnv } from "./types";
 import { errorBody } from "./http";
 
-const CORS_ALLOW_METHODS = "GET, POST, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS =
   "Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control, X-Snxw-Csrf";
 const CORS_MAX_AGE = "600";

@@ -8,6 +8,7 @@ import {
   clearSessionCookieHeader,
   constantTimeEqual,
   identityForEmail,
+  identityForWorkspaceEmail,
   parseBearer,
   parseCookieValue,
   sha256Hex,
@@ -131,15 +132,16 @@ function randomState(): string {
 }
 
 async function signState(secret: string, payload: OAuthStatePayload): Promise<string> {
-  return signCookieValue(JSON.stringify(payload), secret);
+  return signCookieValue(JSON.stringify({ ...payload, typ: "oauth-state" }), secret, "oauth-state");
 }
 
 async function readState(secret: string, value: string | null): Promise<OAuthStatePayload | null> {
   if (!value) return null;
-  const text = await verifyCookieValue(value, secret);
+  const text = await verifyCookieValue(value, secret, "oauth-state");
   if (!text) return null;
   try {
-    const parsed = JSON.parse(text) as Partial<OAuthStatePayload>;
+    const parsed = JSON.parse(text) as Partial<OAuthStatePayload> & { typ?: unknown };
+    if (parsed.typ !== "oauth-state") return null;
     if (
       typeof parsed.state !== "string" ||
       (parsed.provider !== "google" && parsed.provider !== "github") ||
@@ -178,15 +180,7 @@ function workspaceSlugFor(email: string): string {
   return `${local || "workspace"}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | null> {
-  const existing = await identityForEmail(env.DB, email);
-  if (existing) return existing;
-  const owners = getOwnerEmails(env);
-  const hosted = isHostedMultiTenant(env);
-  const isOwnerList = owners.includes(email);
-  const primary = isOwnerList && email === owners[0];
-  const role = !hosted || isOwnerList ? (primary ? "owner" : "admin") : "owner";
-
+async function uniqueHandleFor(env: Env, email: string): Promise<string> {
   const base = defaultHandle(email);
   let handle = base;
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -196,36 +190,68 @@ async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | 
     if (!taken) break;
     handle = `${base}-${crypto.randomUUID().slice(0, 6)}`.slice(0, 64);
   }
+  return handle;
+}
+
+async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | null> {
+  const owners = getOwnerEmails(env);
+  const isOwnerList = owners.includes(email);
   const now = nowIso();
-  const identityId = newId("idn");
-  const workspaceId = hosted && !isOwnerList ? newId("ws") : "workspace";
-  try {
-    if (hosted && !isOwnerList) {
-      await env.DB.batch([
-        env.DB.prepare(
-          `INSERT INTO workspaces (id, slug, name, owner_identity_id, sandbox_enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 0, ?, ?)`,
-        ).bind(
-          workspaceId,
-          workspaceSlugFor(email),
-          `${email.split("@")[0] || "My"} workspace`,
-          identityId,
-          now,
-          now,
-        ),
-        env.DB.prepare(
-          `INSERT INTO identities (id, handle, email, display_name, role, board_view, workspace_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'full', ?, ?, ?)`,
-        ).bind(identityId, handle, email, email.split("@")[0] ?? null, role, workspaceId, now, now),
-      ]);
-    } else {
+  if (isOwnerList) {
+    const ownerRole = email === owners[0] ? "owner" : "admin";
+    const existing = await identityForWorkspaceEmail(env.DB, email, "workspace");
+    if (existing) {
       await env.DB.prepare(
-        `INSERT INTO identities (id, handle, email, display_name, role, board_view, workspace_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'full', ?, ?, ?)`,
+        `UPDATE identities
+            SET email_verified_at = COALESCE(email_verified_at, ?), role = ?, updated_at = ?
+          WHERE id = ? AND workspace_id = 'workspace'`,
       )
-        .bind(identityId, handle, email, email.split("@")[0] ?? null, role, workspaceId, now, now)
+        .bind(now, ownerRole, now, existing.id)
         .run();
+      return identityForWorkspaceEmail(env.DB, email, "workspace");
     }
+    const handle = await uniqueHandleFor(env, email);
+    const identityId = newId("idn");
+    try {
+      await env.DB.prepare(
+        `INSERT INTO identities
+           (id, handle, email, display_name, role, board_view, workspace_id, email_verified_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'full', 'workspace', ?, ?, ?)`,
+      )
+        .bind(identityId, handle, email, email.split("@")[0] ?? null, ownerRole, now, now, now)
+        .run();
+    } catch {
+      const raced = await identityForWorkspaceEmail(env.DB, email, "workspace");
+      if (raced) return raced;
+      return null;
+    }
+    return identityForWorkspaceEmail(env.DB, email, "workspace");
+  }
+  if (!isHostedMultiTenant(env)) return null;
+  const existing = await identityForEmail(env.DB, email);
+  if (existing) return existing;
+  const handle = await uniqueHandleFor(env, email);
+  const identityId = newId("idn");
+  const workspaceId = newId("ws");
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO workspaces (id, slug, name, owner_identity_id, sandbox_enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)`,
+      ).bind(
+        workspaceId,
+        workspaceSlugFor(email),
+        `${email.split("@")[0] || "My"} workspace`,
+        identityId,
+        now,
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO identities
+           (id, handle, email, display_name, role, board_view, workspace_id, email_verified_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'owner', 'full', ?, ?, ?, ?)`,
+      ).bind(identityId, handle, email, email.split("@")[0] ?? null, workspaceId, now, now, now),
+    ]);
   } catch {
     const raced = await identityForEmail(env.DB, email);
     if (raced) return raced;
@@ -238,13 +264,14 @@ async function sessionCookieFor(env: Env, identity: Identity, email: string): Pr
   const secret = env.SESSION_SECRET?.trim();
   if (!secret) return null;
   const payload = {
+    typ: "session",
     sub: identity.id,
     email: identity.email ?? email,
     handle: identity.handle,
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
-  const token = await signCookieValue(JSON.stringify(payload), secret);
+  const token = await signCookieValue(JSON.stringify(payload), secret, "session");
   return buildCookieHeader(SESSION_COOKIE_NAME, token, SESSION_TTL_SECONDS, "None");
 }
 

@@ -32,16 +32,22 @@ export function isValidCron(cron: string): boolean {
 }
 
 const MAX_DUE_PER_TICK = 20;
+const MAX_DUE_PER_WORKSPACE = 5;
 
 export async function runDueSchedules(env: Env, now = new Date()): Promise<{ fired: number }> {
   const nowStr = now.toISOString();
   const due = await env.DB.prepare(
-    `SELECT * FROM schedules
-      WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
-      ORDER BY next_run_at ASC
+    `SELECT * FROM (
+       SELECT s.*,
+              ROW_NUMBER() OVER (PARTITION BY s.workspace_id ORDER BY s.next_run_at ASC, s.id ASC) AS rn
+         FROM schedules s
+        WHERE s.enabled = 1 AND s.next_run_at IS NOT NULL AND s.next_run_at <= ?
+     )
+      WHERE rn <= ?
+      ORDER BY next_run_at ASC, id ASC
       LIMIT ?`,
   )
-    .bind(nowStr, MAX_DUE_PER_TICK)
+    .bind(nowStr, MAX_DUE_PER_WORKSPACE, MAX_DUE_PER_TICK)
     .all<ScheduleRow>();
 
   let fired = 0;

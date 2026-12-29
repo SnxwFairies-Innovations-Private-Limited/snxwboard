@@ -47,13 +47,34 @@ func TestLoadConfigReadsCloudEnvAndEnvOverrides(t *testing.T) {
 		t.Fatalf("LoadConfig mismatch: %+v", cfg)
 	}
 	t.Setenv("SNXW_HANDLE", "@override")
-	t.Setenv("SNXW_CLOUD_TOKEN", "snxd_env_token")
 	overridden := LoadConfig(dir)
-	if overridden.Handle != "@override" || overridden.Token != "snxd_env_token" {
+	if overridden.Handle != "@override" {
 		t.Fatalf("env override failed: %+v", overridden)
 	}
-	if overridden.CloudURL != cfg.CloudURL || overridden.OpsSecret != cfg.OpsSecret || overridden.MachineID != cfg.MachineID {
-		t.Fatalf("non-overridden fields changed: %+v", overridden)
+	if overridden.CloudURL != "" || overridden.Token != "" || overridden.OpsSecret != "" || overridden.MachineID != "" {
+		t.Fatalf("env mode mixed fields from cloud.env: %+v", overridden)
+	}
+	if overridden.Enabled() {
+		t.Fatalf("partial env config must not be enabled by mixing cloud.env values: %+v", overridden)
+	}
+	t.Setenv("SNXW_CLOUD_URL", "https://env.example.com")
+	t.Setenv("SNXW_CLOUD_TOKEN", "snxd_env_token")
+	t.Setenv("SNXW_OPS_SECRET", "env_ops_secret")
+	t.Setenv("SNXW_MACHINE_ID", "env-machine")
+	envOnly := LoadConfig(dir)
+	if envOnly.CloudURL != "https://env.example.com" || envOnly.Token != "snxd_env_token" ||
+		envOnly.OpsSecret != "env_ops_secret" || envOnly.Handle != "@override" ||
+		envOnly.MachineID != "env-machine" || !envOnly.Enabled() {
+		t.Fatalf("env-only config mismatch: %+v", envOnly)
+	}
+	for _, key := range []string{
+		"SNXW_CLOUD_URL",
+		"SNXW_CLOUD_TOKEN",
+		"SNXW_OPS_SECRET",
+		"SNXW_HANDLE",
+		"SNXW_MACHINE_ID",
+	} {
+		t.Setenv(key, "")
 	}
 	emptyDir := t.TempDir()
 	if LoadConfig(emptyDir).Enabled() {

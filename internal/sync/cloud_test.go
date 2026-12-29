@@ -223,8 +223,8 @@ func TestCloudBridgeRedactsBeforeSigning(t *testing.T) {
 	if len(sigErrors) > 0 {
 		t.Fatalf("verification errors: %v", sigErrors)
 	}
-	if opsAuthHeader != "Bearer "+cloudToken {
-		t.Fatalf("POST /v1/ops/events Authorization header = %q, want Bearer device token", opsAuthHeader)
+	if opsAuthHeader != "" {
+		t.Fatalf("POST /v1/ops/events unexpectedly sent Authorization header for non-device token")
 	}
 
 	var presence PresencePayload
@@ -1648,7 +1648,7 @@ func TestCloudBridgeInboundTruncatedEventDoesNotAdvanceCursor(t *testing.T) {
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/inbox/stream" {
-			w.WriteHeader(http.StatusOK)
+			http.NotFound(w, r)
 			return
 		}
 		conns.Add(1)
@@ -1716,7 +1716,7 @@ func TestCloudBridgeInboundEOFTruncatedEventDoesNotAdvanceCursor(t *testing.T) {
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/inbox/stream" {
-			w.WriteHeader(http.StatusOK)
+			http.NotFound(w, r)
 			return
 		}
 		conns.Add(1)

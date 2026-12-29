@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/snxwfairies/snxwboard/internal/config"
 )
@@ -111,16 +112,69 @@ func runLogin(args []string) error {
 	return loginWithContext(ctx, opts)
 }
 
+func isLoopbackHost(host string) bool {
+	normalized := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	return normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1"
+}
+
+func validateSecureURL(parsed *url.URL) error {
+	if parsed == nil || parsed.Host == "" {
+		return errors.New("URL is missing a host")
+	}
+	if parsed.User != nil {
+		return errors.New("URL must not include credentials")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(parsed.Hostname()) {
+			return nil
+		}
+		return errors.New("URL must use https:// except for loopback hosts")
+	default:
+		return errors.New("URL must use https://")
+	}
+}
+
 func normaliseCloudURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("cloud URL is required")
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-		return "", fmt.Errorf("cloud URL must be a valid http:// or https:// URL")
+	if err != nil {
+		return "", errors.New("cloud URL must be a valid https:// URL")
 	}
-	return strings.TrimRight(trimmed, "/"), nil
+	if err := validateSecureURL(parsed); err != nil {
+		return "", fmt.Errorf("cloud URL: %w", err)
+	}
+	return strings.TrimRight(parsed.String(), "/"), nil
+}
+
+func validateApprovalURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("verification URL is empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return errors.New("verification URL is invalid")
+	}
+	return validateSecureURL(parsed)
+}
+
+func sanitizeTerminalText(value string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, value)
+	if len(cleaned) > 500 {
+		cleaned = cleaned[:500]
+	}
+	return cleaned
 }
 
 func loginWithContext(ctx context.Context, opts loginOptions) error {
@@ -181,10 +235,15 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 	if started.DeviceCode == "" || started.UserCode == "" || started.VerificationURIComplete == "" {
 		return errors.New("device login response was incomplete")
 	}
+	if err := validateApprovalURL(started.VerificationURIComplete); err != nil {
+		return fmt.Errorf("device login returned an unsafe verification URL: %w", err)
+	}
+	approvalURL := sanitizeTerminalText(started.VerificationURIComplete)
+	userCode := sanitizeTerminalText(started.UserCode)
 
 	fmt.Println("Open this URL to approve this device:")
-	fmt.Printf("  %s\n\n", started.VerificationURIComplete)
-	fmt.Printf("Device code: %s\n", started.UserCode)
+	fmt.Printf("  %s\n\n", approvalURL)
+	fmt.Printf("Device code: %s\n", userCode)
 	if canOpenBrowser(runtime.GOOS, os.Getenv, opts.noBrowser) {
 		_ = browserOpener(runtime.GOOS, started.VerificationURIComplete)
 	}
@@ -196,6 +255,7 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 
 	var grant deviceGrant
 	pendingPrinted := false
+	transientFailures := 0
 	for {
 		if err := loginPollWait(ctx, interval); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -212,13 +272,37 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 		pollReq.Header.Set("Content-Type", "application/json")
 		pollResp, err := loginHTTPClient.Do(pollReq)
 		if err != nil {
-			return fmt.Errorf("poll device login: %w", err)
+			if ctx.Err() != nil {
+				fmt.Println("Login cancelled.")
+				return nil
+			}
+			transientFailures++
+			if transientFailures > 5 {
+				return fmt.Errorf("poll device login: %w", err)
+			}
+			continue
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(pollResp.Body, 1<<20))
 		_ = pollResp.Body.Close()
 		if readErr != nil {
-			return fmt.Errorf("read device login response: %w", readErr)
+			if ctx.Err() != nil {
+				fmt.Println("Login cancelled.")
+				return nil
+			}
+			transientFailures++
+			if transientFailures > 5 {
+				return fmt.Errorf("read device login response: %w", readErr)
+			}
+			continue
 		}
+		if pollResp.StatusCode >= 500 {
+			transientFailures++
+			if transientFailures > 5 {
+				return fmt.Errorf("poll device login: unexpected status %s", pollResp.Status)
+			}
+			continue
+		}
+		transientFailures = 0
 		if pollResp.StatusCode == http.StatusOK {
 			if err := json.Unmarshal(raw, &grant); err != nil {
 				return fmt.Errorf("decode device grant: %w", err)
@@ -249,7 +333,7 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 		case "expired_token":
 			return errors.New("device code expired; run snxw login again")
 		default:
-			message := strings.TrimSpace(pollErr.Error.Message)
+			message := sanitizeTerminalText(strings.TrimSpace(pollErr.Error.Message))
 			if message == "" {
 				message = pollResp.Status
 			}
@@ -261,6 +345,18 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 	if cloudURL == "" {
 		cloudURL = baseURL
 	}
+	normalisedGrantURL, err := normaliseCloudURL(cloudURL)
+	if err != nil {
+		return fmt.Errorf("device grant returned an unsafe cloud URL: %w", err)
+	}
+	baseParsed, _ := url.Parse(baseURL)
+	grantParsed, _ := url.Parse(normalisedGrantURL)
+	if baseParsed == nil || grantParsed == nil ||
+		strings.ToLower(baseParsed.Scheme) != strings.ToLower(grantParsed.Scheme) ||
+		!strings.EqualFold(baseParsed.Host, grantParsed.Host) {
+		return errors.New("device grant returned a cloud URL with a different origin")
+	}
+	cloudURL = normalisedGrantURL
 	cloudEnv := config.CloudEnv{
 		CloudURL:   cloudURL,
 		CloudToken: grant.CloudToken,
@@ -286,7 +382,11 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 	if verifiedWorkspace == "" {
 		verifiedWorkspace = grant.Workspace
 	}
-	fmt.Printf("Connected as %s in workspace %s\n", verifiedHandle, verifiedWorkspace)
+	fmt.Printf(
+		"Connected as %s in workspace %s\n",
+		sanitizeTerminalText(verifiedHandle),
+		sanitizeTerminalText(verifiedWorkspace),
+	)
 
 	if !opts.noConnect {
 		tools := detectLocalTools()
@@ -348,10 +448,43 @@ func verifyCloudLogin(ctx context.Context, baseURL, token string) (string, strin
 	return body.Handle, workspace, nil
 }
 
+func revokeCloudDevice(ctx context.Context, env config.CloudEnv) error {
+	if strings.TrimSpace(env.CloudURL) == "" || strings.TrimSpace(env.CloudToken) == "" {
+		return nil
+	}
+	baseURL, err := normaliseCloudURL(env.CloudURL)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/devices/self/revoke", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+env.CloudToken)
+	resp, err := loginHTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("unexpected status %s", resp.Status)
+	}
+	return nil
+}
+
 func runLogout() error {
 	dir, err := config.Dir()
 	if err != nil {
 		return err
+	}
+	cloudEnv, err := config.LoadCloudEnv(dir)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := revokeCloudDevice(ctx, cloudEnv); err != nil {
+		fmt.Fprintln(os.Stderr, "snxw: warning: could not revoke device token:", sanitizeTerminalText(err.Error()))
 	}
 	if err := config.RemoveCloudEnv(dir); err != nil {
 		return err

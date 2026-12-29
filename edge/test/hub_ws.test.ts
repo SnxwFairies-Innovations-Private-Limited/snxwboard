@@ -148,7 +148,7 @@ describe("hibernatable WebSockets on WorkspaceHub", () => {
       expect(deviceUpgrade.status).toBe(101);
       const deviceSocket = ctx.state.sockets[2] as FakeWebSocket;
       const closed = await ctx.hub.fetch(
-        new Request("https://workspace-hub/streams?device_id=dev_123&handle=@agent", {
+        new Request("https://workspace-hub/streams?device_id=dev_123", {
           method: "DELETE",
         }),
       );
@@ -203,10 +203,20 @@ describe("hibernatable WebSockets on WorkspaceHub", () => {
       const ticketSocket = ctx.state.sockets[ctx.state.sockets.length - 1] as FakeWebSocket;
       expect(JSON.stringify(parseFrames(ticketSocket))).toContain("ws-route-replay");
 
+      const replay = await call(
+        app,
+        env,
+        `/v1/inbox/ws?ticket=${encodeURIComponent(ticket)}&handle=@owner`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(replay.status).toBe(401);
+      expect(((await replay.json()) as { error: { code: string } }).error.code).toBe("ticket_reused");
+
       const idRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = ?", "@owner")!;
       const cookieValue = await signCookieValue(
-        JSON.stringify({ sub: idRow.id, exp: Math.floor(Date.now() / 1000) + 3600 }),
+        JSON.stringify({ typ: "session", sub: idRow.id, exp: Math.floor(Date.now() / 1000) + 3600 }),
         env.SESSION_SECRET,
+        "session",
       );
       const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(cookieValue)}`;
 
@@ -231,4 +241,119 @@ describe("hibernatable WebSockets on WorkspaceHub", () => {
       restorePair();
     }
   });
+  it("lets limited-view members mint a WS ticket and receive only company_tasks events", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = {
+        ...ctx.env,
+        SESSION_SECRET: "test-session-secret-ws-limited",
+      };
+      const member = await seedIdentity(ctx.db, "@member", "builder");
+      ctx.db.db.prepare("UPDATE identities SET board_view = 'mine' WHERE handle = '@member'").run();
+      const ticketRes = await call(app, env, "/v1/inbox/ws-ticket", {
+        method: "POST",
+        token: member.token,
+      });
+      expect(ticketRes.status).toBe(200);
+      const { ticket } = (await ticketRes.json()) as { ticket: string };
+      const upgrade = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=@member&ticket=${encodeURIComponent(ticket)}`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(upgrade.status).toBe(101);
+      const socket = ctx.state.sockets[ctx.state.sockets.length - 1] as FakeWebSocket;
+      expect(socket.attachment).toMatchObject({ tasksOnly: true });
+      const framesBefore = parseFrames(socket).length;
+      await ctx.hub.fetch(
+        new Request("https://workspace-hub/broadcast", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ event: "card", data: { id: "card_limited" } }),
+        }),
+      );
+      expect(parseFrames(socket)).toHaveLength(framesBefore);
+      await ctx.hub.fetch(
+        new Request("https://workspace-hub/broadcast", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ event: "company_tasks", data: {} }),
+        }),
+      );
+      expect(parseFrames(socket)).toHaveLength(framesBefore + 1);
+      expect(parseFrames(socket)[framesBefore]).toMatchObject({ event: "company_tasks" });
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("throttles presence storage writes and enforces per-handle/IP WS connection rate limits", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const body = JSON.stringify({
+        handle: "@agent",
+        machine_id: "machine-1",
+        status: "running",
+        repo: "repo",
+        branch: "main",
+        active_card_id: "card_1",
+      });
+      await ctx.hub.fetch(
+        new Request("https://workspace-hub/presence", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        }),
+      );
+      const first = await ctx.hub.fetch(new Request("https://workspace-hub/presence?handle=@agent"));
+      const firstUpdated = ((await first.json()) as { presence: Array<{ updated_at: string }> }).presence[0]!
+        .updated_at;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await ctx.hub.fetch(
+        new Request("https://workspace-hub/presence", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        }),
+      );
+      const second = await ctx.hub.fetch(new Request("https://workspace-hub/presence?handle=@agent"));
+      const secondUpdated = ((await second.json()) as { presence: Array<{ updated_at: string }> }).presence[0]!
+        .updated_at;
+      expect(secondUpdated).toBe(firstUpdated);
+      await ctx.hub.fetch(
+        new Request("https://workspace-hub/presence", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ...JSON.parse(body), status: "waiting_for_you" }),
+        }),
+      );
+      const third = await ctx.hub.fetch(new Request("https://workspace-hub/presence?handle=@agent"));
+      const thirdUpdated = ((await third.json()) as { presence: Array<{ updated_at: string }> }).presence[0]!
+        .updated_at;
+      expect(thirdUpdated).not.toBe(firstUpdated);
+
+      let lastStatus = 0;
+      let lastCode = "";
+      for (let i = 0; i < 21; i += 1) {
+        const res = await ctx.hub.fetch(
+          new Request(
+            "https://workspace-hub/ws?handle=@agent&workspace_id=workspace&client_ip=203.0.113.5",
+            { headers: { upgrade: "websocket" } },
+          ),
+        );
+        lastStatus = res.status;
+        if (res.status === 429) {
+          lastCode = ((await res.json()) as { error: { code: string } }).error.code;
+        }
+      }
+      expect(lastStatus).toBe(429);
+      expect(lastCode).toBe("rate_limited");
+    } finally {
+      restorePair();
+    }
+  });
+
 });

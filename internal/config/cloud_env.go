@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -103,6 +104,22 @@ func SaveCloudEnv(dir string, env CloudEnv) error {
 
 func LoadCloudEnv(dir string) (CloudEnv, error) {
 	path := CloudEnvPath(dir)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return CloudEnv{}, nil
+		}
+		return CloudEnv{}, fmt.Errorf("stat cloud.env: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return CloudEnv{}, fmt.Errorf("refusing to read symlink %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return CloudEnv{}, fmt.Errorf("cloud.env is not a regular file")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		return CloudEnv{}, fmt.Errorf("cloud.env mode is %o, expected 600", info.Mode().Perm())
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

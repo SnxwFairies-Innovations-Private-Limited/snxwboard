@@ -201,7 +201,7 @@ export async function dispatchCardSandbox(
     throw new SandboxError(403, "forbidden", "Only owner or admin may dispatch a sandbox run");
   }
   const sandboxFlag = env.SANDBOX_ENABLED?.trim().toLowerCase();
-  if (sandboxFlag === "false") {
+  if (sandboxFlag !== "true") {
     throw new SandboxError(
       501,
       "sandbox_disabled",
@@ -209,12 +209,16 @@ export async function dispatchCardSandbox(
     );
   }
   const workspaceId = identity.workspace_id || "workspace";
-  if (workspaceId !== "workspace" || env.HOSTED_MULTI_TENANT?.trim().toLowerCase() === "true") {
+  if (workspaceId !== "workspace") {
     const ws = await env.DB.prepare("SELECT sandbox_enabled FROM workspaces WHERE id = ?")
       .bind(workspaceId)
       .first<{ sandbox_enabled: number }>();
-    if (ws?.sandbox_enabled !== 1 && !(sandboxFlag === "true" && workspaceId === "workspace")) {
-      throw new SandboxError(501, "sandbox_not_enabled", "Cloud sandbox containers are not enabled for this workspace");
+    if (ws?.sandbox_enabled !== 1) {
+      throw new SandboxError(
+        501,
+        "sandbox_not_enabled",
+        "Cloud sandbox containers are not enabled for this workspace",
+      );
     }
   }
   const dispatchUrl = env.SANDBOX_DISPATCH_URL?.trim().replace(/\/+$/, "") ?? "";

@@ -16,6 +16,7 @@ import {
   authenticateRequest,
   canActFor,
   enforceBoardView,
+  identityForDeviceId,
   identityForId,
   isPrivileged,
   requireAuth,
@@ -136,6 +137,8 @@ import {
   handleDeviceStart,
   handleListDevices,
   handleRevokeDevice,
+  handleSelfRevokeDevice,
+  clientIp,
   recordDeviceHeartbeat,
 } from "./device_auth";
 import { isValidCron, nextRun, runDueSchedules } from "./schedules";
@@ -242,6 +245,36 @@ const PUBLIC_AUTH_PATHS = new Set([
   "/v1/auth/device/poll",
 ]);
 
+const CSRF_SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+async function cookieCsrfMiddleware(c: Context<AppEnv>, next: () => Promise<void>): Promise<Response | void> {
+  const method = c.req.method.toUpperCase();
+  if (CSRF_SAFE_METHODS.has(method)) return next();
+  let identity = c.get("identity") as Identity | undefined;
+  if (!identity && c.req.path === "/v1/auth/logout" && method === "POST") {
+    identity = (await authenticateRequest(c.req.raw, c.env)) ?? undefined;
+  }
+  if (!identity || identity.auth_method !== "cookie") return next();
+  const origin = c.req.header("origin")?.trim();
+  const originAllowed =
+    Boolean(origin) &&
+    (origin === webAppOrigin(c.env) || parseAllowedOrigins(c.env.CORS_ALLOWED_ORIGINS).has(origin ?? ""));
+  if (!originAllowed) {
+    return jsonError(c, 403, "csrf_origin_mismatch", "Request origin is not allowed");
+  }
+  if (c.req.header("x-snxw-csrf") !== "1") {
+    return jsonError(c, 403, "csrf_header_required", "X-Snxw-Csrf: 1 is required");
+  }
+  const hasBody = c.req.raw.body !== null || Number(c.req.header("content-length") ?? "0") > 0;
+  if (hasBody) {
+    const contentType = (c.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+    if (contentType !== "application/json") {
+      return jsonError(c, 415, "unsupported_media_type", "Content-Type: application/json is required");
+    }
+  }
+  return next();
+}
+
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
   if (c.req.method === "POST" && c.req.path === "/v1/webhooks/github") return next();
@@ -254,8 +287,9 @@ app.use("/v1/*", async (c, next) => {
   if (PUBLIC_AUTH_PATHS.has(c.req.path)) return next();
   return requireAuth(c, next);
 });
+app.use("/v1/*", cookieCsrfMiddleware);
 app.use("/v1/*", rateLimit, enforceBoardView);
-app.use("/mcp/*", requireAuth, rateLimit, enforceBoardView);
+app.use("/mcp/*", requireAuth, rateLimit, enforceBoardView, cookieCsrfMiddleware);
 
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
 app.get("/robots.txt", (c) =>
@@ -1426,7 +1460,12 @@ app.patch("/v1/identities/:handle", async (c) => {
 const WS_TICKET_TTL_SECONDS = 30;
 
 function wsSecret(env: Env): string | null {
-  return env.SESSION_SECRET?.trim() || env.OPS_INGEST_SECRET?.trim() || null;
+  return env.SESSION_SECRET?.trim() || null;
+}
+
+function randomHexBytes(bytes: number): string {
+  const buf = crypto.getRandomValues(new Uint8Array(bytes));
+  return [...buf].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 app.post("/v1/inbox/ws-ticket", async (c) => {
@@ -1435,16 +1474,32 @@ app.post("/v1/inbox/ws-ticket", async (c) => {
   if (!secret) {
     return jsonError(c, 503, "ws_not_configured", "WebSocket tickets are not configured");
   }
-  const payload = {
-    typ: "ws",
-    sub: identity.id,
-    wid: identity.workspace_id,
-    handle: identity.handle,
-    did: identity.device_id ?? null,
-    bv: identity.board_view,
-    exp: Math.floor(Date.now() / 1000) + WS_TICKET_TTL_SECONDS,
-  };
-  const ticket = await signCookieValue(JSON.stringify(payload), secret);
+  const exp = Math.floor(Date.now() / 1000) + WS_TICKET_TTL_SECONDS;
+  const jti = randomHexBytes(16);
+  const payload = identity.device_id
+    ? {
+        typ: "ws-ticket",
+        jti,
+        kind: "device",
+        sub: identity.device_id,
+        did: identity.device_id,
+        wid: identity.workspace_id,
+        handle: identity.handle,
+        bv: identity.board_view,
+        exp,
+      }
+    : {
+        typ: "ws-ticket",
+        jti,
+        kind: "identity",
+        sub: identity.id,
+        did: null,
+        wid: identity.workspace_id,
+        handle: identity.handle,
+        bv: identity.board_view,
+        exp,
+      };
+  const ticket = await signCookieValue(JSON.stringify(payload), secret, "ws-ticket");
   return c.json({ ticket, expires_in: WS_TICKET_TTL_SECONDS });
 });
 
@@ -1455,10 +1510,16 @@ function originAllowedForWs(c: Context<AppEnv>): boolean {
   return parseAllowedOrigins(c.env.CORS_ALLOWED_ORIGINS).has(origin);
 }
 
-async function wsTicketIdentity(c: Context<AppEnv>, ticket: string): Promise<Identity | null> {
+interface VerifiedWsTicket {
+  identity: Identity;
+  jti: string;
+  exp: number;
+}
+
+async function wsTicketIdentity(c: Context<AppEnv>, ticket: string): Promise<VerifiedWsTicket | null> {
   const secret = wsSecret(c.env);
   if (!secret) return null;
-  const text = await verifyCookieValue(ticket, secret);
+  const text = await verifyCookieValue(ticket, secret, "ws-ticket");
   if (!text) return null;
   let payload: Record<string, unknown>;
   try {
@@ -1468,27 +1529,29 @@ async function wsTicketIdentity(c: Context<AppEnv>, ticket: string): Promise<Ide
   } catch {
     return null;
   }
-  if (payload.typ !== "ws") return null;
+  if (payload.typ !== "ws-ticket") return null;
+  if (typeof payload.jti !== "string" || payload.jti.length < 16) return null;
   if (typeof payload.exp !== "number" || payload.exp <= Math.floor(Date.now() / 1000)) return null;
-  if (typeof payload.sub !== "string" || typeof payload.wid !== "string" || typeof payload.handle !== "string") {
-    return null;
+  if (typeof payload.wid !== "string" || typeof payload.handle !== "string") return null;
+  const did = typeof payload.did === "string" && payload.did ? payload.did : null;
+  if (payload.kind === "device" || did) {
+    if (payload.kind !== "device" || !did || payload.sub !== did) return null;
+    const identity = await identityForDeviceId(c.env.DB, did);
+    if (!identity) return null;
+    if (identity.workspace_id !== payload.wid || identity.handle !== payload.handle) return null;
+    return { identity, jti: payload.jti, exp: payload.exp };
   }
+  if (payload.kind !== "identity" || typeof payload.sub !== "string") return null;
   const identity = await identityForId(c.env.DB, payload.sub);
   if (!identity) return null;
-  if (identity.workspace_id !== payload.wid) return null;
-  const did = typeof payload.did === "string" && payload.did ? payload.did : null;
-  if (did) {
-    const device = await c.env.DB.prepare(
-      "SELECT 1 AS ok FROM devices WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL",
-    )
-      .bind(did, identity.workspace_id)
-      .first<{ ok: number }>();
-    if (!device) return null;
-  }
+  if (identity.workspace_id !== payload.wid || identity.handle !== payload.handle) return null;
   return {
-    ...identity,
-    device_id: did,
-    board_view: payload.bv === "mine" || payload.bv === "company" ? payload.bv : identity.board_view,
+    identity: {
+      ...identity,
+      board_view: payload.bv === "mine" || payload.bv === "company" ? payload.bv : identity.board_view,
+    },
+    jti: payload.jti,
+    exp: payload.exp,
   };
 }
 
@@ -1501,13 +1564,17 @@ app.get("/v1/inbox/ws", async (c) => {
     return jsonError(c, 400, "upgrade_required", "WebSocket upgrade required");
   }
   const ticket = c.req.query("ticket");
+  const ticketMeta: { jti?: string; exp?: number } = {};
   let identity: Identity | null;
   if (ticket) {
     if (!wsSecret(c.env)) {
       return jsonError(c, 503, "ws_not_configured", "WebSocket tickets are not configured");
     }
-    identity = await wsTicketIdentity(c, ticket);
-    if (!identity) return jsonError(c, 401, "unauthorized", "WebSocket ticket is invalid or expired");
+    const verified = await wsTicketIdentity(c, ticket);
+    if (!verified) return jsonError(c, 401, "unauthorized", "WebSocket ticket is invalid or expired");
+    identity = verified.identity;
+    ticketMeta.jti = verified.jti;
+    ticketMeta.exp = verified.exp;
   } else {
     identity = await authenticateRequest(c.req.raw, c.env);
     if (!identity) return jsonError(c, 401, "unauthorized", "Authentication is required");
@@ -1527,8 +1594,13 @@ app.get("/v1/inbox/ws", async (c) => {
   const url = new URL("https://workspace-hub/ws");
   url.searchParams.set("handle", handle);
   url.searchParams.set("workspace_id", identity.workspace_id);
+  url.searchParams.set("client_ip", clientIp(c.req.raw));
   if (identity.device_id) url.searchParams.set("device_id", identity.device_id);
   if (identity.board_view !== "full") url.searchParams.set("tasks_only", "1");
+  if (ticketMeta.jti && ticketMeta.exp) {
+    url.searchParams.set("jti", ticketMeta.jti);
+    url.searchParams.set("exp", String(ticketMeta.exp));
+  }
   const queryCursor = c.req.query("lastEventId");
   if (queryCursor) url.searchParams.set("lastEventId", queryCursor);
   const headerCursor = c.req.header("last-event-id");
@@ -1542,6 +1614,7 @@ app.get("/v1/inbox/ws", async (c) => {
 });
 
 app.get("/v1/devices", handleListDevices);
+app.post("/v1/devices/self/revoke", handleSelfRevokeDevice);
 app.delete("/v1/devices/:id", handleRevokeDevice);
 app.post("/v1/devices/:id/revoke", handleRevokeDevice);
 app.post("/v1/auth/device/start", handleDeviceStart);
@@ -1598,6 +1671,13 @@ async function scheduled(event: ScheduledController, env: Env, _ctx: ExecutionCo
   if (now.getUTCMinutes() < 5) {
     await env.DB.prepare("DELETE FROM device_auth_requests WHERE expires_at <= ?")
       .bind(now.toISOString())
+      .run();
+    const retentionCutoff = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+    await env.DB.prepare(
+      `DELETE FROM ops_events
+        WHERE seq IN (SELECT seq FROM ops_events WHERE received_at < ? LIMIT 1000)`,
+    )
+      .bind(retentionCutoff)
       .run();
   }
 }

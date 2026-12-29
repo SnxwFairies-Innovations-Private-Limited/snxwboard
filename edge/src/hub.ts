@@ -10,7 +10,11 @@ const REPLAY_LIMIT = 500;
 const MAX_CLIENTS_PER_HANDLE = 8;
 const MAX_BACKLOG = 512;
 const WRITE_TIMEOUT_MS = 1_000;
-const PRESENCE_STALE_MS = 90_000;
+const PRESENCE_STALE_MS = 120_000;
+const PRESENCE_WRITE_INTERVAL_MS = 60_000;
+const WS_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const WS_RATE_WINDOW_MS = 60_000;
+const MAX_WS_CONNECTIONS_PER_WINDOW = 20;
 
 interface QueuedFrame {
   bytes: Uint8Array<ArrayBuffer>;
@@ -35,6 +39,7 @@ interface SocketAttachment {
   tasksOnly: boolean;
   deviceId: string | null;
   workspaceId: string;
+  connectedAt: number;
 }
 
 interface ExtendedState {
@@ -73,6 +78,9 @@ export class WorkspaceHub {
   private clients = new Map<string, Client>();
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private readonly stateExt: DurableObjectState & ExtendedState;
+  private readonly presenceWrites = new Map<string, { at: number; signature: string }>();
+  private readonly consumedTickets = new Map<string, number>();
+  private readonly wsConnectionHits = new Map<string, number[]>();
 
   constructor(
     private readonly state: DurableObjectState,
@@ -158,6 +166,7 @@ export class WorkspaceHub {
         tasksOnly: record.tasksOnly === true,
         deviceId: typeof record.deviceId === "string" ? record.deviceId : null,
         workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : "workspace",
+        connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : 0,
       };
     } catch {
       return null;
@@ -183,6 +192,48 @@ export class WorkspaceHub {
     const tasksOnly = url.searchParams.get("tasks_only") === "1";
     const deviceId = optionalString(url.searchParams.get("device_id"), 120);
     const workspaceId = this.workspaceFor(url);
+    const nowMs = Date.now();
+    const clientAddress = url.searchParams.get("client_ip")?.trim() || "unknown";
+    const rateKeys = [`handle:${handle}`, `ip:${clientAddress}`];
+    for (const key of rateKeys) {
+      const recent = (this.wsConnectionHits.get(key) ?? []).filter((at) => at > nowMs - WS_RATE_WINDOW_MS);
+      if (recent.length >= MAX_WS_CONNECTIONS_PER_WINDOW) {
+        const retryAfter = Math.max(1, Math.ceil((recent[0]! + WS_RATE_WINDOW_MS - nowMs) / 1000));
+        return new Response(
+          JSON.stringify({ error: { code: "rate_limited", message: "Too many WebSocket connection attempts" } }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+              "retry-after": String(retryAfter),
+            },
+          },
+        );
+      }
+    }
+    for (const key of rateKeys) {
+      const recent = (this.wsConnectionHits.get(key) ?? []).filter((at) => at > nowMs - WS_RATE_WINDOW_MS);
+      recent.push(nowMs);
+      this.wsConnectionHits.set(key, recent);
+    }
+
+    const jti = url.searchParams.get("jti");
+    const expRaw = url.searchParams.get("exp");
+    if (jti || expRaw) {
+      for (const [key, expiresAt] of this.consumedTickets) {
+        if (expiresAt <= nowMs) this.consumedTickets.delete(key);
+      }
+      const expSeconds = expRaw ? Number(expRaw) : NaN;
+      if (!jti || !Number.isInteger(expSeconds) || expSeconds * 1000 <= nowMs) {
+        return json({ error: { code: "ticket_expired", message: "WebSocket ticket is invalid or expired" } }, 401);
+      }
+      if (this.consumedTickets.has(jti)) {
+        return json({ error: { code: "ticket_reused", message: "WebSocket ticket has already been used" } }, 401);
+      }
+      this.consumedTickets.set(jti, expSeconds * 1000);
+    }
+
     if (typeof WebSocketPair === "undefined") {
       return json({ error: { code: "websocket_unavailable", message: "WebSocket runtime unavailable" } }, 503);
     }
@@ -204,7 +255,13 @@ export class WorkspaceHub {
     this.stateExt.acceptWebSocket(server, tags);
     (
       server as unknown as { serializeAttachment?: (value: unknown) => void }
-    ).serializeAttachment?.({ handle, tasksOnly, deviceId, workspaceId } satisfies SocketAttachment);
+    ).serializeAttachment?.({
+      handle,
+      tasksOnly,
+      deviceId,
+      workspaceId,
+      connectedAt: nowMs,
+    } satisfies SocketAttachment);
 
     let cursor = lastEventId ?? 0;
     if (!tasksOnly) {
@@ -255,6 +312,14 @@ export class WorkspaceHub {
   }
 
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    const attachment = this.socketAttachment(ws);
+    if (attachment && attachment.connectedAt > 0 && Date.now() - attachment.connectedAt > WS_MAX_LIFETIME_MS) {
+      try {
+        ws.close(4002, "session expired");
+      } catch {
+      }
+      return;
+    }
     const text = typeof message === "string" ? message : new TextDecoder().decode(message);
     if (text === "ping") {
       try {
@@ -471,9 +536,17 @@ export class WorkspaceHub {
       data,
     });
     let delivered = 0;
+    const nowMs = Date.now();
     for (const ws of this.stateExt.getWebSockets?.() ?? []) {
       const attachment = this.socketAttachment(ws);
       if (!attachment) continue;
+      if (attachment.connectedAt > 0 && nowMs - attachment.connectedAt > WS_MAX_LIFETIME_MS) {
+        try {
+          ws.close(4002, "session expired");
+        } catch {
+        }
+        continue;
+      }
       if (attachment.tasksOnly && event !== "company_tasks") continue;
       if (event === "message") {
         const to = (data as { to_handle?: unknown } | null)?.to_handle;
@@ -569,7 +642,20 @@ export class WorkspaceHub {
       ...(connectedAgents ? { connected_agents: connectedAgents } : {}),
     };
 
-    await this.state.storage.put(`presence:${handle}`, record);
+    const signature = JSON.stringify([
+      record.machine_id,
+      record.status,
+      record.repo,
+      record.branch,
+      record.active_card_id,
+      record.connected_agents ?? null,
+    ]);
+    const previous = this.presenceWrites.get(handle);
+    const nowMs = Date.now();
+    if (!previous || previous.signature !== signature || nowMs - previous.at >= PRESENCE_WRITE_INTERVAL_MS) {
+      await this.state.storage.put(`presence:${handle}`, record);
+      this.presenceWrites.set(handle, { at: nowMs, signature });
+    }
     this.broadcastLocal("presence", record);
     return json({ presence: record });
   }

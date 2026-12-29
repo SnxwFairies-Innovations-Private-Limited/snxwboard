@@ -191,8 +191,9 @@ export async function seedIdentity(
   const now = new Date().toISOString();
   db.db
     .prepare(
-      `INSERT INTO identities (id, handle, email, display_name, role, token_hash, machine_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO identities
+         (id, handle, email, display_name, role, token_hash, machine_id, email_verified_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       `idn_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -202,6 +203,7 @@ export async function seedIdentity(
       role,
       hash,
       null,
+      email ? now : null,
       now,
       now,
     );

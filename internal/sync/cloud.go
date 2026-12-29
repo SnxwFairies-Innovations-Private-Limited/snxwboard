@@ -33,7 +33,7 @@ const (
 	maxOpsBatchEvents = 500
 	maxOpsBodyBytes   = 1024 * 1024
 
-	defaultHeartbeatInterval = 15 * time.Second
+	defaultHeartbeatInterval = 45 * time.Second
 	defaultFlushInterval     = 2 * time.Second
 	defaultMaxBatchSize      = 50
 	defaultQueueSize         = 512
@@ -72,33 +72,25 @@ func ConfigFromEnv() Config {
 }
 
 func LoadConfig(dir string) Config {
-	var cfg Config
-	if dir != "" {
-		if env, err := config.LoadCloudEnv(dir); err == nil {
-			cfg.CloudURL = strings.TrimSpace(env.CloudURL)
-			cfg.Token = strings.TrimSpace(env.CloudToken)
-			cfg.OpsSecret = strings.TrimSpace(env.OpsSecret)
-			cfg.Handle = strings.TrimSpace(env.Handle)
-			cfg.MachineID = strings.TrimSpace(env.MachineID)
-		}
-	}
 	fromEnv := ConfigFromEnv()
-	if fromEnv.CloudURL != "" {
-		cfg.CloudURL = fromEnv.CloudURL
+	if fromEnv.CloudURL != "" || fromEnv.Token != "" || fromEnv.OpsSecret != "" ||
+		fromEnv.Handle != "" || fromEnv.MachineID != "" {
+		return fromEnv
 	}
-	if fromEnv.Token != "" {
-		cfg.Token = fromEnv.Token
+	if dir == "" {
+		return Config{}
 	}
-	if fromEnv.OpsSecret != "" {
-		cfg.OpsSecret = fromEnv.OpsSecret
+	env, err := config.LoadCloudEnv(dir)
+	if err != nil {
+		return Config{}
 	}
-	if fromEnv.Handle != "" {
-		cfg.Handle = fromEnv.Handle
+	return Config{
+		CloudURL:  strings.TrimSpace(env.CloudURL),
+		Token:     strings.TrimSpace(env.CloudToken),
+		OpsSecret: strings.TrimSpace(env.OpsSecret),
+		Handle:    strings.TrimSpace(env.Handle),
+		MachineID: strings.TrimSpace(env.MachineID),
 	}
-	if fromEnv.MachineID != "" {
-		cfg.MachineID = fromEnv.MachineID
-	}
-	return cfg
 }
 
 func (c Config) Enabled() bool {
@@ -671,8 +663,8 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
-	if strings.TrimSpace(b.cfg.Token) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(b.cfg.Token))
+	if token := strings.TrimSpace(b.cfg.Token); strings.HasPrefix(token, "snxd_") {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	req.Header.Set(HeaderOpsTimestamp, ts)
 	req.Header.Set(HeaderOpsSignature, "sha256="+sig)
@@ -766,13 +758,31 @@ func (b *Bridge) postBearerJSONStatus(ctx context.Context, path string, v any, a
 
 func (b *Bridge) inboundLoop(ctx context.Context) {
 	backoff := b.cfg.ReconnectInitial
+	wsUnsupported := false
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		resetBackoff, err := b.drainInboxOnce(ctx)
-		if ctx.Err() != nil {
-			return
+		var (
+			resetBackoff bool
+			err          error
+		)
+		if !wsUnsupported {
+			var fallback bool
+			resetBackoff, fallback, err = b.drainInboxWSOnce(ctx)
+			if fallback {
+				wsUnsupported = true
+				resetBackoff = false
+				err = nil
+			} else if ctx.Err() != nil {
+				return
+			}
+		}
+		if wsUnsupported {
+			resetBackoff, err = b.drainInboxOnce(ctx)
+			if ctx.Err() != nil {
+				return
+			}
 		}
 		if resetBackoff {
 			backoff = b.cfg.ReconnectInitial

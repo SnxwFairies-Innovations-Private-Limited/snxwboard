@@ -733,7 +733,11 @@ async function importBackup(env: Env, identity: Identity, body: Record<string, u
     }),
   ]);
   await notify(env, workspaceId);
-  return { restored_tasks: Number(results[2].meta?.changes ?? 0) };
+  const restoredTasks = Number(results[2].meta?.changes ?? 0);
+  return {
+    restored_tasks: restoredTasks,
+    skipped: Math.max(0, tasks.length - restoredTasks),
+  };
 }
 
 export async function respond(c: Context<AppEnv>, run: () => Promise<object>): Promise<Response> {

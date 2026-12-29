@@ -20,7 +20,7 @@ async function cookieSession(
   const seeded = await seedIdentity(db, handle, role, undefined, `${handle.slice(1)}@example.com`);
   const row = db.one<{ id: string }>("SELECT id FROM identities WHERE handle = ?", handle)!;
   const exp = Math.floor(Date.now() / 1000) + 3600;
-  const value = await signCookieValue(JSON.stringify({ sub: row.id, exp }), sessionSecret);
+  const value = await signCookieValue(JSON.stringify({ typ: "session", sub: row.id, exp }), sessionSecret, "session");
   return {
     token: seeded.token,
     id: row.id,
@@ -438,9 +438,9 @@ describe("RFC 8628 device authorization", () => {
       },
       env,
     );
-    expect(wrongContentType.status).toBe(403);
+    expect(wrongContentType.status).toBe(415);
     expect(((await wrongContentType.json()) as { error: { code: string } }).error.code).toBe(
-      "csrf_header_required",
+      "unsupported_media_type",
     );
 
     const missingDenyCsrf = await call(app, env, "/v1/auth/device/deny", {
@@ -487,7 +487,7 @@ describe("RFC 8628 device authorization", () => {
       headers: csrfHeaders(owner.cookie),
     });
     expect(revoked.status).toBe(200);
-    expect(await revoked.json()).toEqual({ revoked: true, id: deviceId });
+    expect(await revoked.json()).toMatchObject({ revoked: true, id: deviceId, streams_closed: 0 });
   });
 
   it("revokes one device immediately without affecting others, supports ops events, presence, and same-machine replacement", async () => {

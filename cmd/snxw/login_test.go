@@ -82,12 +82,14 @@ func TestLoginFlowSavesConfigVerifiesAndRespectsSlowDown(t *testing.T) {
 	}
 
 	var (
-		mu          sync.Mutex
-		pollCount   int
-		startBody   map[string]string
-		pollBodies  []map[string]string
-		meAuth      string
-		startCalled int
+		mu           sync.Mutex
+		pollCount    int
+		startBody    map[string]string
+		pollBodies   []map[string]string
+		meAuth       string
+		startCalled  int
+		revokeCalled int
+		revokeAuth   string
 	)
 	const (
 		deviceCode = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -139,6 +141,10 @@ func TestLoginFlowSavesConfigVerifiesAndRespectsSlowDown(t *testing.T) {
 					"workspace_id": "ws_test_1",
 				})
 			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices/self/revoke":
+			revokeCalled++
+			revokeAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/me":
 			meAuth = r.Header.Get("Authorization")
 			if meAuth != "Bearer "+cloudToken {
@@ -183,7 +189,6 @@ func TestLoginFlowSavesConfigVerifiesAndRespectsSlowDown(t *testing.T) {
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
 	if startCalled != 1 {
 		t.Fatalf("start called %d times", startCalled)
 	}
@@ -232,10 +237,17 @@ func TestLoginFlowSavesConfigVerifiesAndRespectsSlowDown(t *testing.T) {
 	if machineID != startBody["machine_id"] {
 		t.Fatalf("machine_id = %q, start sent %q", machineID, startBody["machine_id"])
 	}
+	mu.Unlock()
 
 	if err := runLogout(); err != nil {
 		t.Fatalf("runLogout: %v", err)
 	}
+	mu.Lock()
+	if revokeCalled != 1 || revokeAuth != "Bearer "+cloudToken {
+		mu.Unlock()
+		t.Fatalf("self revoke calls=%d auth=%q", revokeCalled, revokeAuth)
+	}
+	mu.Unlock()
 	afterLogout, err := config.LoadCloudEnv(dir)
 	if err != nil || afterLogout != (config.CloudEnv{}) {
 		t.Fatalf("after logout = %+v err=%v", afterLogout, err)
@@ -290,5 +302,194 @@ func TestLoginStopsOnDenialAndExpiry(t *testing.T) {
 				t.Fatalf("error = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestNormaliseCloudURLRequiresHTTPSExceptLoopback(t *testing.T) {
+	valid := []string{
+		"https://api.snxwboard.app",
+		"http://localhost:8787",
+		"http://127.0.0.1:8787",
+		"http://[::1]:8787",
+	}
+	for _, raw := range valid {
+		if _, err := normaliseCloudURL(raw); err != nil {
+			t.Fatalf("normaliseCloudURL(%q) = %v, want nil", raw, err)
+		}
+	}
+	invalid := []string{
+		"http://api.snxwboard.app",
+		"http://192.168.1.5:8787",
+		"ftp://api.snxwboard.app",
+		"https://user:pass@api.snxwboard.app",
+		"https://",
+	}
+	for _, raw := range invalid {
+		if _, err := normaliseCloudURL(raw); err == nil {
+			t.Fatalf("normaliseCloudURL(%q) succeeded, want error", raw)
+		}
+	}
+	if err := validateApprovalURL("http://evil.example.com/device"); err == nil {
+		t.Fatal("expected non-loopback http approval URL to be rejected")
+	}
+	if err := validateApprovalURL("http://127.0.0.1:3000/device"); err != nil {
+		t.Fatalf("loopback approval URL rejected: %v", err)
+	}
+}
+
+func TestSanitizeTerminalText(t *testing.T) {
+	got := sanitizeTerminalText("ok\x1b[31mred\x7f\x00done")
+	if strings.ContainsAny(got, "\x1b\x7f\x00") {
+		t.Fatalf("control characters survived: %q", got)
+	}
+	if !strings.Contains(got, "ok") || !strings.Contains(got, "done") {
+		t.Fatalf("unexpected sanitised value %q", got)
+	}
+}
+
+func TestLoginRejectsUnsafeVerificationURLAndGrantOrigin(t *testing.T) {
+	cases := []struct {
+		name       string
+		startURL   string
+		grantURL   string
+		wantErrSub string
+	}{
+		{
+			name:       "unsafe verification URI",
+			startURL:   "http://evil.example.com/device",
+			grantURL:   "",
+			wantErrSub: "unsafe verification URL",
+		},
+		{
+			name:       "foreign grant cloud URL",
+			startURL:   "https://board.example.com/device",
+			grantURL:   "https://evil.example.com",
+			wantErrSub: "different origin",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SNXW_HOME", t.TempDir())
+			t.Setenv("SSH_CONNECTION", "1 2 3 4")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/auth/device/start":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"device_code":               "device-code",
+						"user_code":                 "SNXW-2345-6789",
+						"verification_uri":          tc.startURL,
+						"verification_uri_complete": tc.startURL,
+						"expires_in":                600,
+						"interval":                  1,
+					})
+				case "/v1/auth/device/poll":
+					cloudURL := "http://" + r.Host
+					if tc.grantURL != "" {
+						cloudURL = tc.grantURL
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"cloud_url":    cloudURL,
+						"cloud_token":  "snxd_grant",
+						"ops_secret":   "ops",
+						"handle":       "@laptop",
+						"machine_id":   "m1",
+						"device_id":    "dev_1",
+						"workspace_id": "ws_1",
+					})
+				case "/v1/auth/me":
+					_ = json.NewEncoder(w).Encode(map[string]any{"handle": "@laptop", "workspace_id": "ws_1"})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			originalWait := loginPollWait
+			loginPollWait = func(ctx context.Context, d time.Duration) error { return nil }
+			defer func() { loginPollWait = originalWait }()
+			opened := 0
+			originalOpen := browserOpener
+			browserOpener = func(goos, rawURL string) error {
+				opened++
+				return nil
+			}
+			defer func() { browserOpener = originalOpen }()
+			err := loginWithContext(context.Background(), loginOptions{
+				url:       server.URL,
+				name:      "test",
+				noBrowser: false,
+				noConnect: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if opened != 0 {
+				t.Fatalf("browser opener should not run for unsafe URL; opened=%d", opened)
+			}
+		})
+	}
+}
+
+func TestLoginRetriesTransientPollFailures(t *testing.T) {
+	t.Setenv("SNXW_HOME", t.TempDir())
+	t.Setenv("SSH_CONNECTION", "1 2 3 4")
+	var (
+		mu        sync.Mutex
+		pollCount int
+		failures  = 3
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/auth/device/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":               "device-code",
+				"user_code":                 "SNXW-2345-6789",
+				"verification_uri":          "https://board.example.com/device",
+				"verification_uri_complete": "https://board.example.com/device?code=SNXW-2345-6789",
+				"expires_in":                600,
+				"interval":                  1,
+			})
+		case "/v1/auth/device/poll":
+			mu.Lock()
+			pollCount++
+			current := pollCount
+			mu.Unlock()
+			if current <= failures {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("transient"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloud_url":    "http://" + r.Host,
+				"cloud_token":  "snxd_transient",
+				"ops_secret":   "ops",
+				"handle":       "@laptop",
+				"machine_id":   "m1",
+				"device_id":    "dev_1",
+				"workspace_id": "ws_1",
+			})
+		case "/v1/auth/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"handle": "@laptop", "workspace_id": "ws_1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	originalWait := loginPollWait
+	loginPollWait = func(ctx context.Context, d time.Duration) error { return nil }
+	defer func() { loginPollWait = originalWait }()
+	if err := loginWithContext(context.Background(), loginOptions{
+		url:       server.URL,
+		name:      "test",
+		noBrowser: true,
+		noConnect: true,
+	}); err != nil {
+		t.Fatalf("loginWithContext transient retry: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pollCount != failures+1 {
+		t.Fatalf("pollCount = %d, want %d", pollCount, failures+1)
 	}
 }

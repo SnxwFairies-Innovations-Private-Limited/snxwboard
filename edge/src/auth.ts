@@ -90,7 +90,6 @@ async function identityForToken(db: D1Database, token: string): Promise<Identity
 }
 
 interface DeviceIdentityRow {
-  token_hash: string;
   workspace_id: string;
   handle: string;
   machine_id: string;
@@ -103,22 +102,10 @@ interface DeviceIdentityRow {
   person: string | null;
 }
 
-async function identityForDeviceToken(db: D1Database, token: string): Promise<Identity | null> {
-  const hash = await sha256Hex(token);
-  const row = await db
-    .prepare(
-      `SELECT d.token_hash, d.workspace_id, d.handle, d.machine_id, d.id AS device_id, d.device_name,
-              i.id, i.email, i.role, i.board_view, i.person
-         FROM devices d
-         JOIN identities i ON i.id = d.owner_identity_id
-        WHERE d.token_hash = ? AND d.revoked_at IS NULL`,
-    )
-    .bind(hash)
-    .first<DeviceIdentityRow>();
+function toDeviceIdentity(row: DeviceIdentityRow | null): Identity | null {
   if (!row) return null;
-  const storedHash = typeof row.token_hash === "string" ? row.token_hash : "";
-  if (storedHash.length !== 64 || !constantTimeEqual(storedHash, hash)) return null;
   if (!ROLES.includes(row.role as Role)) return null;
+  if (row.role === "observer" || row.board_view !== "full") return null;
   return {
     id: row.id,
     handle: row.handle,
@@ -132,6 +119,37 @@ async function identityForDeviceToken(db: D1Database, token: string): Promise<Id
     device_name: row.device_name,
     auth_method: "device",
   };
+}
+
+const DEVICE_IDENTITY_SELECT = `SELECT d.workspace_id, d.handle, d.machine_id, d.id AS device_id, d.device_name,
+       i.id, i.email, i.role, i.board_view, i.person
+  FROM devices d
+  JOIN identities i ON i.id = d.owner_identity_id`;
+
+export async function identityForDeviceId(db: D1Database, deviceId: string): Promise<Identity | null> {
+  const row = await db
+    .prepare(`${DEVICE_IDENTITY_SELECT} WHERE d.id = ? AND d.revoked_at IS NULL`)
+    .bind(deviceId)
+    .first<DeviceIdentityRow>();
+  return toDeviceIdentity(row);
+}
+
+async function identityForDeviceToken(db: D1Database, token: string): Promise<Identity | null> {
+  const hash = await sha256Hex(token);
+  const row = await db
+    .prepare(
+      `SELECT d.workspace_id, d.handle, d.machine_id, d.id AS device_id, d.device_name, d.token_hash,
+              i.id, i.email, i.role, i.board_view, i.person
+         FROM devices d
+         JOIN identities i ON i.id = d.owner_identity_id
+        WHERE d.token_hash = ? AND d.revoked_at IS NULL`,
+    )
+    .bind(hash)
+    .first<DeviceIdentityRow & { token_hash?: string }>();
+  if (!row) return null;
+  const storedHash = typeof row.token_hash === "string" ? row.token_hash : "";
+  if (storedHash.length !== 64 || !constantTimeEqual(storedHash, hash)) return null;
+  return toDeviceIdentity(row);
 }
 
 async function identityForSession(db: D1Database, token: string): Promise<Identity | null> {
@@ -155,8 +173,20 @@ export async function identityForId(db: D1Database, id: string): Promise<Identit
 
 export async function identityForEmail(db: D1Database, email: string): Promise<Identity | null> {
   const row = await db
-    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.email = ?`)
+    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.email = ? AND i.email_verified_at IS NOT NULL`)
     .bind(email.toLowerCase())
+    .first<IdentityRow>();
+  return toIdentity(row);
+}
+
+export async function identityForWorkspaceEmail(
+  db: D1Database,
+  email: string,
+  workspaceId: string,
+): Promise<Identity | null> {
+  const row = await db
+    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.email = ? AND i.workspace_id = ?`)
+    .bind(email.toLowerCase(), workspaceId)
     .first<IdentityRow>();
   return toIdentity(row);
 }
@@ -168,6 +198,8 @@ async function identityForStagingVisitor(env: Env): Promise<Identity | null> {
   return toIdentity(row, "access");
 }
 
+export type SigningPurpose = "session" | "ws-ticket" | "oauth-state" | "device-grant" | "device-ops";
+
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -178,10 +210,28 @@ function base64UrlEncodeText(value: string): string {
   return base64UrlEncodeBytes(encoder.encode(value));
 }
 
-async function hmacSha256(input: string, secret: string): Promise<string> {
+export async function derivePurposeKey(secret: string, purpose: SigningPurpose): Promise<Uint8Array<ArrayBuffer>> {
   const key = await crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const derived = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(`snxw:purpose:${purpose}:${secret}`),
+  );
+  const out = new Uint8Array(new ArrayBuffer(derived.byteLength));
+  out.set(new Uint8Array(derived));
+  return out;
+}
+
+async function hmacSha256WithKey(input: string, keyBytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -190,19 +240,29 @@ async function hmacSha256(input: string, secret: string): Promise<string> {
   return base64UrlEncodeBytes(new Uint8Array(signature));
 }
 
-export async function signCookieValue(payload: string, secret: string): Promise<string> {
+export async function signCookieValue(
+  payload: string,
+  secret: string,
+  purpose: SigningPurpose,
+): Promise<string> {
   const encoded = base64UrlEncodeText(payload);
-  const signature = await hmacSha256(encoded, secret);
+  const keyBytes = await derivePurposeKey(secret, purpose);
+  const signature = await hmacSha256WithKey(encoded, keyBytes);
   return `${encoded}.${signature}`;
 }
 
-export async function verifyCookieValue(value: string, secret: string): Promise<string | null> {
+export async function verifyCookieValue(
+  value: string,
+  secret: string,
+  purpose: SigningPurpose,
+): Promise<string | null> {
   const dot = value.lastIndexOf(".");
   if (dot <= 0 || dot >= value.length - 1) return null;
   const encoded = value.slice(0, dot);
   const signature = value.slice(dot + 1);
   if (!BASE64URL_RE.test(encoded) || !BASE64URL_RE.test(signature)) return null;
-  const expected = await hmacSha256(encoded, secret);
+  const keyBytes = await derivePurposeKey(secret, purpose);
+  const expected = await hmacSha256WithKey(encoded, keyBytes);
   if (!constantTimeEqual(signature, expected)) return null;
   try {
     return new TextDecoder().decode(base64UrlToBytes(encoded));
@@ -253,14 +313,15 @@ export function clearSessionCookieHeader(sameSite: "Lax" | "None" = "None"): str
 }
 
 async function identityForCookie(db: D1Database, token: string, secret: string): Promise<Identity | null> {
-  const payloadText = await verifyCookieValue(token, secret);
+  const payloadText = await verifyCookieValue(token, secret, "session");
   if (!payloadText) return null;
-  let payload: { sub?: unknown; exp?: unknown };
+  let payload: { typ?: unknown; sub?: unknown; exp?: unknown };
   try {
-    payload = JSON.parse(payloadText) as { sub?: unknown; exp?: unknown };
+    payload = JSON.parse(payloadText) as { typ?: unknown; sub?: unknown; exp?: unknown };
   } catch {
     return null;
   }
+  if (payload.typ !== "session") return null;
   if (typeof payload.sub !== "string" || !payload.sub) return null;
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) {
     return null;
@@ -314,7 +375,7 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
 };
 
-const LIMITED_VIEW_PATHS = /^\/v1\/(me|auth|tasks|companies|people|inbox\/stream)(\/|$)/;
+const LIMITED_VIEW_PATHS = /^\/v1\/(me|auth|tasks|companies|people|inbox\/(stream|ws|ws-ticket))(\/|$)/;
 
 export const enforceBoardView: MiddlewareHandler<AppEnv> = async (c, next) => {
   const identity = c.get("identity") as Identity | undefined;

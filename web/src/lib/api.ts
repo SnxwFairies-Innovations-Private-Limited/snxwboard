@@ -1246,7 +1246,8 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
     let closed = false;
     let authRejected = false;
     let retries = 0;
-    let useWebSocket = this.usesDefaultFetch && typeof WebSocket !== 'undefined';
+    let wsFailures = 0;
+    let nextWsAttemptAt = 0;
     let activeSocket: WebSocket | null = null;
 
     const wait = (ms: number): Promise<void> =>
@@ -1278,7 +1279,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
         try {
           ticket = await this.createWsTicket();
         } catch (err) {
-          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          if (err instanceof ApiError && err.status === 401) {
             return { opened: false, authRejected: true };
           }
           return { opened: false, authRejected: false };
@@ -1362,7 +1363,11 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
 
     const run = async (): Promise<void> => {
       while (!closed && !controller.signal.aborted) {
-        if (useWebSocket) {
+        const canTryWs =
+          this.usesDefaultFetch &&
+          typeof WebSocket !== 'undefined' &&
+          Date.now() >= nextWsAttemptAt;
+        if (canTryWs) {
           const result = await runWsSession();
           if (closed || controller.signal.aborted) break;
           if (result.authRejected) {
@@ -1372,13 +1377,16 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
             break;
           }
           if (result.opened) {
+            wsFailures = 0;
             retries += 1;
             if (retries > maxRetries) break;
             options.onStatusChange?.('reconnecting');
             await wait(computeReconnectDelayMs(retries, reconnectDelayMs, maxReconnectDelayMs));
             continue;
           }
-          useWebSocket = false;
+          wsFailures += 1;
+          const backoff = Math.min(60_000, 500 * Math.pow(2, Math.min(wsFailures - 1, 7)));
+          nextWsAttemptAt = Date.now() + backoff;
         }
 
         options.onStatusChange?.(retries === 0 ? 'connecting' : 'reconnecting');

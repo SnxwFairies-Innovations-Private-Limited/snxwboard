@@ -342,14 +342,23 @@ export interface AuthMe {
   auth_method?: string | null;
 }
 
+export interface ReplacedDevice {
+  id: string;
+  device_name: string;
+  handle: string;
+  last_seen_at?: string | null;
+}
+
 export interface DeviceAuthInfo {
   device_name: string;
   machine_id: string;
   os: string;
   arch: string;
   expires_at: string;
+  created_at?: string;
   status: 'pending';
   scopes: string[];
+  replaces_device?: ReplacedDevice | null;
 }
 
 export interface DeviceRecord {

@@ -80,6 +80,28 @@ export function takeRateLimit(
   return null;
 }
 
+
+export function takeFixedRateLimit(
+  key: string,
+  limit: number,
+  cost = 1,
+  now = Date.now(),
+): number | null {
+  if (limit <= 0 || cost < 1) return null;
+  const windowKey = `fixed:${key}`;
+  const cutoff = now - WINDOW_MS;
+  const hits = (windows.get(windowKey) ?? []).filter((at) => at > cutoff);
+  const excess = hits.length + cost - limit;
+  if (excess > 0) {
+    const freesAt = hits[Math.min(excess, hits.length) - 1] ?? now;
+    if (hits.length > 0) track(windowKey, hits, cutoff);
+    return Math.max(1, Math.ceil((freesAt + WINDOW_MS - now) / 1000));
+  }
+  for (let i = 0; i < cost; i += 1) hits.push(now);
+  track(windowKey, hits, cutoff);
+  return null;
+}
+
 export const rateLimit: MiddlewareHandler<AppEnv> = async (c, next) => {
   const identity = c.get("identity");
   if (!identity) return next();

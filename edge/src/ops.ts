@@ -1,7 +1,7 @@
 import type { Context } from "hono";
 import type { AppEnv, Env, OpsDigestRow, OpsEventRow } from "./types";
 import { DEVICE_TOKEN_PREFIX, isPrivileged, parseBearer } from "./auth";
-import { deriveDeviceOpsSecret, resolveDeviceBearer, deviceAuthServerKey } from "./device_auth";
+import { clientIp, deriveDeviceOpsSecret, resolveDeviceBearer, deviceAuthServerKey } from "./device_auth";
 import { broadcast } from "./core";
 import {
   PayloadTooLargeError,
@@ -14,6 +14,7 @@ import {
   readCappedBody,
   readStreamCapped,
 } from "./http";
+import { takeFixedRateLimit } from "./ratelimit";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SKEW_SECONDS = 300;
@@ -157,8 +158,7 @@ export async function verifySignedBody(
     signature,
     concat(encoder.encode(`${timestampHeader}.`) as Uint8Array<ArrayBuffer>, raw),
   );
-  const rawSignatureValid = await crypto.subtle.verify("HMAC", key, signature, raw);
-  if (!prefixedValid && !rawSignatureValid) {
+  if (!prefixedValid) {
     return { ok: false, response: jsonError(c, 401, "unauthorized", "Invalid or missing ops signature") };
   }
   return { ok: true, raw };
@@ -390,20 +390,26 @@ export async function computeFactorySummary(env: Env, windowHours = 24, workspac
   };
 }
 
+function fixedLimitResponse(c: Context<AppEnv>, retryAfter: number): Response {
+  c.header("retry-after", String(retryAfter));
+  return jsonError(c, 429, "rate_limited", "Too many ops requests");
+}
+
 export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
   let secret = "";
   let workspaceId = "workspace";
   let deviceId: string | null = null;
   const authorization = c.req.header("authorization") ?? null;
-  if (authorization !== null) {
-    const bearer = parseBearer(authorization);
-    if (!bearer || !bearer.startsWith(DEVICE_TOKEN_PREFIX)) {
-      return jsonError(c, 401, "unauthorized", "Invalid device bearer token");
-    }
+  const bearer = authorization !== null ? parseBearer(authorization) : null;
+  if (bearer && bearer.startsWith(DEVICE_TOKEN_PREFIX)) {
     const device = await resolveDeviceBearer(c.env, bearer);
     if (!device) {
       return jsonError(c, 401, "unauthorized", "Unknown or revoked device token");
     }
+    const deviceLimit = takeFixedRateLimit(`ops:device:${device.id}`, 60);
+    if (deviceLimit !== null) return fixedLimitResponse(c, deviceLimit);
+    const wsLimit = takeFixedRateLimit(`ops:ws:${device.workspace_id || "workspace"}`, 60);
+    if (wsLimit !== null) return fixedLimitResponse(c, wsLimit);
     if (!deviceAuthServerKey(c.env)) {
       return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
     }
@@ -415,6 +421,8 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
     workspaceId = device.workspace_id || "workspace";
     deviceId = device.id;
   } else {
+    const ipLimit = takeFixedRateLimit(`ops:ip:${clientIp(c.req.raw)}`, 60);
+    if (ipLimit !== null) return fixedLimitResponse(c, ipLimit);
     const configured = c.env.OPS_INGEST_SECRET;
     if (!configured || !configured.trim()) {
       return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
@@ -464,6 +472,8 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
   if (events.length === 0) {
     return c.json({ accepted: 0, duplicates: 0, events: [] });
   }
+  const wsEventsLimit = takeFixedRateLimit(`ops:ws:${workspaceId}:events`, 500, events.length);
+  if (wsEventsLimit !== null) return fixedLimitResponse(c, wsEventsLimit);
 
   const statements = events.map((event) =>
     c.env.DB.prepare(
@@ -578,6 +588,8 @@ export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Respons
   let workspaceId = "workspace";
 
   if (sigHeader) {
+    const ipLimit = takeFixedRateLimit(`ops:digest:ip:${clientIp(c.req.raw)}`, 60);
+    if (ipLimit !== null) return fixedLimitResponse(c, ipLimit);
     const secret = c.env.OPS_INGEST_SECRET;
     if (!secret || !secret.trim()) {
       return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
@@ -603,6 +615,8 @@ export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Respons
       return jsonError(c, 403, "forbidden", "Only owner or admin may post ops digests");
     }
     workspaceId = identity.workspace_id;
+    const identityLimit = takeFixedRateLimit(`ops:digest:ws:${workspaceId}`, 60);
+    if (identityLimit !== null) return fixedLimitResponse(c, identityLimit);
     try {
       const raw = await readCappedBody(c.req.raw, MAX_BODY_BYTES);
       const json = JSON.parse(new TextDecoder().decode(raw));
@@ -631,21 +645,20 @@ export async function handleUpsertOpsDigest(c: Context<AppEnv>): Promise<Respons
   const row = await c.env.DB.prepare(
     `INSERT INTO ops_digests (workspace_id, id, date, title, summary, items_json, source, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
+     ON CONFLICT(workspace_id, id) DO UPDATE SET
        date = excluded.date,
        title = excluded.title,
        summary = excluded.summary,
        items_json = excluded.items_json,
        source = excluded.source,
        updated_at = excluded.updated_at
-     WHERE ops_digests.workspace_id = excluded.workspace_id
      RETURNING *`,
   )
     .bind(workspaceId, id, date, title, summary, JSON.stringify(items), source, now, now)
     .first<OpsDigestRow>();
 
   if (!row) {
-    return jsonError(c, 409, "conflict", "Digest id is already used by another workspace");
+    return jsonError(c, 500, "digest_failed", "Could not save digest");
   }
   const digest = { ...row, items };
   await broadcast(c.env, "ops_digest", { digest }, workspaceId);

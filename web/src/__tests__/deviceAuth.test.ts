@@ -68,8 +68,10 @@ describe('/device approval page', () => {
             os: 'linux',
             arch: 'amd64',
             expires_at: new Date(Date.now() + 600_000).toISOString(),
+            created_at: new Date(Date.now() - 30_000).toISOString(),
             status: 'pending',
             scopes: ['presence', 'ops_events', 'inbox_sync', 'mcp_read_write', 'standards_read'],
+            replaces_device: { id: 'dev_old', device_name: 'Old Workstation', handle: '@owner-old' },
           });
         }
         if (url.endsWith('/v1/auth/device/approve')) {
@@ -98,6 +100,12 @@ describe('/device approval page', () => {
     expect(text).toContain('SNXW-2345-6789');
     expect(text).toContain('Approve this device');
     expect(text).toContain('Device tokens cannot approve review cards');
+    expect(text).toContain('Only approve if you ran');
+    expect(text).toContain('snxw login');
+    expect(text).toContain('matches your terminal');
+    expect(text).toContain('Requested');
+    expect(text).toContain('This will replace the existing device Old Workstation');
+    expect(text).toContain('@owner-old');
 
     const approveButton = Array.from(container.querySelectorAll('button')).find((button) =>
       button.textContent?.includes('Approve this device'),
@@ -371,6 +379,55 @@ describe('Hibernatable WebSocket inbox transport', () => {
     expect(socket.closed).toBe(true);
   });
 
+  it('retries WebSocket after a failed attempt instead of sticking on SSE forever', async () => {
+    FakeSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeSocket);
+    let ticketCalls = 0;
+    let streamCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/v1/inbox/ws-ticket')) {
+          ticketCalls += 1;
+          if (ticketCalls === 1) return jsonResponse({ error: { code: 'temporary' } }, 500);
+          return jsonResponse({ ticket: `ticket-${ticketCalls}`, expires_in: 30 });
+        }
+        if (url.includes('/v1/inbox/stream')) {
+          streamCalls += 1;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(':ok\n\n'));
+                setTimeout(() => {
+                  try {
+                    controller.close();
+                  } catch {
+                  }
+                }, 20);
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          );
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+    const client = new SnxwBoardClient({ baseUrl: 'https://api.example.com', token: 'placeholder-token' });
+    const sub = client.subscribeInboxStream({
+      handle: '@owner',
+      maxRetries: 100,
+      reconnectDelayMs: 10,
+      maxReconnectDelayMs: 20,
+      onEvent: () => undefined,
+    });
+    await wait(700);
+    expect(ticketCalls).toBeGreaterThanOrEqual(2);
+    expect(FakeSocket.instances.length).toBeGreaterThanOrEqual(1);
+    expect(streamCalls).toBeGreaterThanOrEqual(1);
+    sub.close();
+  });
+
   it('falls back to SSE when WebSocket ticket fails or WebSocket is unavailable', async () => {
     FakeSocket.instances = [];
     vi.stubGlobal('WebSocket', FakeSocket);
@@ -381,7 +438,7 @@ describe('Hibernatable WebSocket inbox transport', () => {
         const url = String(input);
         urls.push(url);
         if (url.endsWith('/v1/inbox/ws-ticket')) {
-          return jsonResponse({ error: { code: 'rate_limited', message: 'no' } }, 500);
+          return jsonResponse({ error: { code: 'forbidden', message: 'no' } }, 403);
         }
         if (url.includes('/v1/inbox/stream')) {
           return new Response(

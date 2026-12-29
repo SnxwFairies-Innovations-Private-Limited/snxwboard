@@ -108,6 +108,42 @@ func TestCloudEnvRefusesSymlinkTarget(t *testing.T) {
 	}
 }
 
+func TestLoadCloudEnvRejectsSymlinkAndWrongMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink and POSIX permissions vary on windows")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "secret.txt")
+	if err := os.WriteFile(target, []byte("SNXW_CLOUD_URL=https://example.com\n"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, CloudEnvPath(dir)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := LoadCloudEnv(dir); err == nil {
+		t.Fatal("expected LoadCloudEnv to reject a symlink")
+	}
+	if err := os.Remove(CloudEnvPath(dir)); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.WriteFile(CloudEnvPath(dir), []byte("SNXW_CLOUD_URL=https://example.com\n"), 0o644); err != nil {
+		t.Fatalf("write bad mode: %v", err)
+	}
+	if _, err := LoadCloudEnv(dir); err == nil {
+		t.Fatal("expected LoadCloudEnv to reject mode 0644")
+	}
+	if err := os.Chmod(CloudEnvPath(dir), 0o600); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	loaded, err := LoadCloudEnv(dir)
+	if err != nil {
+		t.Fatalf("LoadCloudEnv after chmod: %v", err)
+	}
+	if loaded.CloudURL != "https://example.com" {
+		t.Fatalf("cloud URL = %q", loaded.CloudURL)
+	}
+}
+
 func TestLoadOrCreateMachineIDStableAndPrivate(t *testing.T) {
 	dir := t.TempDir()
 	first, err := LoadOrCreateMachineID(dir)

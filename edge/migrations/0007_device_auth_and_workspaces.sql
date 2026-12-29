@@ -11,7 +11,35 @@ INSERT OR IGNORE INTO workspaces (id, slug, name, sandbox_enabled, created_at, u
 VALUES ('workspace', 'default', 'Default Workspace', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
 
 ALTER TABLE identities ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'workspace';
+ALTER TABLE identities ADD COLUMN email_verified_at TEXT;
+DROP INDEX IF EXISTS idx_identities_token;
+DROP INDEX IF EXISTS idx_identities_person;
+CREATE TABLE identities_new (
+  id                TEXT PRIMARY KEY,
+  handle            TEXT NOT NULL UNIQUE,
+  email             TEXT,
+  display_name      TEXT,
+  role              TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'builder', 'observer')),
+  token_hash        TEXT UNIQUE,
+  machine_id        TEXT,
+  board_view        TEXT NOT NULL DEFAULT 'full' CHECK (board_view IN ('full', 'company', 'mine')),
+  person            TEXT,
+  workspace_id      TEXT NOT NULL DEFAULT 'workspace',
+  email_verified_at TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+INSERT INTO identities_new
+  (id, handle, email, display_name, role, token_hash, machine_id, board_view, person, workspace_id, email_verified_at, created_at, updated_at)
+SELECT id, handle, email, display_name, role, token_hash, machine_id, board_view, person, workspace_id, NULL, created_at, updated_at
+FROM identities;
+DROP TABLE identities;
+ALTER TABLE identities_new RENAME TO identities;
+CREATE INDEX idx_identities_token ON identities(token_hash);
 CREATE INDEX idx_identities_workspace ON identities(workspace_id);
+CREATE UNIQUE INDEX idx_identities_verified_email ON identities(email) WHERE email IS NOT NULL AND email_verified_at IS NOT NULL;
+CREATE UNIQUE INDEX idx_identities_workspace_email ON identities(workspace_id, email) WHERE email IS NOT NULL;
+CREATE UNIQUE INDEX idx_identities_workspace_person ON identities(workspace_id, person) WHERE person IS NOT NULL;
 
 ALTER TABLE cards ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'workspace';
 CREATE INDEX idx_cards_workspace_status ON cards(workspace_id, status, updated_at);
@@ -25,10 +53,41 @@ CREATE INDEX idx_standards_workspace_status ON standards(workspace_id, status, u
 ALTER TABLE schedules ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'workspace';
 CREATE INDEX idx_schedules_workspace_due ON schedules(workspace_id, enabled, next_run_at);
 
-ALTER TABLE ops_events ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'workspace';
+CREATE TABLE ops_events_new (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id TEXT NOT NULL DEFAULT 'workspace',
+  id           TEXT NOT NULL,
+  type         TEXT NOT NULL,
+  source       TEXT,
+  payload      TEXT NOT NULL,
+  received_at  TEXT NOT NULL,
+  UNIQUE (workspace_id, id)
+);
+INSERT INTO ops_events_new (seq, workspace_id, id, type, source, payload, received_at)
+SELECT seq, 'workspace', id, type, source, payload, received_at FROM ops_events;
+DROP TABLE ops_events;
+ALTER TABLE ops_events_new RENAME TO ops_events;
+CREATE INDEX idx_ops_events_type ON ops_events(type, seq);
+CREATE INDEX idx_ops_events_received ON ops_events(received_at, seq);
 CREATE INDEX idx_ops_events_workspace_seq ON ops_events(workspace_id, seq);
 
-ALTER TABLE ops_digests ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'workspace';
+CREATE TABLE ops_digests_new (
+  workspace_id TEXT NOT NULL DEFAULT 'workspace',
+  id           TEXT NOT NULL,
+  date         TEXT NOT NULL,
+  title        TEXT NOT NULL,
+  summary      TEXT NOT NULL,
+  items_json   TEXT NOT NULL DEFAULT '[]',
+  source       TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, id)
+);
+INSERT INTO ops_digests_new (workspace_id, id, date, title, summary, items_json, source, created_at, updated_at)
+SELECT 'workspace', id, date, title, summary, items_json, source, created_at, updated_at FROM ops_digests;
+DROP TABLE ops_digests;
+ALTER TABLE ops_digests_new RENAME TO ops_digests;
+CREATE INDEX idx_ops_digests_date ON ops_digests(date, updated_at);
 CREATE INDEX idx_ops_digests_workspace_date ON ops_digests(workspace_id, date, updated_at);
 
 ALTER TABLE projects ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'workspace';
@@ -136,6 +195,7 @@ CREATE TABLE devices (
 CREATE INDEX idx_devices_token_hash ON devices(token_hash);
 CREATE INDEX idx_devices_workspace ON devices(workspace_id, revoked_at, last_seen_at);
 CREATE INDEX idx_devices_machine ON devices(workspace_id, machine_id, revoked_at);
+CREATE UNIQUE INDEX idx_devices_active_handle ON devices(workspace_id, handle) WHERE revoked_at IS NULL;
 
 CREATE TABLE device_auth_requests (
   device_code_hash      TEXT PRIMARY KEY,
@@ -153,6 +213,7 @@ CREATE TABLE device_auth_requests (
   approved_by_identity_id TEXT,
   device_id             TEXT,
   grant_ciphertext      TEXT,
+  client_ip             TEXT NOT NULL DEFAULT '',
   created_at            TEXT NOT NULL,
   approved_at           TEXT,
   consumed_at           TEXT,
@@ -160,3 +221,4 @@ CREATE TABLE device_auth_requests (
 );
 CREATE INDEX idx_device_auth_user_code ON device_auth_requests(user_code_hash);
 CREATE INDEX idx_device_auth_expires ON device_auth_requests(expires_at);
+CREATE INDEX idx_device_auth_ip ON device_auth_requests(client_ip, status);
