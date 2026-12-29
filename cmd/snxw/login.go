@@ -56,6 +56,8 @@ var (
 	}
 	localToolLookPath = exec.LookPath
 	localUserHomeDir  = os.UserHomeDir
+
+	errLoginAlreadyInvalid = errors.New("login already invalid on the server")
 )
 
 type deviceStartResponse struct {
@@ -538,6 +540,9 @@ func revokeCloudDevice(ctx context.Context, env config.CloudEnv) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errLoginAlreadyInvalid
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("unexpected status %s", resp.Status)
 	}
@@ -559,6 +564,10 @@ func runLogout(args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	revokeErr := revokeCloudDevice(ctx, cloudEnv)
+	alreadyInvalid := errors.Is(revokeErr, errLoginAlreadyInvalid)
+	if alreadyInvalid {
+		revokeErr = nil
+	}
 	if revokeErr != nil {
 		revokeErr = fmt.Errorf("could not revoke the device token (%s): this device is still valid on the server; revoke it in the console and restart any running daemon", sanitizeTerminalText(revokeErr.Error()))
 	}
@@ -567,6 +576,9 @@ func runLogout(args ...string) error {
 	}
 	if revokeErr != nil {
 		return fmt.Errorf("local login removed, but %w", revokeErr)
+	}
+	if alreadyInvalid {
+		fmt.Println("The saved login was already invalid on the server.")
 	}
 	fmt.Println("Disconnected cloud sync from this device.")
 	return nil

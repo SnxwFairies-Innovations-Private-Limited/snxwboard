@@ -111,6 +111,14 @@ func sameOrigin(a, b string) bool {
 	return strings.EqualFold(au.Scheme, bu.Scheme) && strings.EqualFold(au.Host, bu.Host)
 }
 
+func originForLog(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "an unrecognised URL"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 func LoadConfigWithError(dir string) (Config, error) {
 	var (
 		file    config.CloudEnv
@@ -143,8 +151,9 @@ func LoadConfigWithError(dir string) (Config, error) {
 	if fromEnv.MachineID != "" {
 		cfg.MachineID = fromEnv.MachineID
 	}
-	if urlFromEnv && fromEnv.Token == "" && cfg.Token != "" && !sameOrigin(strings.TrimSpace(file.CloudURL), cfg.CloudURL) {
-		err := fmt.Errorf("refusing to send the cloud.env token to %s: it is saved for %s; set SNXW_CLOUD_TOKEN for the new host or run snxw login", cfg.CloudURL, strings.TrimSpace(file.CloudURL))
+	usesFileCredential := (fromEnv.Token == "" && cfg.Token != "") || (fromEnv.OpsSecret == "" && cfg.OpsSecret != "")
+	if urlFromEnv && usesFileCredential && !sameOrigin(strings.TrimSpace(file.CloudURL), cfg.CloudURL) {
+		err := fmt.Errorf("refusing to use cloud.env credentials for %s: they are saved for %s; set SNXW_CLOUD_TOKEN and SNXW_OPS_SECRET for the new host or run snxw login", originForLog(cfg.CloudURL), originForLog(file.CloudURL))
 		return Config{}, errors.Join(fileErr, err)
 	}
 	if cfg.CloudURL != "" {

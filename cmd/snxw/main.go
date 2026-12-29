@@ -178,6 +178,8 @@ func run(args []string) error {
 
 const bridgeShutdownTimeout = 3 * time.Second
 
+var cloudFlushInterval time.Duration
+
 func runUp(args ...string) error {
 	if help, err := rejectArgs("up", args); help || err != nil {
 		return err
@@ -228,6 +230,7 @@ func serveDaemon(ctx context.Context) error {
 		logger.Warn("cloud config problem", "err", cloudErr)
 	}
 	if cloudCfg.Enabled() {
+		cloudCfg.FlushInterval = cloudFlushInterval
 		bridge = cloudsync.New(cloudCfg, cloudsync.Options{
 			Sessions: func(ctx context.Context) ([]fold.Session, error) {
 				return srv.SessionsSnapshot(ctx)

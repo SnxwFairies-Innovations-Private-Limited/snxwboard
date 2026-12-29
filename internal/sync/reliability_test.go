@@ -132,15 +132,24 @@ func TestLoadConfigNeverSendsFileTokenToAnotherOrigin(t *testing.T) {
 	for _, other := range []string{"https://other.example.com", "https://api.example.com:8443", "http://localhost:1"} {
 		t.Setenv("SNXW_CLOUD_URL", other)
 		cfg, err := LoadConfigWithError(dir)
-		if err == nil || !strings.Contains(err.Error(), "refusing to send") || cfg.Enabled() || cfg.Token != "" {
+		if err == nil || !strings.Contains(err.Error(), "refusing to use") || cfg.Enabled() || cfg.Token != "" {
 			t.Fatalf("%s: cfg=%+v err=%v", other, cfg, err)
 		}
 	}
+	for _, only := range []string{"SNXW_CLOUD_TOKEN", "SNXW_OPS_SECRET"} {
+		t.Setenv(only, "from_env")
+		if cfg, err := LoadConfigWithError(dir); err == nil || cfg.Enabled() || cfg.OpsSecret != "" || cfg.Token != "" {
+			t.Fatalf("%s alone must not unlock the other file credential: cfg=%+v err=%v", only, cfg, err)
+		}
+		t.Setenv(only, "")
+	}
 	t.Setenv("SNXW_CLOUD_TOKEN", "snxd_env_token")
-	if cfg, err := LoadConfigWithError(dir); err != nil || cfg.Token != "snxd_env_token" || !cfg.Enabled() {
-		t.Fatalf("env token with new URL: cfg=%+v err=%v", cfg, err)
+	t.Setenv("SNXW_OPS_SECRET", "env_ops_secret")
+	if cfg, err := LoadConfigWithError(dir); err != nil || cfg.Token != "snxd_env_token" || cfg.OpsSecret != "env_ops_secret" || !cfg.Enabled() {
+		t.Fatalf("env credentials with new URL: cfg=%+v err=%v", cfg, err)
 	}
 	t.Setenv("SNXW_CLOUD_TOKEN", "")
+	t.Setenv("SNXW_OPS_SECRET", "")
 	t.Setenv("SNXW_CLOUD_URL", "https://api.example.com/")
 	if cfg, err := LoadConfigWithError(dir); err != nil || cfg.Token != "snxd_file_token" {
 		t.Fatalf("same origin: cfg=%+v err=%v", cfg, err)
@@ -183,6 +192,17 @@ func TestWebSocketStableConnectionResetsBackoff(t *testing.T) {
 		reset, _, err := bridge.drainInboxWSOnce(context.Background())
 		if err == nil || reset != tc.want {
 			t.Fatalf("held %s: reset=%v err=%v, want reset=%v", tc.held, reset, err, tc.want)
+		}
+	}
+}
+
+func TestCredentialRefusalDoesNotEchoURLUserinfo(t *testing.T) {
+	dir := saveTestCloudEnv(t)
+	for _, raw := range []string{"https://someuser:hunter2@other.example.com/p?k=hunter2", "someuser:hunter2@other.example.com"} {
+		t.Setenv("SNXW_CLOUD_URL", raw)
+		_, err := LoadConfigWithError(dir)
+		if err == nil || strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "someuser") {
+			t.Fatalf("%q: err = %v", raw, err)
 		}
 	}
 }

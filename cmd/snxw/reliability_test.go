@@ -234,18 +234,20 @@ func TestLoginCancelledAtConnectPromptFails(t *testing.T) {
 }
 
 func TestLogoutReportsFailedRevocation(t *testing.T) {
-	dir := isolate(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
-	saveLogin(t, dir, server.URL)
-	_, err := capture(t, func() error { return runLogout() })
-	if err == nil || !strings.Contains(err.Error(), "still valid on the server") || !strings.Contains(err.Error(), "restart") {
-		t.Fatalf("err = %v", err)
-	}
-	if saved, lerr := config.LoadCloudEnv(dir); lerr != nil || saved.CloudToken != "" {
-		t.Fatalf("local login kept: %+v err=%v", saved, lerr)
+	for _, status := range []int{http.StatusInternalServerError, http.StatusTooManyRequests, http.StatusForbidden} {
+		dir := isolate(t)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+		}))
+		defer server.Close()
+		saveLogin(t, dir, server.URL)
+		_, err := capture(t, func() error { return runLogout() })
+		if err == nil || !strings.Contains(err.Error(), "still valid on the server") || !strings.Contains(err.Error(), "restart") {
+			t.Fatalf("err = %v", err)
+		}
+		if saved, lerr := config.LoadCloudEnv(dir); lerr != nil || saved.CloudToken != "" {
+			t.Fatalf("local login kept: %+v err=%v", saved, lerr)
+		}
 	}
 }
 
@@ -289,6 +291,8 @@ func TestDaemonShutdownDeliversQueuedEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cloudFlushInterval = time.Hour
+	defer func() { cloudFlushInterval = 0 }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -309,6 +313,9 @@ func TestDaemonShutdownDeliversQueuedEvents(t *testing.T) {
 			t.Fatalf("daemon never reported its bridge: out=%q err=%v", out, err)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if got := delivered.Load(); got != 0 {
+		t.Fatalf("event left before shutdown (%d posts), so this would not prove the final flush", got)
 	}
 	cancel()
 	select {
@@ -335,5 +342,21 @@ func TestHandoffCommandExplainsOlderDaemon(t *testing.T) {
 		if err := run(args); err == nil || !strings.Contains(err.Error(), "older than this CLI") {
 			t.Fatalf("%v: err = %v", args, err)
 		}
+	}
+}
+
+func TestLogoutTreatsUnauthorizedAsAlreadyRevoked(t *testing.T) {
+	dir := isolate(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	saveLogin(t, dir, server.URL)
+	out, err := capture(t, func() error { return runLogout() })
+	if err != nil || !strings.Contains(out, "already invalid on the server") {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+	if saved, lerr := config.LoadCloudEnv(dir); lerr != nil || saved.CloudToken != "" {
+		t.Fatalf("local login kept: %+v err=%v", saved, lerr)
 	}
 }
