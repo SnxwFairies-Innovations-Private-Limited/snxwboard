@@ -1127,4 +1127,38 @@ describe("security hardening regressions", () => {
       restorePair();
     }
   });
+
+  it("rejects workspace write bodies over 2 MiB before route handling", async () => {
+    const ctx = createTestContext();
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const res = await call(app, ctx.env, "/v1/documents", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Huge", body: "x".repeat(2 * 1024 * 1024) },
+    });
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe("payload_too_large");
+    expect(ctx.db.query("SELECT id FROM notes")).toHaveLength(0);
+  });
+
+  it("applies workspace write quotas to ship, company, people, and authenticated digest routes", async () => {
+    const ctx = createTestContext();
+    const env = { ...ctx.env, WORKSPACE_DAILY_BYTES_CAP: "1" } as Env;
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const requests: Array<[string, string, Record<string, unknown>]> = [
+      ["PUT", "/v1/ship/repos", { repo: "acme/api" }],
+      ["POST", "/v1/companies", { name: "Acme" }],
+      ["POST", "/v1/people", { name: "Asha" }],
+      ["POST", "/v1/ops/digests", { date: "2026-12-29", title: "Daily", summary: "Summary" }],
+    ];
+    for (const [method, path, body] of requests) {
+      const res = await call(app, env, path, { method, token: owner.token, body });
+      expect(res.status, `${method} ${path}`).toBe(429);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+    }
+    expect(ctx.db.query("SELECT repo FROM repo_ship_status")).toHaveLength(0);
+    expect(ctx.db.query("SELECT id FROM companies")).toHaveLength(0);
+    expect(ctx.db.query("SELECT name FROM task_people")).toHaveLength(0);
+    expect(ctx.db.query("SELECT id FROM ops_digests")).toHaveLength(0);
+  });
 });

@@ -36,6 +36,7 @@ import {
   messagePayload,
 } from "./core";
 import {
+  PayloadTooLargeError,
   errorBody,
   jsonError,
   newId,
@@ -44,6 +45,7 @@ import {
   nowIso,
   optionalString,
   parsePositiveInt,
+  readCappedBody,
   readJsonObject,
   utf8Length,
 } from "./http";
@@ -313,13 +315,17 @@ function isWorkspaceWriteRoute(method: string, path: string): boolean {
       path === "/v1/schedules" ||
       path === "/v1/templates" ||
       path === "/v1/work-logs" ||
-      path === "/v1/identities"
+      path === "/v1/identities" ||
+      path === "/v1/companies" ||
+      path === "/v1/people" ||
+      path === "/v1/ops/digests"
     ) {
       return true;
     }
     return /^\/v1\/(documents|notes|cards|projects|tasks)(\/|$)/.test(path);
   }
   if (method === "PATCH" || method === "PUT") {
+    if (method === "PUT" && path === "/v1/ship/repos") return true;
     if (method === "PUT" && !/^\/v1\/documents(\/|$)/.test(path)) return false;
     return /^\/v1\/(documents|notes|cards|projects|tasks)(\/|$)/.test(path);
   }
@@ -331,7 +337,15 @@ app.use("/v1/*", async (c, next) => {
   if (!isWorkspaceWriteRoute(method, c.req.path)) return next();
   const identity = c.get("identity");
   if (!identity) return next();
-  const bytes = (await c.req.raw.clone().arrayBuffer()).byteLength;
+  let bytes: number;
+  try {
+    bytes = (await readCappedBody(c.req.raw.clone() as unknown as Request, 2 * 1024 * 1024)).byteLength;
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      return jsonError(c, 413, "payload_too_large", "Request body exceeds 2 MiB");
+    }
+    throw error;
+  }
   const quota = await consumeWorkspaceWriteQuota(c.env, identity.workspace_id, bytes);
   if (!quota.ok) {
     c.header("retry-after", String(quota.retryAfter));
