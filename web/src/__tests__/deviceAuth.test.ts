@@ -297,6 +297,24 @@ describe('Connected Devices panel', () => {
     expect(deleteCall?.credentials).toBe('include');
     await act(async () => root.unmount());
   });
+
+  it('does not show the empty state when loading devices fails', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ error: { code: 'internal_error', message: 'nope' } }, 500),
+    );
+    const client = new SnxwBoardClient({
+      baseUrl: 'https://api.example.com',
+      token: 'snxd_demo',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const { container, root } = mount();
+    await act(async () => root.render(createElement(DevicesPanel, { client })));
+    await wait();
+    const text = container.textContent ?? '';
+    expect(text).toContain('Could not load connected devices.');
+    expect(text).not.toContain('No devices connected yet');
+    await act(async () => root.unmount());
+  });
 });
 
 describe('Hibernatable WebSocket inbox transport', () => {
@@ -377,6 +395,58 @@ describe('Hibernatable WebSocket inbox transport', () => {
     expect(sub.getLastEventId()).toBe('7');
     sub.close();
     expect(socket.closed).toBe(true);
+  });
+
+  it('closes a silent WebSocket after 60 seconds without inbound frames, resets on any message, and clears timers on close', async () => {
+    vi.useFakeTimers();
+    try {
+      FakeSocket.instances = [];
+      vi.stubGlobal('WebSocket', FakeSocket);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/v1/inbox/ws-ticket')) {
+            return jsonResponse({ ticket: 'short-lived-ticket', expires_in: 30 });
+          }
+          return jsonResponse({}, 404);
+        }),
+      );
+      const statuses: string[] = [];
+      const client = new SnxwBoardClient({ baseUrl: 'https://api.example.com', token: 'placeholder-token' });
+      const sub = client.subscribeInboxStream({
+        handle: '@owner',
+        reconnectDelayMs: 1000,
+        maxReconnectDelayMs: 1000,
+        maxRetries: 3,
+        onEvent: () => undefined,
+        onStatusChange: (status) => statuses.push(status),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeSocket.instances).toHaveLength(1);
+      const first = FakeSocket.instances[0]!;
+      first.onopen?.();
+      expect(statuses).toContain('connected');
+
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(first.sent.filter((item) => item === 'ping')).toHaveLength(2);
+      expect(first.closed).toBe(false);
+
+      first.onmessage?.({ data: 'pong' });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(first.closed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(first.closed).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(FakeSocket.instances.length).toBeGreaterThanOrEqual(2);
+
+      sub.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('retries WebSocket after a failed attempt instead of sticking on SSE forever', async () => {

@@ -1074,7 +1074,7 @@ describe("security hardening regressions", () => {
     expect(((await bTasks.json()) as { tasks: unknown[] }).tasks).toEqual([]);
   });
 
-  it("catches up ops retention across batches and prunes old daily quotas in scheduled maintenance", async () => {
+  it("catches up ops retention across batches for other workspaces, keeps workspace history, and prunes old daily quotas", async () => {
     const ctx = createTestContext();
     const env = deviceEnv(ctx.env);
     const now = new Date("2026-12-29T10:00:30.000Z");
@@ -1083,10 +1083,12 @@ describe("security hardening regressions", () => {
     ctx.db.db.exec("BEGIN");
     const insert = ctx.db.db.prepare(
       `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
-       VALUES ('workspace', ?, 'deploy', 'test', '{}', ?)`,
+       VALUES (?, ?, 'deploy', 'test', '{}', ?)`,
     );
-    for (let i = 0; i < 1205; i += 1) insert.run(`evt_old_${i}`, old);
-    insert.run("evt_fresh", fresh);
+    for (let i = 0; i < 1205; i += 1) insert.run("ws_other", `evt_old_other_${i}`, old);
+    insert.run("ws_other", "evt_fresh_other", fresh);
+    insert.run("workspace", "evt_old_workspace", old);
+    insert.run("workspace", "evt_fresh_workspace", fresh);
     ctx.db.db.exec("COMMIT");
     ctx.db.db
       .prepare(
@@ -1103,7 +1105,10 @@ describe("security hardening regressions", () => {
       env,
       { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
     );
-    expect(ctx.db.query("SELECT id FROM ops_events").map((row) => (row as { id: string }).id)).toEqual(["evt_fresh"]);
+    const remaining = ctx.db
+      .query("SELECT id FROM ops_events ORDER BY id")
+      .map((row) => (row as { id: string }).id);
+    expect(remaining).toEqual(["evt_fresh_other", "evt_fresh_workspace", "evt_old_workspace"]);
     expect(ctx.db.query("SELECT day FROM workspace_daily_quotas")).toEqual([{ day: "2026-12-29" }]);
   });
 
