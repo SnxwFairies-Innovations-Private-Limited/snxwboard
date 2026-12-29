@@ -4,7 +4,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { extractCardProof, INSTALL_LOGIN_COMMAND, ReviewInbox } from '../components/ReviewInbox';
+import {
+  extractCardProof,
+  INSTALL_LOGIN_COMMAND,
+  QUICK_START_COMMAND,
+  ReviewInbox,
+} from '../components/ReviewInbox';
 import { mapEdgeCard, type RawCardInput } from '../lib/api';
 import type { ConnectionConfig, DeviceRecord } from '../lib/types';
 
@@ -372,6 +377,8 @@ describe('15-second guided empty-state onboarding', () => {
     expect(html).toContain('install.sh | sh &amp;&amp;');
     expect(html).toContain('/.local/bin/snxw');
     expect(INSTALL_LOGIN_COMMAND).toContain('/.local/bin/snxw');
+    expect(html).toContain('/.local/bin/snxw&quot; up');
+    expect(QUICK_START_COMMAND).toContain('"$HOME/.local/bin/snxw" up');
     expect(html).toContain('Click Approve in your browser');
     expect(html).toContain('https://mcp.snxwboard.app/mcp');
     expect(html).toContain('Manage Connected Devices');
@@ -568,9 +575,19 @@ describe('extractCardProof and proof-on-review-card', () => {
       makeEdgeCard({
         description: [
           'Tests: 12 failed, 3 passed',
+          'Tests: 3 passed, 2 errors',
+          'Tests: 10 passed, 5 failures',
+          'Tests: 0/12 passed',
+          'Tests: 3/12 passed',
+          'Tests: 12/12 passed',
+          'Tests: not passed',
+          'Tests: no tests passed',
           'CI: red',
+          'CI: not green',
           'Verification: not run',
+          'Verification: not ok',
           'Lint did not PASS',
+          "Lint didn't PASS",
           'Tests: 246 passed, 0 failed',
           'Tests: vitest run',
         ].join('\n'),
@@ -579,9 +596,19 @@ describe('extractCardProof and proof-on-review-card', () => {
     const proof = extractCardProof(card);
     const byText = Object.fromEntries(proof.checks.map((check) => [check.text, check.status]));
     expect(byText['Tests: 12 failed, 3 passed']).toBe('fail');
+    expect(byText['Tests: 3 passed, 2 errors']).toBe('fail');
+    expect(byText['Tests: 10 passed, 5 failures']).toBe('fail');
+    expect(byText['Tests: 0/12 passed']).toBe('fail');
+    expect(byText['Tests: 3/12 passed']).toBe('fail');
+    expect(byText['Tests: 12/12 passed']).toBe('pass');
+    expect(byText['Tests: not passed']).toBe('fail');
+    expect(byText['Tests: no tests passed']).toBe('fail');
     expect(byText['CI: red']).toBe('fail');
+    expect(byText['CI: not green']).toBe('fail');
     expect(byText['Verification: not run']).toBe('fail');
+    expect(byText['Verification: not ok']).toBe('fail');
     expect(byText['Lint did not PASS']).toBe('fail');
+    expect(byText["Lint didn't PASS"]).toBe('fail');
     expect(byText['Tests: 246 passed, 0 failed']).toBe('pass');
     expect(byText['Tests: vitest run']).toBe('neutral');
 

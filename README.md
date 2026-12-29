@@ -17,10 +17,11 @@ Open-source decision cockpit for Claude Code, Codex, Cursor, and OpenCode across
 ### Hosted (instant, free)
 
 1. Sign in with Google or GitHub at [snxwboard.app](https://snxwboard.app).
-2. Connect your machine:
+2. Connect your machine and start syncing:
 
 ```sh
 curl -fsSL https://snxwboard.app/install.sh | sh && "$HOME/.local/bin/snxw" login
+"$HOME/.local/bin/snxw" up      # leave running for live sync & hooks
 ```
 
 ### Local-only
@@ -64,11 +65,11 @@ curl -fsSL https://snxwboard.app/install.sh | sh
 In another terminal, connect the agents you use:
 
 ```sh
-snxw connect claude      # HTTP hooks in ~/.claude/settings.json (reports sessions automatically)
-snxw connect codex       # MCP server in ~/.codex/config.toml
-snxw connect cursor      # MCP server in ~/.cursor/mcp.json
-snxw connect opencode    # MCP server in ~/.config/opencode/opencode.json
-snxw open                # the board in your browser, signed in
+"$HOME/.local/bin/snxw" connect claude      # HTTP hooks in ~/.claude/settings.json (reports sessions automatically)
+"$HOME/.local/bin/snxw" connect codex       # MCP server in ~/.codex/config.toml
+"$HOME/.local/bin/snxw" connect cursor      # MCP server in ~/.cursor/mcp.json
+"$HOME/.local/bin/snxw" connect opencode    # MCP server in ~/.config/opencode/opencode.json
+"$HOME/.local/bin/snxw" open                # the board in your browser, signed in
 ```
 
 The installer supports Linux and macOS on amd64 and arm64. It checks the archive against the release's `checksums.txt`

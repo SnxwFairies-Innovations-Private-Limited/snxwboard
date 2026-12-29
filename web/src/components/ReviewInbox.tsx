@@ -25,7 +25,7 @@ import {
 import { SafeText } from './SafeText';
 import { isStreamDisconnected } from '../lib/api';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { HOSTED_MCP_URL, INSTALL_LOGIN_COMMAND } from '../lib/links';
+import { HOSTED_MCP_URL, QUICK_START_COMMAND } from '../lib/links';
 import { SAFE_LINK_REL, sanitizeExternalUrl } from '../lib/security';
 import type {
   AppStreamStatus,
@@ -55,7 +55,12 @@ export interface ReviewInboxProps {
   onOpenDevices?: () => void;
 }
 
-export { HOSTED_MCP_URL, INSTALL_LOGIN_COMMAND };
+export {
+  HOSTED_MCP_URL,
+  INSTALL_LOGIN_COMMAND,
+  QUICK_START_COMMAND,
+  START_SYNC_COMMAND,
+} from '../lib/links';
 
 export type CardProofKind = 'video' | 'screenshot' | 'pr' | 'link';
 export type CardProofCheckStatus = 'fail' | 'neutral' | 'pass';
@@ -174,19 +179,22 @@ export function extractCardProof(card: Card): CardProof {
 }
 
 function classifyCheckStatus(line: string): CardProofCheckStatus {
-  const withoutZeroCounts = line.replace(
-    /\b0\s+(?:failed|failures?|errors?|skipped)\b/gi,
+  const t = line.replace(
+    /\b0\s+(?:tests?\s+)?(?:failed|failures?|failing|errors?|skipped)\b/gi,
     '',
   );
-  const hasFailure =
-    /[1-9]\d*\s+failed\b/i.test(line) ||
-    /\b(?:fail(?:ed|ure|ing)?|error|red|not\s+run|skipped|broken|timed?\s*out|did\s+not\s+pass|0\s+passed)\b/i.test(
-      withoutZeroCounts,
-    );
-  if (hasFailure) return 'fail';
-  const hasPositive =
-    /\b(?:pass(?:ed)?|green|ok)\b/i.test(line) || /[✓✔]/.test(line);
-  return hasPositive ? 'pass' : 'neutral';
+  if (
+    /\b(?:fail(?:s|ed|ures?|ing)?|errors?|errored|red|skipped|broken|crash(?:ed)?|timed?\s*out|not|no|never|cannot|unable|without)\b|n['’]t\b|\b0\s+(?:tests?\s+)?pass(?:ed)?\b/i.test(
+      t,
+    )
+  ) {
+    return 'fail';
+  }
+  const ratio = t.match(/\b(\d+)\s*\/\s*(\d+)\b/);
+  if (ratio && ratio[1] !== ratio[2]) return 'fail';
+  return /\b(?:pass(?:ed)?|green|ok)\b/i.test(t) || /[✓✔]/.test(t)
+    ? 'pass'
+    : 'neutral';
 }
 
 const CHECK_STATUS_UI: Record<
@@ -459,14 +467,16 @@ export function ReviewInbox({
 
             <ol className="space-y-4">
               <li>
-                <p className="text-ink text-xs font-semibold">1. Install and sign in</p>
+                <p className="text-ink text-xs font-semibold">
+                  1. Install, sign in, and start syncing
+                </p>
                 <div className="surface-muted mt-1.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2">
-                  <code className="text-ink overflow-x-auto font-mono text-xs">
-                    {INSTALL_LOGIN_COMMAND}
+                  <code className="text-ink overflow-x-auto whitespace-pre-wrap font-mono text-xs">
+                    {QUICK_START_COMMAND}
                   </code>
                   <button
                     type="button"
-                    onClick={() => void copyText(INSTALL_LOGIN_COMMAND, 'install')}
+                    onClick={() => void copyText(QUICK_START_COMMAND, 'install')}
                     aria-label="Copy install command"
                     className="text-ink-secondary inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
                   >
