@@ -13,6 +13,7 @@ const WRITE_TIMEOUT_MS = 1_000;
 const PRESENCE_STALE_MS = 120_000;
 const PRESENCE_WRITE_INTERVAL_MS = 60_000;
 const WS_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SSE_MAX_LIFETIME_MS = 5 * 60 * 1000;
 const WS_RATE_WINDOW_MS = 60_000;
 const MAX_WS_CONNECTIONS_PER_WINDOW = 20;
 
@@ -81,6 +82,8 @@ export class WorkspaceHub {
   private readonly presenceWrites = new Map<string, { at: number; signature: string }>();
   private readonly consumedTickets = new Map<string, number>();
   private readonly wsConnectionHits = new Map<string, number[]>();
+  private readonly replaying = new Set<unknown>();
+  private readonly replayBuffers = new Map<unknown, Array<{ frame: string; seq?: number }>>();
 
   constructor(
     private readonly state: DurableObjectState,
@@ -231,7 +234,20 @@ export class WorkspaceHub {
       if (this.consumedTickets.has(jti)) {
         return json({ error: { code: "ticket_reused", message: "WebSocket ticket has already been used" } }, 401);
       }
+      const storedExpiry = await this.state.storage.get<number>(`ws_jti:${jti}`);
+      if (typeof storedExpiry === "number" && storedExpiry > nowMs) {
+        this.consumedTickets.set(jti, storedExpiry);
+        return json({ error: { code: "ticket_reused", message: "WebSocket ticket has already been used" } }, 401);
+      }
+      if (typeof storedExpiry === "number") {
+        await this.state.storage.delete(`ws_jti:${jti}`);
+      }
+      await this.state.storage.put(`ws_jti:${jti}`, expSeconds * 1000);
       this.consumedTickets.set(jti, expSeconds * 1000);
+      const storedTickets = await this.state.storage.list<number>({ prefix: "ws_jti:" });
+      for (const [key, expiresAt] of storedTickets) {
+        if (expiresAt <= nowMs) await this.state.storage.delete(key);
+      }
     }
 
     if (typeof WebSocketPair === "undefined") {
@@ -264,6 +280,8 @@ export class WorkspaceHub {
     } satisfies SocketAttachment);
 
     let cursor = lastEventId ?? 0;
+    this.replaying.add(server);
+    this.replayBuffers.set(server, []);
     if (!tasksOnly) {
       for (;;) {
         const page =
@@ -297,6 +315,20 @@ export class WorkspaceHub {
       }
     }
     server.send(JSON.stringify({ event: "ready", replayed_through: cursor }));
+    this.replaying.delete(server);
+    const buffered = this.replayBuffers.get(server) ?? [];
+    this.replayBuffers.delete(server);
+    const sentSeqs = new Set<number>();
+    for (const item of buffered) {
+      if (typeof item.seq === "number") {
+        if (item.seq <= cursor || sentSeqs.has(item.seq)) continue;
+        sentSeqs.add(item.seq);
+      }
+      try {
+        server.send(item.frame);
+      } catch {
+      }
+    }
     try {
       return new Response(null, { status: 101, webSocket: client } as ResponseInit);
     } catch {
@@ -349,6 +381,14 @@ export class WorkspaceHub {
     return Math.floor(parsed);
   }
 
+  private sseMaxLifetimeMs(): number {
+    const raw = this.env.SSE_MAX_LIFETIME_MS?.trim();
+    if (raw === undefined || raw === "") return DEFAULT_SSE_MAX_LIFETIME_MS;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_SSE_MAX_LIFETIME_MS;
+    return Math.floor(parsed);
+  }
+
   private async handleStream(request: Request, url: URL): Promise<Response> {
     const handle = normalizeHandle(url.searchParams.get("handle"));
     if (!handle) return json({ error: { code: "invalid_handle", message: "handle is required" } }, 400);
@@ -391,7 +431,12 @@ export class WorkspaceHub {
     this.clients.set(client.id, client);
     this.ensureHeartbeat();
 
+    let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
+      if (lifetimeTimer !== undefined) {
+        clearTimeout(lifetimeTimer);
+        lifetimeTimer = undefined;
+      }
       if (client.dropped) return;
       client.dropped = true;
       this.clients.delete(client.id);
@@ -404,6 +449,7 @@ export class WorkspaceHub {
 
     request.signal.addEventListener("abort", cleanup);
     void writer.closed.then(cleanup, cleanup);
+    lifetimeTimer = setTimeout(cleanup, this.sseMaxLifetimeMs());
 
     const workspaceId = this.workspaceFor(url);
     this.state.waitUntil(this.replayAndAttach(client, handle, lastEventId, workspaceId));
@@ -552,6 +598,11 @@ export class WorkspaceHub {
         const to = (data as { to_handle?: unknown } | null)?.to_handle;
         if (typeof to !== "string" || to !== attachment.handle) continue;
       }
+      if (this.replaying.has(ws)) {
+        const buffer = this.replayBuffers.get(ws);
+        if (buffer) buffer.push({ frame, seq });
+        continue;
+      }
       try {
         ws.send(frame);
         delivered += 1;
@@ -650,8 +701,26 @@ export class WorkspaceHub {
       record.active_card_id,
       record.connected_agents ?? null,
     ]);
-    const previous = this.presenceWrites.get(handle);
     const nowMs = Date.now();
+    let previous = this.presenceWrites.get(handle);
+    if (!previous) {
+      const existing = await this.state.storage.get<PresenceRow>(`presence:${handle}`);
+      if (existing && typeof existing.updated_at === "string") {
+        const existingSignature = JSON.stringify([
+          existing.machine_id,
+          existing.status,
+          existing.repo ?? null,
+          existing.branch ?? null,
+          existing.active_card_id ?? null,
+          existing.connected_agents ?? null,
+        ]);
+        const existingAt = Date.parse(existing.updated_at);
+        if (Number.isFinite(existingAt)) {
+          previous = { at: existingAt, signature: existingSignature };
+          this.presenceWrites.set(handle, previous);
+        }
+      }
+    }
     if (!previous || previous.signature !== signature || nowMs - previous.at >= PRESENCE_WRITE_INTERVAL_MS) {
       await this.state.storage.put(`presence:${handle}`, record);
       this.presenceWrites.set(handle, { at: nowMs, signature });

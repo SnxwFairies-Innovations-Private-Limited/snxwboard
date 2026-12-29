@@ -69,6 +69,7 @@ import {
   handleGithubCallback,
   handleGithubStart,
   handleGoogleCallback,
+  getOwnerEmails,
   handleGoogleStart,
   webAppOrigin,
 } from "./oauth";
@@ -138,6 +139,7 @@ import {
   handleListDevices,
   handleRevokeDevice,
   handleSelfRevokeDevice,
+  closeDeviceStreams,
   clientIp,
   recordDeviceHeartbeat,
 } from "./device_auth";
@@ -254,11 +256,22 @@ async function cookieCsrfMiddleware(c: Context<AppEnv>, next: () => Promise<void
   if (!identity && c.req.path === "/v1/auth/logout" && method === "POST") {
     identity = (await authenticateRequest(c.req.raw, c.env)) ?? undefined;
   }
-  if (!identity || identity.auth_method !== "cookie") return next();
+  if (!identity) return next();
   const origin = c.req.header("origin")?.trim();
+  const hasCookie = Boolean(c.req.header("cookie")?.trim());
   const originAllowed =
     Boolean(origin) &&
     (origin === webAppOrigin(c.env) || parseAllowedOrigins(c.env.CORS_ALLOWED_ORIGINS).has(origin ?? ""));
+  let enforce = false;
+  if (identity.auth_method === "cookie") {
+    enforce = true;
+  } else if (identity.auth_method === "access") {
+    if (origin && !originAllowed) {
+      return jsonError(c, 403, "csrf_origin_mismatch", "Request origin is not allowed");
+    }
+    if (hasCookie) enforce = true;
+  }
+  if (!enforce) return next();
   if (!originAllowed) {
     return jsonError(c, 403, "csrf_origin_mismatch", "Request origin is not allowed");
   }
@@ -1321,6 +1334,14 @@ app.post("/v1/identities", async (c) => {
   }
   const tokenHash = token ? await sha256Hex(token) : null;
   const email = optionalString(body.email, 320);
+  const normalizedEmail = email ? email.toLowerCase() : null;
+  if (
+    normalizedEmail &&
+    identity.workspace_id !== "workspace" &&
+    getOwnerEmails(c.env).includes(normalizedEmail)
+  ) {
+    return jsonError(c, 403, "forbidden", "This email address is reserved");
+  }
   const now = nowIso();
   const id = newId("idn");
 
@@ -1333,7 +1354,7 @@ app.post("/v1/identities", async (c) => {
       ).bind(
         id,
         handle,
-        email ? email.toLowerCase() : null,
+        normalizedEmail,
         optionalString(body.display_name, 200),
         role,
         tokenHash,
@@ -1346,7 +1367,7 @@ app.post("/v1/identities", async (c) => {
         actor: identity.handle,
         action: "identity.create",
         subject: handle,
-        detail: { role, token_set: token !== null, email },
+        detail: { role, token_set: token !== null, email: normalizedEmail },
         workspace_id: identity.workspace_id,
       }),
     ]);
@@ -1364,10 +1385,10 @@ app.patch("/v1/identities/:handle", async (c) => {
   if (!handle) return jsonError(c, 400, "invalid_handle", "handle is invalid");
 
   const existing = await c.env.DB.prepare(
-    "SELECT id, role, email FROM identities WHERE handle = ? AND workspace_id = ?",
+    "SELECT id, role, email, board_view FROM identities WHERE handle = ? AND workspace_id = ?",
   )
     .bind(handle, identity.workspace_id)
-    .first<{ id: string; role: Role; email: string | null }>();
+    .first<{ id: string; role: Role; email: string | null; board_view: string }>();
   if (!existing) return jsonError(c, 404, "not_found", "Identity not found");
 
   const parsed = await readJsonObject(c);
@@ -1403,10 +1424,32 @@ app.patch("/v1/identities/:handle", async (c) => {
   if (body.email !== undefined) {
     const email = optionalString(body.email, 320);
     const normalisedEmail = email ? email.toLowerCase() : null;
-    sets.push("email = ?");
+    if (
+      identity.workspace_id !== "workspace" &&
+      normalisedEmail &&
+      getOwnerEmails(c.env).includes(normalisedEmail)
+    ) {
+      return jsonError(c, 403, "forbidden", "This email address is reserved");
+    }
+    sets.push("email = ?", "email_verified_at = NULL");
     binds.push(normalisedEmail);
-    changed.push("email");
+    changed.push("email", "email_verified_at");
     auditDetail.email = { from: existing.email, to: normalisedEmail };
+  }
+  let nextBoardView = existing.board_view;
+  if (body.board_view !== undefined) {
+    if (body.board_view !== "full" && body.board_view !== "company" && body.board_view !== "mine") {
+      return jsonError(c, 400, "invalid_board_view", "board_view must be full, company, or mine");
+    }
+    nextBoardView = body.board_view;
+    sets.push("board_view = ?");
+    binds.push(nextBoardView);
+    changed.push("board_view");
+    auditDetail.board_view = { from: existing.board_view, to: nextBoardView };
+  }
+  let nextRole = existing.role;
+  if (body.role !== undefined) {
+    nextRole = typeof body.role === "string" ? body.role as Role : existing.role;
   }
   if (body.display_name !== undefined) {
     sets.push("display_name = ?");
@@ -1451,6 +1494,19 @@ app.patch("/v1/identities/:handle", async (c) => {
         nowIso(),
       ),
     ]);
+    if (results[0]?.results?.[0]) {
+      const demoted = nextRole === "observer" || nextBoardView !== "full";
+      if (demoted) {
+        const ownedDevices = await c.env.DB.prepare(
+          "SELECT id FROM devices WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+        )
+          .bind(existing.id, identity.workspace_id)
+          .all<{ id: string }>();
+        for (const device of ownedDevices.results ?? []) {
+          await closeDeviceStreams(c.env, identity.workspace_id, device.id);
+        }
+      }
+    }
     return c.json({ identity: results[0]?.results?.[0] ?? null });
   } catch {
     return jsonError(c, 409, "conflict", "email or token is already in use");
@@ -1673,11 +1729,18 @@ async function scheduled(event: ScheduledController, env: Env, _ctx: ExecutionCo
       .bind(now.toISOString())
       .run();
     const retentionCutoff = new Date(now.getTime() - 30 * 86_400_000).toISOString();
-    await env.DB.prepare(
-      `DELETE FROM ops_events
-        WHERE seq IN (SELECT seq FROM ops_events WHERE received_at < ? LIMIT 1000)`,
-    )
-      .bind(retentionCutoff)
+    for (let batch = 0; batch < 25; batch += 1) {
+      const result = await env.DB.prepare(
+        `DELETE FROM ops_events
+          WHERE seq IN (SELECT seq FROM ops_events WHERE received_at < ? LIMIT 1000)`,
+      )
+        .bind(retentionCutoff)
+        .run();
+      if (Number(result.meta?.changes ?? 0) < 1000) break;
+    }
+    const quotaCutoff = new Date(now.getTime() - 7 * 86_400_000).toISOString().slice(0, 10);
+    await env.DB.prepare("DELETE FROM workspace_daily_quotas WHERE day < ?")
+      .bind(quotaCutoff)
       .run();
   }
 }

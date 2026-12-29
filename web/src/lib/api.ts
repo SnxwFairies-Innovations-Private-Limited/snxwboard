@@ -1391,6 +1391,23 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
 
         options.onStatusChange?.(retries === 0 ? 'connecting' : 'reconnecting');
 
+        const sseController = new AbortController();
+        const abortSseForClose = () => sseController.abort();
+        controller.signal.addEventListener('abort', abortSseForClose, { once: true });
+        let retryTimer: ReturnType<typeof setTimeout> | undefined;
+        let abortedForWsRetry = false;
+        if (
+          this.usesDefaultFetch &&
+          typeof WebSocket !== 'undefined' &&
+          nextWsAttemptAt > Date.now()
+        ) {
+          const delayMs = Math.max(50, nextWsAttemptAt - Date.now());
+          retryTimer = setTimeout(() => {
+            abortedForWsRetry = true;
+            sseController.abort();
+          }, delayMs);
+        }
+
         try {
           const headers = this.buildHeaders({
             Accept: 'text/event-stream',
@@ -1405,7 +1422,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
             method: 'GET',
             headers,
             credentials: this.getCredentials(),
-            signal: controller.signal,
+            signal: sseController.signal,
           });
 
           if (response.status === 401 || response.status === 403) {
@@ -1425,7 +1442,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
           const reader = response.body.getReader();
           const decoder = new TextDecoder('utf-8');
 
-          while (!closed && !controller.signal.aborted) {
+          while (!closed && !controller.signal.aborted && !sseController.signal.aborted) {
             const { value, done } = await reader.read();
             if (done) break;
             if (value) {
@@ -1440,10 +1457,16 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
           if (closed || controller.signal.aborted) {
             break;
           }
-          options.onError?.(err);
+          if (!abortedForWsRetry) {
+            options.onError?.(err);
+          }
+        } finally {
+          if (retryTimer !== undefined) clearTimeout(retryTimer);
+          controller.signal.removeEventListener('abort', abortSseForClose);
         }
 
         if (closed || controller.signal.aborted) break;
+        if (abortedForWsRetry) continue;
 
         retries += 1;
         if (retries > maxRetries) break;

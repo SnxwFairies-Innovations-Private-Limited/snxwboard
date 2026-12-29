@@ -119,7 +119,7 @@ export function isInteractiveBrowserIdentity(request: Request, identity: Identit
   return identity.auth_method === "cookie" || identity.auth_method === "access";
 }
 
-function normalizeIp(raw: string): string {
+function ipv6Groups(raw: string): number[] | null {
   let ip = raw.trim().toLowerCase();
   if (ip.startsWith("[")) {
     const end = ip.indexOf("]");
@@ -127,7 +127,7 @@ function normalizeIp(raw: string): string {
   }
   const zone = ip.indexOf("%");
   if (zone >= 0) ip = ip.slice(0, zone);
-  if (!ip.includes(":")) return ip || "unknown";
+  if (!ip.includes(":")) return null;
   const halves = ip.split("::");
   let groups: string[];
   if (halves.length === 2) {
@@ -138,17 +138,40 @@ function normalizeIp(raw: string): string {
   } else {
     groups = ip.split(":");
   }
-  const parsed = groups.slice(0, 4).map((group) => Number.parseInt(group, 16));
-  if (parsed.some((value) => !Number.isFinite(value) || value < 0 || value > 0xffff)) {
-    return ip;
+  const parsed = groups.map((group) => Number.parseInt(group, 16));
+  if (parsed.length < 4 || parsed.some((value) => !Number.isFinite(value) || value < 0 || value > 0xffff)) {
+    return null;
   }
-  return `${parsed.map((value) => value.toString(16)).join(":")}::/64`;
+  return parsed;
+}
+
+function normalizeIp(raw: string): string {
+  const groups = ipv6Groups(raw);
+  if (!groups) {
+    let ip = raw.trim().toLowerCase();
+    const zone = ip.indexOf("%");
+    if (zone >= 0) ip = ip.slice(0, zone);
+    return ip || "unknown";
+  }
+  return `${groups.slice(0, 4).map((value) => value.toString(16)).join(":")}::/64`;
+}
+
+function normalizeIp48(raw: string): string {
+  const groups = ipv6Groups(raw);
+  if (!groups) return normalizeIp(raw);
+  return `${groups.slice(0, 3).map((value) => value.toString(16)).join(":")}::/48`;
 }
 
 export function clientIp(request: Request): string {
   const cf = request.headers.get("cf-connecting-ip");
   if (!cf || !cf.trim()) return "unknown";
   return normalizeIp(cf);
+}
+
+function clientIp48(request: Request): string {
+  const cf = request.headers.get("cf-connecting-ip");
+  if (!cf || !cf.trim()) return "unknown";
+  return normalizeIp48(cf);
 }
 
 function requestApiOrigin(request: Request): string {
@@ -264,6 +287,16 @@ export async function handleDeviceStart(c: Context<AppEnv>): Promise<Response> {
   if (Number(ipPending?.c ?? 0) >= 5) {
     return deviceError(c, 429, "too_many_pending", "Too many pending device authorization requests from this network");
   }
+  const ip48 = clientIp48(c.req.raw);
+  const ip48Pending = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM device_auth_requests
+      WHERE client_ip48 = ? AND status = 'pending' AND expires_at > ?`,
+  )
+    .bind(ip48, now)
+    .first<{ c: number }>();
+  if (Number(ip48Pending?.c ?? 0) >= 20) {
+    return deviceError(c, 429, "too_many_pending", "Too many pending device authorization requests from this network");
+  }
 
   const deviceCode = randomHex(32);
   const deviceCodeHash = await sha256Hex(deviceCode);
@@ -276,8 +309,8 @@ export async function handleDeviceStart(c: Context<AppEnv>): Promise<Response> {
     `INSERT INTO device_auth_requests
        (device_code_hash, user_code_hash, user_code_prefix, device_name, machine_id, os, arch,
         status, interval_sec, last_polled_at, workspace_id, approved_by_identity_id, device_id,
-        grant_ciphertext, client_ip, created_at, approved_at, consumed_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, ?)`,
+        grant_ciphertext, client_ip, client_ip48, created_at, approved_at, consumed_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, ?)`,
   )
     .bind(
       deviceCodeHash,
@@ -289,6 +322,7 @@ export async function handleDeviceStart(c: Context<AppEnv>): Promise<Response> {
       arch,
       DEFAULT_POLL_INTERVAL_SEC,
       ip,
+      ip48,
       now,
       expiresAt,
     )
@@ -412,7 +446,7 @@ async function uniqueDeviceHandle(
   return `${base.slice(0, 46)}-${crypto.randomUUID().slice(0, 16)}`;
 }
 
-async function closeDeviceStreams(
+export async function closeDeviceStreams(
   env: Env,
   workspaceId: string,
   deviceId: string,
@@ -677,7 +711,7 @@ export async function handleDevicePoll(c: Context<AppEnv>): Promise<Response> {
   if (!serverKey) {
     return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
   }
-  const ipLimit = takeRateLimit(c.env, `device-poll-ip:${clientIp(c.req.raw)}`, "device_poll");
+  const ipLimit = takeRateLimit(c.env, `device-poll-ip:${clientIp(c.req.raw)}`, "device_poll_ip");
   if (ipLimit !== null) return rateLimitResponse(c, ipLimit);
 
   const parsed = await readJsonObject(c, 16 * 1024);
@@ -687,7 +721,7 @@ export async function handleDevicePoll(c: Context<AppEnv>): Promise<Response> {
     return deviceError(c, 400, "invalid_request", "device_code is required");
   }
   const codeHash = await sha256Hex(deviceCode);
-  const codeLimit = takeRateLimit(c.env, `device-poll-code:${codeHash}`, "device_poll");
+  const codeLimit = takeRateLimit(c.env, `device-poll-code:${codeHash}`, "device_poll_code");
   if (codeLimit !== null) return rateLimitResponse(c, codeLimit);
 
   const row = await c.env.DB.prepare("SELECT * FROM device_auth_requests WHERE device_code_hash = ?")
@@ -721,13 +755,6 @@ export async function handleDevicePoll(c: Context<AppEnv>): Promise<Response> {
     const minGapMs = Math.max(0, (row.interval_sec - 0.5) * 1000);
     if (Number.isFinite(last) && nowMs - last < minGapMs) {
       const nextInterval = Math.min(row.interval_sec + 5, 60);
-      await c.env.DB.prepare(
-        `UPDATE device_auth_requests
-            SET interval_sec = ?, last_polled_at = ?
-          WHERE device_code_hash = ? AND status = ?`,
-      )
-        .bind(nextInterval, now, codeHash, row.status)
-        .run();
       return deviceError(c, 400, "slow_down", "Polling too fast", { interval: nextInterval });
     }
   }
@@ -772,7 +799,10 @@ export async function resolveDeviceBearer(env: Env, token: string): Promise<Devi
   if (!token.startsWith(DEVICE_TOKEN_PREFIX)) return null;
   const hash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    "SELECT * FROM devices WHERE token_hash = ? AND revoked_at IS NULL",
+    `SELECT d.* FROM devices d
+       JOIN identities i ON i.id = d.owner_identity_id
+      WHERE d.token_hash = ? AND d.revoked_at IS NULL
+        AND i.role <> 'observer' AND i.board_view = 'full'`,
   )
     .bind(hash)
     .first<DeviceRow>();

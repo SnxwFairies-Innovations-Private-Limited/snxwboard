@@ -99,7 +99,10 @@ func (b *Bridge) drainInboxWSOnce(ctx context.Context) (bool, bool, error) {
 
 	progressed := false
 	for {
-		typ, data, err := conn.Read(sessionCtx)
+		readTimeout := wsPingInterval + 30*time.Second
+		readCtx, cancelRead := context.WithTimeout(sessionCtx, readTimeout)
+		typ, data, err := conn.Read(readCtx)
+		cancelRead()
 		if err != nil {
 			if ctx.Err() != nil {
 				return progressed, false, ctx.Err()

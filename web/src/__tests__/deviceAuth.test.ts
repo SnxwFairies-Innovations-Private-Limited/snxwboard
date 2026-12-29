@@ -386,7 +386,7 @@ describe('Hibernatable WebSocket inbox transport', () => {
     let streamCalls = 0;
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith('/v1/inbox/ws-ticket')) {
           ticketCalls += 1;
@@ -399,12 +399,12 @@ describe('Hibernatable WebSocket inbox transport', () => {
             new ReadableStream<Uint8Array>({
               start(controller) {
                 controller.enqueue(new TextEncoder().encode(':ok\n\n'));
-                setTimeout(() => {
+                init?.signal?.addEventListener('abort', () => {
                   try {
-                    controller.close();
+                    controller.error(new Error('sse aborted for ws retry'));
                   } catch {
                   }
-                }, 20);
+                });
               },
             }),
             { status: 200, headers: { 'content-type': 'text/event-stream' } },

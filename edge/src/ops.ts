@@ -390,6 +390,15 @@ export async function computeFactorySummary(env: Env, windowHours = 24, workspac
   };
 }
 
+const DEFAULT_DAILY_EVENTS_CAP = 10_000;
+const DEFAULT_DAILY_BYTES_CAP = 10 * 1024 * 1024;
+
+function parseDailyCap(raw: string | undefined, fallback: number): number {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return fallback;
+  return Number(trimmed);
+}
+
 function fixedLimitResponse(c: Context<AppEnv>, retryAfter: number): Response {
   c.header("retry-after", String(retryAfter));
   return jsonError(c, 429, "rate_limited", "Too many ops requests");
@@ -408,7 +417,7 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
     }
     const deviceLimit = takeFixedRateLimit(`ops:device:${device.id}`, 60);
     if (deviceLimit !== null) return fixedLimitResponse(c, deviceLimit);
-    const wsLimit = takeFixedRateLimit(`ops:ws:${device.workspace_id || "workspace"}`, 60);
+    const wsLimit = takeFixedRateLimit(`ops:ws:${device.workspace_id || "workspace"}`, 180);
     if (wsLimit !== null) return fixedLimitResponse(c, wsLimit);
     if (!deviceAuthServerKey(c.env)) {
       return jsonError(c, 503, "device_auth_not_configured", "Device authorization is not configured");
@@ -423,6 +432,8 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
   } else {
     const ipLimit = takeFixedRateLimit(`ops:ip:${clientIp(c.req.raw)}`, 60);
     if (ipLimit !== null) return fixedLimitResponse(c, ipLimit);
+    const wsLimit = takeFixedRateLimit(`ops:ws:${workspaceId}`, 180);
+    if (wsLimit !== null) return fixedLimitResponse(c, wsLimit);
     const configured = c.env.OPS_INGEST_SECRET;
     if (!configured || !configured.trim()) {
       return jsonError(c, 503, "ops_disabled", "Ops ingest is not configured on this deployment");
@@ -474,6 +485,33 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
   }
   const wsEventsLimit = takeFixedRateLimit(`ops:ws:${workspaceId}:events`, 500, events.length);
   if (wsEventsLimit !== null) return fixedLimitResponse(c, wsEventsLimit);
+
+  const eventsCap = parseDailyCap(c.env.OPS_DAILY_EVENTS_CAP, DEFAULT_DAILY_EVENTS_CAP);
+  const bytesCap = parseDailyCap(c.env.OPS_DAILY_BYTES_CAP, DEFAULT_DAILY_BYTES_CAP);
+  if (eventsCap !== 0 || bytesCap !== 0) {
+    const maxEvents = eventsCap === 0 ? Number.MAX_SAFE_INTEGER : eventsCap;
+    const maxBytes = bytesCap === 0 ? Number.MAX_SAFE_INTEGER : bytesCap;
+    if (events.length > maxEvents || plain.byteLength > maxBytes) {
+      return jsonError(c, 429, "quota_exceeded", "Daily workspace ops quota exceeded");
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    const quotaRow = await c.env.DB.prepare(
+      `INSERT INTO workspace_daily_quotas (workspace_id, day, ops_events, ops_bytes, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(workspace_id, day) DO UPDATE SET
+         ops_events = workspace_daily_quotas.ops_events + excluded.ops_events,
+         ops_bytes = workspace_daily_quotas.ops_bytes + excluded.ops_bytes,
+         updated_at = excluded.updated_at
+       WHERE workspace_daily_quotas.ops_events + excluded.ops_events <= ?
+         AND workspace_daily_quotas.ops_bytes + excluded.ops_bytes <= ?
+       RETURNING ops_events, ops_bytes`,
+    )
+      .bind(workspaceId, day, events.length, plain.byteLength, nowIso(), maxEvents, maxBytes)
+      .first();
+    if (!quotaRow) {
+      return jsonError(c, 429, "quota_exceeded", "Daily workspace ops quota exceeded");
+    }
+  }
 
   const statements = events.map((event) =>
     c.env.DB.prepare(

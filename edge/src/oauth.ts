@@ -199,27 +199,47 @@ async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | 
   const now = nowIso();
   if (isOwnerList) {
     const ownerRole = email === owners[0] ? "owner" : "admin";
-    const existing = await identityForWorkspaceEmail(env.DB, email, "workspace");
-    if (existing) {
-      await env.DB.prepare(
-        `UPDATE identities
-            SET email_verified_at = COALESCE(email_verified_at, ?), role = ?, updated_at = ?
-          WHERE id = ? AND workspace_id = 'workspace'`,
-      )
-        .bind(now, ownerRole, now, existing.id)
-        .run();
+    const existingRow = await env.DB.prepare(
+      "SELECT id, email_verified_at FROM identities WHERE email = ? AND workspace_id = 'workspace'",
+    )
+      .bind(email)
+      .first<{ id: string; email_verified_at: string | null }>();
+    if (existingRow) {
+      const firstVerification = existingRow.email_verified_at === null;
+      const statements = [
+        env.DB.prepare(
+          `UPDATE identities SET email_verified_at = NULL
+            WHERE email = ? AND workspace_id <> 'workspace' AND email_verified_at IS NOT NULL`,
+        ).bind(email),
+        env.DB.prepare(
+          `UPDATE identities
+              SET email_verified_at = ?, role = ?, updated_at = ?${firstVerification ? ", token_hash = NULL" : ""}
+            WHERE id = ? AND workspace_id = 'workspace'`,
+        ).bind(now, ownerRole, now, existingRow.id),
+      ];
+      if (firstVerification) {
+        statements.push(
+          env.DB.prepare("DELETE FROM identity_sessions WHERE identity_id = ?").bind(existingRow.id),
+          env.DB.prepare("DELETE FROM identity_invites WHERE identity_id = ?").bind(existingRow.id),
+        );
+      }
+      await env.DB.batch(statements);
       return identityForWorkspaceEmail(env.DB, email, "workspace");
     }
     const handle = await uniqueHandleFor(env, email);
     const identityId = newId("idn");
     try {
-      await env.DB.prepare(
-        `INSERT INTO identities
-           (id, handle, email, display_name, role, board_view, workspace_id, email_verified_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'full', 'workspace', ?, ?, ?)`,
-      )
-        .bind(identityId, handle, email, email.split("@")[0] ?? null, ownerRole, now, now, now)
-        .run();
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE identities SET email_verified_at = NULL
+            WHERE email = ? AND workspace_id <> 'workspace' AND email_verified_at IS NOT NULL`,
+        ).bind(email),
+        env.DB.prepare(
+          `INSERT INTO identities
+             (id, handle, email, display_name, role, board_view, workspace_id, email_verified_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'full', 'workspace', ?, ?, ?)`,
+        ).bind(identityId, handle, email, email.split("@")[0] ?? null, ownerRole, now, now, now),
+      ]);
     } catch {
       const raced = await identityForWorkspaceEmail(env.DB, email, "workspace");
       if (raced) return raced;

@@ -361,4 +361,151 @@ describe("auth", () => {
     });
     expect(rotatedRes.status).toBe(200);
   });
+
+  it("matches unverified default-workspace email for Cloudflare Access but never unverified other-workspace email", async () => {
+    const { env, db } = createTestContext();
+    const key = await generateRsaKeyPair("kid-access-email");
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://team.example.com/cdn-cgi/access/certs") {
+        return Response.json({ keys: [key.publicJwk] });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+    const configuredEnv: Env = {
+      ...env,
+      CF_ACCESS_TEAM_DOMAIN: "https://team.example.com",
+      CF_ACCESS_AUD: "aud-access-email",
+    };
+    const now = new Date().toISOString();
+    db.db
+      .prepare(
+        `INSERT INTO workspaces (id, slug, name, sandbox_enabled, created_at, updated_at)
+         VALUES ('ws_attacker', 'attacker', 'Attacker', 0, ?, ?)`,
+      )
+      .run(now, now);
+    db.db
+      .prepare(
+        `INSERT INTO identities (id, handle, email, role, workspace_id, email_verified_at, created_at, updated_at)
+         VALUES ('idn_default_unverified', '@default-unverified', 'default-unverified@example.com', 'owner', 'workspace', NULL, ?, ?)`,
+      )
+      .run(now, now);
+    db.db
+      .prepare(
+        `INSERT INTO identities (id, handle, email, role, workspace_id, email_verified_at, created_at, updated_at)
+         VALUES ('idn_attacker_unverified', '@attacker-unverified', 'attacker-unverified@example.com', 'owner', 'ws_attacker', NULL, ?, ?)`,
+      )
+      .run(now, now);
+
+    const claims = {
+      iss: "https://team.example.com",
+      aud: ["aud-access-email"],
+      exp: Math.floor(Date.now() / 1000) + 300,
+    };
+    const defaultJwt = await signJwt(
+      { alg: "RS256", kid: "kid-access-email" },
+      { ...claims, email: "default-unverified@example.com" },
+      key.privateKey,
+    );
+    const defaultRes = await call(app, configuredEnv, "/v1/cards", {
+      headers: { "cf-access-jwt-assertion": defaultJwt },
+    });
+    expect(defaultRes.status).toBe(200);
+    const me = await call(app, configuredEnv, "/v1/auth/me", {
+      headers: { "cf-access-jwt-assertion": defaultJwt },
+    });
+    expect(await me.json()).toMatchObject({
+      handle: "@default-unverified",
+      workspace_id: "workspace",
+      role: "owner",
+      auth_method: "access",
+    });
+
+    const attackerJwt = await signJwt(
+      { alg: "RS256", kid: "kid-access-email" },
+      { ...claims, email: "attacker-unverified@example.com" },
+      key.privateKey,
+    );
+    const attackerRes = await call(app, configuredEnv, "/v1/cards", {
+      headers: { "cf-access-jwt-assertion": attackerJwt },
+    });
+    expect(attackerRes.status).toBe(401);
+  });
+
+  it("enforces CSRF for browser Access cookie sessions while allowing header-only Access JWT mutations", async () => {
+    const { env, db } = createTestContext();
+    const owner = await seedIdentity(db, "@owner", "owner", undefined, "owner@example.com");
+    const key = await generateRsaKeyPair("kid-access-csrf");
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://team.example.com/cdn-cgi/access/certs") {
+        return Response.json({ keys: [key.publicJwk] });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+    const configuredEnv: Env = {
+      ...env,
+      CF_ACCESS_TEAM_DOMAIN: "https://team.example.com",
+      CF_ACCESS_AUD: "aud-access-csrf",
+      CORS_ALLOWED_ORIGINS: "https://board.example.com",
+    };
+    const jwt = await signJwt(
+      { alg: "RS256", kid: "kid-access-csrf" },
+      {
+        iss: "https://team.example.com",
+        aud: ["aud-access-csrf"],
+        exp: Math.floor(Date.now() / 1000) + 300,
+        email: "owner@example.com",
+      },
+      key.privateKey,
+    );
+    const baseHeaders = { "cf-access-jwt-assertion": jwt };
+    expect(owner.token).toBeTruthy();
+
+    const headerOnly = await call(app, configuredEnv, "/v1/cards", {
+      method: "POST",
+      headers: baseHeaders,
+      body: { title: "Header-only Access mutation" },
+    });
+    expect(headerOnly.status).toBe(200);
+
+    const cookieNoOrigin = await call(app, configuredEnv, "/v1/cards", {
+      method: "POST",
+      headers: { ...baseHeaders, cookie: "CF_Authorization=dummy" },
+      body: { title: "No origin" },
+    });
+    expect(cookieNoOrigin.status).toBe(403);
+    expect(((await cookieNoOrigin.json()) as { error: { code: string } }).error.code).toBe(
+      "csrf_origin_mismatch",
+    );
+
+    const cookieEvilOrigin = await call(app, configuredEnv, "/v1/cards", {
+      method: "POST",
+      headers: { ...baseHeaders, cookie: "CF_Authorization=dummy", origin: "https://evil.example.com" },
+      body: { title: "Evil origin" },
+    });
+    expect(cookieEvilOrigin.status).toBe(403);
+
+    const cookieNoCsrf = await call(app, configuredEnv, "/v1/cards", {
+      method: "POST",
+      headers: { ...baseHeaders, cookie: "CF_Authorization=dummy", origin: "https://board.example.com" },
+      body: { title: "Missing csrf" },
+    });
+    expect(cookieNoCsrf.status).toBe(403);
+    expect(((await cookieNoCsrf.json()) as { error: { code: string } }).error.code).toBe(
+      "csrf_header_required",
+    );
+
+    const cookieValid = await call(app, configuredEnv, "/v1/cards", {
+      method: "POST",
+      headers: {
+        ...baseHeaders,
+        cookie: "CF_Authorization=dummy",
+        origin: "https://board.example.com",
+        "x-snxw-csrf": "1",
+      },
+      body: { title: "Valid browser Access mutation" },
+    });
+    expect(cookieValid.status).toBe(200);
+  });
 });

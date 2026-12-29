@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -71,26 +72,53 @@ func ConfigFromEnv() Config {
 	}
 }
 
+func validateCloudURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("cloud URL is empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return errors.New("cloud URL is invalid")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(strings.Trim(parsed.Hostname(), "[]"))
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return nil
+		}
+	}
+	return errors.New("cloud URL must use https:// (or loopback http://)")
+}
+
 func LoadConfig(dir string) Config {
+	var cfg Config
 	fromEnv := ConfigFromEnv()
 	if fromEnv.CloudURL != "" || fromEnv.Token != "" || fromEnv.OpsSecret != "" ||
 		fromEnv.Handle != "" || fromEnv.MachineID != "" {
-		return fromEnv
+		cfg = fromEnv
+	} else {
+		if dir == "" {
+			return Config{}
+		}
+		env, err := config.LoadCloudEnv(dir)
+		if err != nil {
+			return Config{}
+		}
+		cfg = Config{
+			CloudURL:  strings.TrimSpace(env.CloudURL),
+			Token:     strings.TrimSpace(env.CloudToken),
+			OpsSecret: strings.TrimSpace(env.OpsSecret),
+			Handle:    strings.TrimSpace(env.Handle),
+			MachineID: strings.TrimSpace(env.MachineID),
+		}
 	}
-	if dir == "" {
+	if cfg.CloudURL != "" && validateCloudURL(cfg.CloudURL) != nil {
 		return Config{}
 	}
-	env, err := config.LoadCloudEnv(dir)
-	if err != nil {
-		return Config{}
-	}
-	return Config{
-		CloudURL:  strings.TrimSpace(env.CloudURL),
-		Token:     strings.TrimSpace(env.CloudToken),
-		OpsSecret: strings.TrimSpace(env.OpsSecret),
-		Handle:    strings.TrimSpace(env.Handle),
-		MachineID: strings.TrimSpace(env.MachineID),
-	}
+	return cfg
 }
 
 func (c Config) Enabled() bool {
@@ -226,6 +254,9 @@ func nextBackoff(curr, initial, max time.Duration) time.Duration {
 
 func New(cfg Config, opts Options) *Bridge {
 	if !cfg.Enabled() {
+		return nil
+	}
+	if err := validateCloudURL(cfg.CloudURL); err != nil {
 		return nil
 	}
 	applyConfigDefaults(&cfg)
@@ -517,6 +548,35 @@ type pendingOpsEvent struct {
 	attempts int
 }
 
+type rateLimitError struct {
+	retryAfter time.Duration
+	message    string
+}
+
+func (e *rateLimitError) Error() string { return e.message }
+
+type unauthorizedError struct {
+	message string
+}
+
+func (e *unauthorizedError) Error() string { return e.message }
+
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(trimmed); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(trimmed); err == nil {
+		if wait := at.Sub(now); wait > 0 {
+			return wait
+		}
+	}
+	return 0
+}
+
 func (b *Bridge) outboundLoop(ctx context.Context) {
 	ticker := time.NewTicker(b.cfg.FlushInterval)
 	defer ticker.Stop()
@@ -550,8 +610,32 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 
 			unsent, err := b.sendPendingOpsEvents(ctx, chunk)
 			if err != nil {
+				var limited *rateLimitError
+				if errors.As(err, &limited) {
+					if ctx.Err() == nil {
+						b.log.Warn("cloud ops events rate limited", "count", len(unsent), "retry_after", limited.retryAfter)
+					}
+					rebuilt := make([]pendingOpsEvent, 0, len(unsent)+len(rest))
+					rebuilt = append(rebuilt, unsent...)
+					rebuilt = append(rebuilt, rest...)
+					pending = rebuilt
+					trimPending()
+					backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
+					wait := limited.retryAfter
+					if wait <= 0 {
+						wait = backoff
+					}
+					nextAllowed = b.now().Add(wait)
+					return
+				}
+				var unauthorized *unauthorizedError
+				isUnauthorized := errors.As(err, &unauthorized)
 				if ctx.Err() == nil {
-					b.log.Warn("cloud ops events post failed", "count", len(unsent), "err", err)
+					if isUnauthorized {
+						b.log.Error("cloud token rejected; run snxw login to re-authenticate", "count", len(unsent))
+					} else {
+						b.log.Warn("cloud ops events post failed", "count", len(unsent), "err", err)
+					}
 				}
 				kept := make([]pendingOpsEvent, 0, len(unsent))
 				exhausted := 0
@@ -572,6 +656,9 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 				trimPending()
 
 				backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
+				if isUnauthorized && len(chunk) > 0 && chunk[len(chunk)-1].attempts >= 2 {
+					backoff = b.cfg.ReconnectMax
+				}
 				nextAllowed = b.now().Add(backoff)
 				return
 			}
@@ -682,10 +769,19 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		return b.dropOrSplit(ctx, items, "http_413")
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return items, &rateLimitError{
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), b.now()),
+			message:    "POST /v1/ops/events: rate limited (429)",
+		}
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return bumpAttempts(items), &unauthorizedError{
+			message: "POST /v1/ops/events: unauthorized (401) — run snxw login to re-authenticate",
+		}
+	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
-		resp.StatusCode != http.StatusRequestTimeout &&
-		resp.StatusCode != http.StatusTooManyRequests &&
-		resp.StatusCode != http.StatusUnauthorized {
+		resp.StatusCode != http.StatusRequestTimeout {
 		b.recordDropped(len(items), fmt.Sprintf("http_%d", resp.StatusCode))
 		return nil, nil
 	}

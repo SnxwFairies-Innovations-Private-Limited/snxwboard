@@ -67,8 +67,7 @@ INSERT INTO ops_events_new (seq, workspace_id, id, type, source, payload, receiv
 SELECT seq, 'workspace', id, type, source, payload, received_at FROM ops_events;
 DROP TABLE ops_events;
 ALTER TABLE ops_events_new RENAME TO ops_events;
-CREATE INDEX idx_ops_events_type ON ops_events(type, seq);
-CREATE INDEX idx_ops_events_received ON ops_events(received_at, seq);
+CREATE INDEX idx_ops_events_received ON ops_events(received_at);
 CREATE INDEX idx_ops_events_workspace_seq ON ops_events(workspace_id, seq);
 
 CREATE TABLE ops_digests_new (
@@ -214,6 +213,7 @@ CREATE TABLE device_auth_requests (
   device_id             TEXT,
   grant_ciphertext      TEXT,
   client_ip             TEXT NOT NULL DEFAULT '',
+  client_ip48           TEXT NOT NULL DEFAULT '',
   created_at            TEXT NOT NULL,
   approved_at           TEXT,
   consumed_at           TEXT,
@@ -222,3 +222,13 @@ CREATE TABLE device_auth_requests (
 CREATE INDEX idx_device_auth_user_code ON device_auth_requests(user_code_hash);
 CREATE INDEX idx_device_auth_expires ON device_auth_requests(expires_at);
 CREATE INDEX idx_device_auth_ip ON device_auth_requests(client_ip, status);
+CREATE INDEX idx_device_auth_ip48 ON device_auth_requests(client_ip48, status);
+
+CREATE TABLE workspace_daily_quotas (
+  workspace_id TEXT NOT NULL,
+  day          TEXT NOT NULL,
+  ops_events   INTEGER NOT NULL DEFAULT 0,
+  ops_bytes    INTEGER NOT NULL DEFAULT 0,
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, day)
+);

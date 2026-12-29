@@ -179,6 +179,20 @@ export async function identityForEmail(db: D1Database, email: string): Promise<I
   return toIdentity(row);
 }
 
+export async function identityForAccessEmail(db: D1Database, email: string): Promise<Identity | null> {
+  const normalized = email.toLowerCase();
+  const verified = await db
+    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.email = ? AND i.email_verified_at IS NOT NULL`)
+    .bind(normalized)
+    .first<IdentityRow>();
+  if (verified) return toIdentity(verified);
+  const defaultWorkspace = await db
+    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.email = ? AND i.workspace_id = 'workspace'`)
+    .bind(normalized)
+    .first<IdentityRow>();
+  return toIdentity(defaultWorkspace);
+}
+
 export async function identityForWorkspaceEmail(
   db: D1Database,
   email: string,
@@ -348,7 +362,7 @@ export async function authenticateRequest(request: Request, env: Env): Promise<I
     const verified = await verifyAccessJwt(accessJwt, env);
     if (verified) {
       if (verified.email) {
-        const identity = await identityForEmail(env.DB, verified.email);
+        const identity = await identityForAccessEmail(env.DB, verified.email);
         if (identity) return { ...identity, auth_method: "access" };
       }
       return isSnxwboxStaging(env) ? identityForStagingVisitor(env) : null;

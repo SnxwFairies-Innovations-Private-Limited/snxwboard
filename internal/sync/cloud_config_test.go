@@ -148,3 +148,31 @@ func TestCloudBridgePresenceIncludesConnectedAgents(t *testing.T) {
 		t.Fatalf("connected_agents = %v, want [claude codex]", payload.ConnectedAgents)
 	}
 }
+
+func TestCloudConfigRejectsNonLoopbackHTTPURL(t *testing.T) {
+	clearCloudEnv(t)
+	t.Setenv("SNXW_CLOUD_URL", "http://api.example.com")
+	t.Setenv("SNXW_CLOUD_TOKEN", "snxd_token")
+	t.Setenv("SNXW_OPS_SECRET", "ops_secret")
+	t.Setenv("SNXW_HANDLE", "@laptop")
+	t.Setenv("SNXW_MACHINE_ID", "machine-1")
+	if cfg := LoadConfig(t.TempDir()); cfg.Enabled() {
+		t.Fatalf("non-loopback http URL must be rejected: %+v", cfg)
+	}
+	if bridge := New(Config{
+		CloudURL:  "http://api.example.com",
+		Token:     "snxd_token",
+		OpsSecret: "ops_secret",
+		Handle:    "@laptop",
+		MachineID: "machine-1",
+	}, Options{Logger: discardLogger()}); bridge != nil {
+		t.Fatal("New must reject non-loopback http URL")
+	}
+	for _, raw := range []string{"http://localhost:8787", "http://127.0.0.1:8787", "https://api.example.com"} {
+		t.Setenv("SNXW_CLOUD_URL", raw)
+		cfg := LoadConfig(t.TempDir())
+		if !cfg.Enabled() {
+			t.Fatalf("expected %q to be accepted", raw)
+		}
+	}
+}

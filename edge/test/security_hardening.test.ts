@@ -275,30 +275,34 @@ describe("security hardening regressions", () => {
     )!;
     expect(attackerRow.workspace_id).toMatch(/^ws_/);
 
-    for (const body of [
-      {
+    const spoofVictim = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(attackerCookie),
+      body: {
         handle: "@spoof-victim",
         email: "victim@corp.com",
         role: "builder",
         email_verified_at: new Date().toISOString(),
       },
-      { handle: "@spoof-owner", email: "owner@example.com", role: "builder" },
-    ]) {
-      const res = await call(app, env, "/v1/identities", {
-        method: "POST",
-        headers: csrfHeaders(attackerCookie),
-        body,
-      });
-      expect(res.status).toBe(200);
-    }
-    for (const handle of ["@spoof-victim", "@spoof-owner"]) {
-      const row = ctx.db.one<{ email_verified_at: string | null; workspace_id: string }>(
-        "SELECT email_verified_at, workspace_id FROM identities WHERE handle = ?",
-        handle,
-      )!;
-      expect(row.email_verified_at).toBeNull();
-      expect(row.workspace_id).toBe(attackerRow.workspace_id);
-    }
+    });
+    expect(spoofVictim.status).toBe(200);
+    const spoofOwner = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(attackerCookie),
+      body: { handle: "@spoof-owner", email: "owner@example.com", role: "builder" },
+    });
+    expect(spoofOwner.status).toBe(403);
+    expect(((await spoofOwner.json()) as { error: { message: string } }).error.message).toContain(
+      "reserved",
+    );
+    const spoofRow = ctx.db.one<{ email_verified_at: string | null; workspace_id: string }>(
+      "SELECT email_verified_at, workspace_id FROM identities WHERE handle = '@spoof-victim'",
+    )!;
+    expect(spoofRow.email_verified_at).toBeNull();
+    expect(spoofRow.workspace_id).toBe(attackerRow.workspace_id);
+    expect(
+      ctx.db.one("SELECT id FROM identities WHERE handle = '@spoof-owner'"),
+    ).toBeUndefined();
 
     const victimCookie = await oauthSignIn(env, "victim@corp.com");
     const victim = ctx.db.one<{
@@ -340,6 +344,118 @@ describe("security hardening regressions", () => {
       workspace_id: "workspace",
       role: "owner",
     });
+  });
+
+  it("nulls email_verified_at on PATCH and keeps owner email reserved outside default workspace", async () => {
+    const ctx = createTestContext();
+    const env = {
+      ...deviceEnv(ctx.env),
+      HOSTED_MULTI_TENANT: "true",
+      OWNER_EMAILS: "owner@example.com",
+      GOOGLE_CLIENT_ID: "google-client-id",
+      GOOGLE_CLIENT_SECRET: "google-client-secret",
+    } as Env;
+    const aliceCookie = await oauthSignIn(env, "alice@example.com");
+    const aliceRow = ctx.db.one<{ id: string; workspace_id: string; handle: string }>(
+      "SELECT id, workspace_id, handle FROM identities WHERE email = 'alice@example.com'",
+    )!;
+    expect(aliceRow.workspace_id).not.toBe("workspace");
+
+    const patchEmail = await call(app, env, `/v1/identities/${encodeURIComponent(aliceRow.handle)}`, {
+      method: "PATCH",
+      headers: csrfHeaders(aliceCookie),
+      body: { email: "victim@corp.com" },
+    });
+    expect(patchEmail.status).toBe(200);
+    const patched = ctx.db.one<{ email: string; email_verified_at: string | null; workspace_id: string }>(
+      "SELECT email, email_verified_at, workspace_id FROM identities WHERE id = ?",
+      aliceRow.id,
+    )!;
+    expect(patched.email).toBe("victim@corp.com");
+    expect(patched.email_verified_at).toBeNull();
+    expect(patched.workspace_id).toBe(aliceRow.workspace_id);
+
+    const victimCookie = await oauthSignIn(env, "victim@corp.com");
+    const victimRow = ctx.db.one<{ workspace_id: string; email_verified_at: string | null }>(
+      "SELECT workspace_id, email_verified_at FROM identities WHERE email = 'victim@corp.com' AND email_verified_at IS NOT NULL",
+    )!;
+    expect(victimRow.workspace_id).toMatch(/^ws_/);
+    expect(victimRow.workspace_id).not.toBe(aliceRow.workspace_id);
+    expect((await call(app, env, "/v1/auth/me", { headers: { cookie: victimCookie } })).status).toBe(200);
+
+    const teammate = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(aliceCookie),
+      body: { handle: "@teammate", email: "teammate@example.com", role: "builder" },
+    });
+    expect(teammate.status).toBe(200);
+    const patchReserved = await call(app, env, "/v1/identities/@teammate", {
+      method: "PATCH",
+      headers: csrfHeaders(aliceCookie),
+      body: { email: "owner@example.com" },
+    });
+    expect(patchReserved.status).toBe(403);
+    expect(((await patchReserved.json()) as { error: { message: string } }).error.message).toContain(
+      "reserved",
+    );
+
+    const ownerCookie = await oauthSignIn(env, "owner@example.com");
+    const ownerMe = await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } });
+    expect(await ownerMe.json()).toMatchObject({ workspace_id: "workspace", role: "owner" });
+  });
+
+  it("clears pre-seeded owner token, sessions, and invites on first verified owner login", async () => {
+    const ctx = createTestContext();
+    const env = {
+      ...deviceEnv(ctx.env),
+      HOSTED_MULTI_TENANT: "true",
+      OWNER_EMAILS: "owner@example.com",
+      GOOGLE_CLIENT_ID: "google-client-id",
+      GOOGLE_CLIENT_SECRET: "google-client-secret",
+    } as Env;
+    const admin = await seedIdentity(ctx.db, "@admin", "owner", undefined, "admin@example.com");
+    const oldToken = "known-admin-created-builder-token-123456";
+    const created = await call(app, env, "/v1/identities", {
+      method: "POST",
+      token: admin.token,
+      body: {
+        handle: "@preowner",
+        email: "owner@example.com",
+        role: "builder",
+        token: oldToken,
+      },
+    });
+    expect(created.status).toBe(200);
+    const pre = ctx.db.one<{ id: string; token_hash: string | null; email_verified_at: string | null }>(
+      "SELECT id, token_hash, email_verified_at FROM identities WHERE handle = '@preowner'",
+    )!;
+    expect(pre.token_hash).toBeTruthy();
+    expect(pre.email_verified_at).toBeNull();
+    const now = new Date().toISOString();
+    ctx.db.db
+      .prepare("INSERT INTO identity_sessions (token_hash, identity_id, created_at, expires_at) VALUES ('sess_pre', ?, ?, ?)")
+      .run(pre.id, now, new Date(Date.now() + 86_400_000).toISOString());
+    ctx.db.db
+      .prepare("INSERT INTO identity_invites (code_hash, identity_id, created_by, created_at, expires_at) VALUES ('inv_pre', ?, '@admin', ?, ?)")
+      .run(pre.id, now, new Date(Date.now() + 86_400_000).toISOString());
+    expect((await call(app, env, "/v1/cards", { token: oldToken })).status).toBe(200);
+
+    const ownerCookie = await oauthSignIn(env, "owner@example.com");
+    const ownerRow = ctx.db.one<{ role: string; workspace_id: string; token_hash: string | null; email_verified_at: string | null }>(
+      "SELECT role, workspace_id, token_hash, email_verified_at FROM identities WHERE email = 'owner@example.com' AND email_verified_at IS NOT NULL",
+    )!;
+    expect(ownerRow.role).toBe("owner");
+    expect(ownerRow.workspace_id).toBe("workspace");
+    expect(ownerRow.token_hash).toBeNull();
+    expect(ownerRow.email_verified_at).not.toBeNull();
+    expect(
+      ctx.db.query("SELECT token_hash FROM identity_sessions WHERE identity_id = ?", pre.id),
+    ).toHaveLength(0);
+    expect(
+      ctx.db.query("SELECT code_hash FROM identity_invites WHERE identity_id = ?", pre.id),
+    ).toHaveLength(0);
+    expect((await call(app, env, "/v1/cards", { token: oldToken })).status).toBe(401);
+    expect((await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } })).status).toBe(200);
   });
 
   it("enforces global CSRF on cookie-authenticated mutations including logout and MCP", async () => {
@@ -589,6 +705,30 @@ describe("security hardening regressions", () => {
     expect(((await capped.json()) as { error: { code: string } }).error.code).toBe("too_many_pending");
   });
 
+  it("caps pending device starts per IPv6 /48 bucket across /64 subnets", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    let machine = 0;
+    for (let subnet = 0; subnet < 4; subnet += 1) {
+      for (let host = 1; host <= 5; host += 1) {
+        machine += 1;
+        const res = await call(app, env, "/v1/auth/device/start", {
+          method: "POST",
+          headers: { "cf-connecting-ip": `2001:db8:aaaa:${subnet.toString(16)}::${host}` },
+          body: { device_name: `Laptop ${machine}`, machine_id: `machine-48-${machine}` },
+        });
+        expect(res.status).toBe(200);
+      }
+    }
+    const capped = await call(app, env, "/v1/auth/device/start", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "2001:db8:aaaa:5::1" },
+      body: { device_name: "Laptop 21", machine_id: "machine-48-21" },
+    });
+    expect(capped.status).toBe(429);
+    expect(((await capped.json()) as { error: { code: string } }).error.code).toBe("too_many_pending");
+  });
+
   it("restricts connected device listing to privileged identities", async () => {
     const ctx = createTestContext();
     const env = deviceEnv(ctx.env);
@@ -636,29 +776,90 @@ describe("security hardening regressions", () => {
     expect(((await bTasks.json()) as { tasks: unknown[] }).tasks).toEqual([]);
   });
 
-  it("prunes ops events older than 30 days during the hourly scheduled maintenance window", async () => {
+  it("catches up ops retention across batches and prunes old daily quotas in scheduled maintenance", async () => {
     const ctx = createTestContext();
     const env = deviceEnv(ctx.env);
-    const old = new Date(Date.now() - 31 * 86_400_000).toISOString();
-    const fresh = new Date().toISOString();
+    const now = new Date("2026-12-29T10:00:30.000Z");
+    const old = new Date(now.getTime() - 31 * 86_400_000).toISOString();
+    const fresh = now.toISOString();
+    ctx.db.db.exec("BEGIN");
+    const insert = ctx.db.db.prepare(
+      `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
+       VALUES ('workspace', ?, 'deploy', 'test', '{}', ?)`,
+    );
+    for (let i = 0; i < 1205; i += 1) insert.run(`evt_old_${i}`, old);
+    insert.run("evt_fresh", fresh);
+    ctx.db.db.exec("COMMIT");
     ctx.db.db
       .prepare(
-        `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
-         VALUES ('workspace', 'evt_old', 'deploy', 'test', '{}', ?)`,
+        "INSERT INTO workspace_daily_quotas (workspace_id, day, ops_events, ops_bytes, updated_at) VALUES ('workspace','2026-12-01',1,1,?)",
       )
       .run(old);
     ctx.db.db
       .prepare(
-        `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
-         VALUES ('workspace', 'evt_fresh', 'deploy', 'test', '{}', ?)`,
+        "INSERT INTO workspace_daily_quotas (workspace_id, day, ops_events, ops_bytes, updated_at) VALUES ('workspace','2026-12-29',1,1,?)",
       )
       .run(fresh);
-    const now = new Date("2026-12-29T10:00:30.000Z");
     await worker.scheduled(
       { cron: "*/5 * * * *", scheduledTime: now.getTime(), noRetry() {} } as unknown as ScheduledController,
       env,
       { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
     );
     expect(ctx.db.query("SELECT id FROM ops_events").map((row) => (row as { id: string }).id)).toEqual(["evt_fresh"]);
+    expect(ctx.db.query("SELECT day FROM workspace_daily_quotas")).toEqual([{ day: "2026-12-29" }]);
+  });
+
+  it("demoting an owner to observer closes device sockets and blocks ops ingest immediately", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await cookieOwner(ctx, env, "@owner");
+      const secondOwner = await cookieOwner(ctx, env, "@owner2");
+      const { device, grant } = await createDevice(env, owner.cookie);
+
+      const opened = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(device.handle)}`,
+        { headers: { upgrade: "websocket" }, token: grant.cloud_token },
+      );
+      expect(opened.status).toBe(101);
+      const socket = ctx.state.sockets[0] as FakeWebSocket;
+
+      const demote = await call(app, env, "/v1/identities/@owner", {
+        method: "PATCH",
+        headers: csrfHeaders(secondOwner.cookie),
+        body: { role: "observer" },
+      });
+      expect(demote.status).toBe(200);
+      expect(socket.closed).toEqual({ code: 4001, reason: "access changed" });
+
+      const body = JSON.stringify({ events: [{ id: "evt_demoted", type: "deploy" }] });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const key = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(grant.ops_secret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const sigBuf = await crypto.subtle.sign(
+        "HMAC",
+        key,
+        new TextEncoder().encode(`${timestamp}.${body}`),
+      );
+      const signature = [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const ops = await call(app, env, "/v1/ops/events", {
+        method: "POST",
+        token: grant.cloud_token,
+        headers: { "x-ops-timestamp": timestamp, "x-ops-signature": `sha256=${signature}` },
+        body: JSON.parse(body),
+      });
+      expect(ops.status).toBe(401);
+      expect((await call(app, env, "/v1/cards", { token: grant.cloud_token })).status).toBe(401);
+    } finally {
+      restorePair();
+    }
   });
 });

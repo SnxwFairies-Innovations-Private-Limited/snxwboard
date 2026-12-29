@@ -232,6 +232,40 @@ describe("ops ingest", () => {
     expect(response.status).toBe(413);
   });
 
+  it("enforces durable daily per-workspace event and byte quotas", async () => {
+    const { env: baseEnv, db } = createTestContext();
+    const env = { ...baseEnv, OPS_DAILY_EVENTS_CAP: "2", OPS_DAILY_BYTES_CAP: "1000000" } as Env;
+    const twoEvents = bytesOf(
+      JSON.stringify({ events: [{ id: "quota_1", type: "deploy" }, { id: "quota_2", type: "deploy" }] }),
+    );
+    expect((await postOps(env, twoEvents, { ip: "198.51.100.51" })).status).toBe(200);
+    const oneEvent = bytesOf(JSON.stringify({ events: [{ id: "quota_3", type: "deploy" }] }));
+    const limited = await postOps(env, oneEvent, { ip: "198.51.100.52" });
+    expect(limited.status).toBe(429);
+    expect(((await limited.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+    expect(db.one<{ ops_events: number }>("SELECT ops_events FROM workspace_daily_quotas WHERE workspace_id = 'workspace'")?.ops_events).toBe(2);
+
+    const { env: byteBase, db: byteDb } = createTestContext();
+    const byteEnv = { ...byteBase, OPS_DAILY_EVENTS_CAP: "0", OPS_DAILY_BYTES_CAP: "12" } as Env;
+    const oversized = bytesOf(JSON.stringify({ events: [{ id: "quota_b1", type: "deploy" }] }));
+    const byteLimited = await postOps(byteEnv, oversized, { ip: "198.51.100.53" });
+    expect(byteLimited.status).toBe(429);
+    expect(((await byteLimited.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+    expect(byteDb.query("SELECT * FROM workspace_daily_quotas")).toHaveLength(0);
+  });
+
+  it("does not count cached quota rejections against events when quota is disabled", async () => {
+    const { env: baseEnv } = createTestContext();
+    const env = {
+      ...baseEnv,
+      OPS_DAILY_EVENTS_CAP: "0",
+      OPS_DAILY_BYTES_CAP: "0",
+    } as Env;
+    const body = bytesOf(JSON.stringify({ events: [{ id: "quota_disabled_1", type: "deploy" }] }));
+    const res = await postOps(env, body, { ip: "198.51.100.54" });
+    expect(res.status).toBe(200);
+  });
+
   it("falls back to global ops secret for a non-device bearer header", async () => {
     const { env, db } = createTestContext();
     const body = bytesOf(JSON.stringify({ events: [{ id: "evt_legacy_bearer", type: "deploy" }] }));

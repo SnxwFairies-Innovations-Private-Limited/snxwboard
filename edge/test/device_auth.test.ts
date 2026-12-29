@@ -287,12 +287,17 @@ describe("RFC 8628 device authorization", () => {
     expect(await tooFast.json()).toMatchObject({
       error: { code: "slow_down", interval: 10 },
     });
-    const row = ctx.db.one<{ interval_sec: number; last_polled_at: string | null }>(
+    const rowBefore = ctx.db.one<{ interval_sec: number; last_polled_at: string | null }>(
       "SELECT interval_sec, last_polled_at FROM device_auth_requests WHERE device_code_hash = ?",
       await sha256Hex(first.device_code),
     )!;
-    expect(row.interval_sec).toBe(10);
-    expect(row.last_polled_at).toBeTruthy();
+    const slowRow = ctx.db.one<{ interval_sec: number; last_polled_at: string | null }>(
+      "SELECT interval_sec, last_polled_at FROM device_auth_requests WHERE device_code_hash = ?",
+      await sha256Hex(first.device_code),
+    )!;
+    expect(slowRow.interval_sec).toBe(5);
+    expect(slowRow.last_polled_at).toBe(rowBefore.last_polled_at);
+    expect(rowBefore.last_polled_at).toBeTruthy();
 
     ctx.db.db
       .prepare("UPDATE device_auth_requests SET last_polled_at = ? WHERE device_code_hash = ?")

@@ -26,6 +26,9 @@ export interface Env {
   OPS_INGEST_SECRET?: string;
   HOSTED_MULTI_TENANT?: string;
   SANDBOX_ENABLED?: string;
+  SSE_MAX_LIFETIME_MS?: string;
+  OPS_DAILY_EVENTS_CAP?: string;
+  OPS_DAILY_BYTES_CAP?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   SANDBOX_DISPATCH_URL?: string;
   SANDBOX_DISPATCH_SECRET?: string;
