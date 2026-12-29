@@ -5,6 +5,7 @@ import { SESSION_TOKEN_PREFIX, isPrivileged, parseBearer, sha256Hex } from "./au
 import { auditStmt, hubStub } from "./core";
 import { newId, nowIso } from "./http";
 import { TaskError, oneOf, requiredText, respond, respondWithBody } from "./tasks";
+import { parseMaxIdentities } from "./quotas";
 
 const DAY_MS = 86_400_000;
 const INVITE_DAYS = 7;
@@ -66,10 +67,19 @@ export async function closeStreams(
   await hubStub(env, workspaceId).fetch(url.toString(), { method: "DELETE" });
 }
 
+export async function closeIdentityStreams(
+  env: Env,
+  workspaceId: string,
+  identityId: string,
+): Promise<void> {
+  const url = new URL("https://workspace-hub/streams");
+  url.searchParams.set("identity_id", identityId);
+  await hubStub(env, workspaceId).fetch(url.toString(), { method: "DELETE" });
+}
+
 export async function revokeIdentityAccess(
   env: Env,
   identityId: string,
-  handle: string,
   workspaceId = "workspace",
 ): Promise<void> {
   const devices = await env.DB.prepare(
@@ -78,7 +88,7 @@ export async function revokeIdentityAccess(
     .bind(identityId, workspaceId)
     .all<{ id: string }>();
   await env.DB.batch(revokeAccessStmts(env, identityId, workspaceId));
-  await closeStreams(env, handle, workspaceId, null, identityId);
+  await closeIdentityStreams(env, workspaceId, identityId);
   for (const device of devices.results ?? []) {
     await closeStreams(env, null, workspaceId, device.id);
   }
@@ -148,6 +158,17 @@ async function createMember(
     .bind(workspaceId, person)
     .first();
   if (!known) throw new TaskError(404, "not_found", "Add this person to the team first");
+  const identityCap = parseMaxIdentities(env.MAX_IDENTITIES_PER_WORKSPACE);
+  if (identityCap > 0) {
+    const count = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM identities WHERE workspace_id = ?",
+    )
+      .bind(workspaceId)
+      .first<{ c: number }>();
+    if (Number(count?.c ?? 0) >= identityCap) {
+      throw new TaskError(429, "identity_limit_reached", "Workspace identity limit reached");
+    }
+  }
   const slug = person.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "member";
   const taken = await env.DB.prepare("SELECT 1 AS found FROM identities WHERE handle = ?").bind(`@${slug}`).first();
   const handle = taken ? `@${slug}-${crypto.randomUUID().slice(0, 6)}` : `@${slug}`;
@@ -169,14 +190,14 @@ async function setAccess(env: Env, identity: Identity, body: Record<string, unkn
   const [existing] = await listMembers(env, ws, person);
   const member = existing ? await requireMember(env, ws, person) : null;
   if (access === "none") {
-    if (member) await revokeIdentityAccess(env, member.id, member.handle, ws);
+    if (member) await revokeIdentityAccess(env, member.id, ws);
   } else if (member) {
     await env.DB.prepare(
       "UPDATE identities SET board_view = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
     )
       .bind(access, nowIso(), member.id, ws)
       .run();
-    await closeStreams(env, member.handle, ws, null, member.id);
+    await closeIdentityStreams(env, ws, member.id);
   }
   const current = member ?? (access === "none" ? null : await createMember(env, ws, person, access));
   await auditStmt(env.DB, {

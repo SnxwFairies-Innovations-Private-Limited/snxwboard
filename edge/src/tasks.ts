@@ -47,7 +47,7 @@ const ID_RE = /^[\w.~:-]{1,120}$/;
 
 export class TaskError extends Error {
   constructor(
-    readonly status: 400 | 403 | 404 | 409,
+    readonly status: 400 | 403 | 404 | 409 | 429,
     readonly code: string,
     message: string,
   ) {
@@ -929,7 +929,7 @@ export const handleDeletePerson = (c: Context<AppEnv>) =>
       .first();
     if (!removed) throw new TaskError(404, "not_found", "Person not found");
     if (member) {
-      await revokeIdentityAccess(c.env, member.id, member.handle, ws);
+      await revokeIdentityAccess(c.env, member.id, ws);
       await c.env.DB.prepare(
         "UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ? AND workspace_id = ?",
       )
