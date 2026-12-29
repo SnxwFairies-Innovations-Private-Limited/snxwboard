@@ -79,16 +79,18 @@ main() {
   mv -f "$TMPDIR/snxw" "$BIN_DIR/snxw"
 
   printf 'Installed snxw to %s\n' "$BIN_DIR/snxw"
+  SNXW_CMD="snxw"
   case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
-    *) printf 'Add %s to your PATH to run it by name.\n' "$BIN_DIR" ;;
+    *)
+      SNXW_CMD="\"$BIN_DIR/snxw\""
+      printf 'Add %s to your PATH to run it by name.\n' "$BIN_DIR"
+      ;;
   esac
-  printf '\nNext:\n'
-  printf '  snxw up\n'
-  printf '  snxw connect claude\n'
-  printf '  snxw connect codex\n'
-  printf '  snxw connect cursor\n'
-  printf '  snxw open\n'
+  printf '\nNext (15 seconds, zero env vars):\n'
+  printf '  %s login     # connects this machine to snxwboard.app and auto-detects Claude/Codex/Cursor/OpenCode\n' "$SNXW_CMD"
+  printf '  %s up        # starts syncing live sessions & approvals\n' "$SNXW_CMD"
+  printf '\nOr run locally without cloud sync: %s up (leave running), then %s open in another terminal\n' "$SNXW_CMD" "$SNXW_CMD"
 }
 
 main "$@"

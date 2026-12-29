@@ -99,6 +99,7 @@ describe('live sign-in screen and OAuth session', () => {
       }),
     );
 
+    vi.stubGlobal('WebSocket', undefined);
     await act(async () => {
       root!.render(createElement(App, { initialConfig: LIVE_CONFIG, initialToken: '', initialTab: 'documents' }));
     });

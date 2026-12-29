@@ -144,6 +144,12 @@ describe('App lazy-loaded surfaces', () => {
 
     expect(text(mounted.container)).toContain('Review Inbox');
 
+    const moreButton = Array.from(mounted.container.querySelectorAll('button')).find(
+      (b) => (b.textContent ?? '').includes('More'),
+    );
+    expect(moreButton).toBeTruthy();
+    await click(moreButton!);
+
     const boardTab = Array.from(mounted.container.querySelectorAll('button')).find(
       (b) => (b.textContent ?? '').includes('Delivery Board'),
     );

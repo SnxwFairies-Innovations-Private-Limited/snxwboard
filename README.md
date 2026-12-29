@@ -5,7 +5,41 @@
 [![ci](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/actions/workflows/ci.yml/badge.svg)](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, Cursor, and OpenCode — protecting human attention, blocking self-approving agents (`403`), and turning your exact taste into permanent MCP standards (`snxw://standards`).
+Open-source decision cockpit for Claude Code, Codex, Cursor, and OpenCode across your laptop, workstations, and VMs. Keep using the agents you already use — only decisions that need you land in one calm Review Inbox.
+
+- → **Connect** Claude Code, Codex, Cursor & OpenCode across your laptop, workstations & VMs in 15 seconds (`snxw login`).
+- → **One AI builds, another checks** — only what needs your decision lands in one calm Review Inbox.
+- → **Press `a` to approve, `f` to revise** — every repeated mistake can become a permanent rule (`snxw://standards`).
+- → **Agents can never self-approve** (`403` fail-closed) — `main` stays yours.
+
+## Start in 15 seconds
+
+### Hosted (instant, free)
+
+1. Sign in with Google or GitHub at [snxwboard.app](https://snxwboard.app).
+2. Connect your machine and start syncing:
+
+```sh
+curl -fsSL https://snxwboard.app/install.sh | sh && "$HOME/.local/bin/snxw" login
+"$HOME/.local/bin/snxw" up      # leave running for live sync & hooks
+```
+
+### Local-only
+
+```sh
+curl -fsSL https://snxwboard.app/install.sh | sh
+"$HOME/.local/bin/snxw" up
+```
+
+Leave `snxw up` running in that terminal. In another terminal:
+
+```sh
+"$HOME/.local/bin/snxw" open
+```
+
+No API keys or env vars to copy-paste. `snxw login` opens your browser to approve the machine and auto-detects Claude Code, Codex, Cursor, and OpenCode. Claude Code sessions sync automatically via HTTP hooks; Codex, Cursor, and OpenCode connect through MCP tools (OpenCode also streams live events when `OPENCODE_SERVER_URL` is set). Hosted MCP endpoint: `https://mcp.snxwboard.app/mcp`.
+
+## Why snxwboard
 
 - **Outbound-only, zero open ports.** One small Go binary and one SQLite WAL file bind `127.0.0.1`, reject non-loopback `Host`/`Origin` headers (DNS-rebinding defence), and sync outbound over signed gzip + SSE to Cloudflare Workers (`edge/`) with zero exposed ports.
 - **Human-paced Review Inbox.** Configurable `MAX_NEEDS_YOU` WIP cap pauses new agent `claim_lease` calls when your queue fills, with one-tap `Approve`, `Revise`, `Snooze 2h`, and `Revert`.
@@ -19,27 +53,27 @@ An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, Cursor, 
 - **Local handoffs.** One agent leaves structured, redacted context and another picks it up, with no nested agents.
 - **Keyboard-first.** `j`/`k` to move, `a` approve, `f` revise, `z` snooze 2h, `u` revert, `/` command palette.
 
-**Current release: `v0.1.0`.** [ROADMAP.md](ROADMAP.md) lists what shipped and what comes next.
+**Latest release: `v0.2.0`** (adds `snxw login`; see the [releases page](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/releases) for the current build). [ROADMAP.md](ROADMAP.md) lists what shipped and what comes next.
 
-## Quick start
+## Local daemon quick start
 
 ```sh
 curl -fsSL https://snxwboard.app/install.sh | sh
-snxw up                  # daemon on 127.0.0.1:7766; leave it running
+"$HOME/.local/bin/snxw" up                  # daemon on 127.0.0.1:7766; leave it running
 ```
 
 In another terminal, connect the agents you use:
 
 ```sh
-snxw connect claude      # HTTP hooks in ~/.claude/settings.json (reports sessions automatically)
-snxw connect codex       # MCP server in ~/.codex/config.toml
-snxw connect cursor      # MCP server in ~/.cursor/mcp.json
-snxw connect opencode    # MCP server in ~/.config/opencode/opencode.json
-snxw open                # the board in your browser, signed in
+"$HOME/.local/bin/snxw" connect claude      # HTTP hooks in ~/.claude/settings.json (reports sessions automatically)
+"$HOME/.local/bin/snxw" connect codex       # MCP server in ~/.codex/config.toml
+"$HOME/.local/bin/snxw" connect cursor      # MCP server in ~/.cursor/mcp.json
+"$HOME/.local/bin/snxw" connect opencode    # MCP server in ~/.config/opencode/opencode.json
+"$HOME/.local/bin/snxw" open                # the board in your browser, signed in
 ```
 
 The installer supports Linux and macOS on amd64 and arm64. It checks the archive against the release's `checksums.txt`
-and puts `snxw` in `~/.local/bin`. Set `SNXW_INSTALL_DIR` to use another directory, or `SNXW_VERSION=v0.1.0` to pin a
+and puts `snxw` in `~/.local/bin`. Set `SNXW_INSTALL_DIR` to use another directory, or `SNXW_VERSION=v0.2.0` to pin a
 release. Windows builds are on the [releases page](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/releases).
 
 To build from source with Go 1.26.12 or newer:

@@ -27,7 +27,7 @@ import (
 
 const (
 	defaultCloudURL = "https://api.snxwboard.app"
-	hostedMCPURL    = "https://mcp.snxwboard.app"
+	hostedMCPURL    = "https://mcp.snxwboard.app/mcp"
 )
 
 var (
@@ -451,8 +451,21 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 	}
 
 	fmt.Printf("Hosted MCP URL: %s\n", hostedMCPURL)
-	fmt.Println("Run `snxw up` to start syncing this device.")
+	fmt.Printf("Run `%s` to start syncing this device.\n", snxwUpCommand())
 	return nil
+}
+
+func snxwUpCommand() string {
+	if looked, err := localToolLookPath("snxw"); err == nil && strings.TrimSpace(looked) != "" {
+		return "snxw up"
+	}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		base := filepath.Base(exe)
+		if base == "snxw" || base == "snxw.exe" {
+			return fmt.Sprintf("%q up", exe)
+		}
+	}
+	return `"$HOME/.local/bin/snxw" up`
 }
 
 func readSmallBody(r io.Reader) string {

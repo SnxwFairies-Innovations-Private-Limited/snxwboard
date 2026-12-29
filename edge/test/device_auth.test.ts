@@ -226,7 +226,7 @@ describe("RFC 8628 device authorization", () => {
       device_id: grant.device_id,
       device_name: "Workstation",
       auth_method: "device",
-      mcp_url: "https://mcp.snxwboard.app",
+      mcp_url: "https://mcp.snxwboard.app/mcp",
       hosted_multi_tenant: false,
     });
 
