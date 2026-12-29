@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { extractCardProof, ReviewInbox } from '../components/ReviewInbox';
+import { extractCardProof, INSTALL_LOGIN_COMMAND, ReviewInbox } from '../components/ReviewInbox';
 import { mapEdgeCard, type RawCardInput } from '../lib/api';
 import type { ConnectionConfig, DeviceRecord } from '../lib/types';
 
@@ -65,10 +65,17 @@ function makeDevice(overrides: Partial<DeviceRecord> = {}): DeviceRecord {
   };
 }
 
-function stubLiveApi(options: { devices?: DeviceRecord[]; presence?: unknown[] } = {}): void {
+function stubLiveApi(
+  options: {
+    devices?: DeviceRecord[];
+    presence?: unknown[];
+    devicesStatus?: number;
+    devicesPending?: boolean;
+  } = {},
+): void {
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes('/v1/inbox/stream')) {
         return new Response(
@@ -92,7 +99,19 @@ function stubLiveApi(options: { devices?: DeviceRecord[]; presence?: unknown[] }
       if (url.includes('/v1/schedules')) {
         return jsonResponse({ schedules: [] });
       }
+      if (url.includes('/v1/devices/') && init?.method === 'DELETE') {
+        return jsonResponse({ revoked: true, id: url.split('/v1/devices/')[1] });
+      }
       if (url.includes('/v1/devices')) {
+        if (options.devicesPending) {
+          return await new Promise<Response>(() => undefined);
+        }
+        if (options.devicesStatus) {
+          return new Response(JSON.stringify({ error: { code: 'forbidden', message: 'denied' } }), {
+            status: options.devicesStatus,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
         return jsonResponse({ devices: options.devices ?? [] });
       }
       return jsonResponse({});
@@ -179,6 +198,16 @@ describe('calm 4-tab primary navigation', () => {
     expect(desktop.some((text) => text.includes('Documents'))).toBe(true);
     expect(desktop.some((text) => text.includes('Devices'))).toBe(true);
     expect(desktop.some((text) => text.includes('Standards'))).toBe(true);
+    const activeDesktop = mounted.container.querySelector(
+      'nav[aria-label="Primary"] button[aria-current="page"]',
+    );
+    expect(activeDesktop?.textContent ?? '').toContain('Review Inbox');
+    expect(mounted.container.querySelectorAll('nav[aria-label="Primary"] button[aria-current="page"]')).toHaveLength(1);
+    const activeMobile = mounted.container.querySelector(
+      'nav[aria-label="Mobile Navigation"] button[aria-current="page"]',
+    );
+    expect(activeMobile?.textContent ?? '').toContain('Inbox');
+    expect(mounted.container.querySelectorAll('nav[aria-label="Mobile Navigation"] button[aria-current="page"]')).toHaveLength(1);
     for (const hidden of [
       'Delivery Board',
       'Tasks',
@@ -293,13 +322,24 @@ describe('calm 4-tab primary navigation', () => {
     expect(text).toContain('Devices');
     expect(text).toContain('Connected Devices');
     expect(text).toContain('snxw login');
-    expect(text).toContain('https://mcp.snxwboard.app');
+    expect(text).toContain('https://mcp.snxwboard.app/mcp');
+    expect(text).toContain('1 online · 1 registered');
     expect(text).toContain('Workstation');
     expect(text).toContain('claude');
     expect(text).toContain('codex');
     expect(text).toContain('Revoke');
     expect(text).toContain('Live Agent Presence');
     expect(text).toContain('acme/snxwboard');
+
+    const revoke = Array.from(mounted.container.querySelectorAll('button')).find((button) =>
+      (button.textContent ?? '').includes('Revoke'),
+    );
+    expect(revoke).toBeTruthy();
+    await click(revoke!);
+    await flush();
+    const afterRevoke = mounted.container.textContent ?? '';
+    expect(afterRevoke).toContain('0 online · 0 registered');
+    expect(afterRevoke).not.toContain('Workstation');
   });
 });
 
@@ -329,9 +369,11 @@ describe('15-second guided empty-state onboarding', () => {
     expect(html).toContain(
       'Keep using Claude Code, Codex, Cursor, or OpenCode. Only decisions that need you land here.',
     );
-    expect(html).toContain('curl -fsSL https://snxwboard.app/install.sh | sh &amp;&amp; snxw login');
+    expect(html).toContain('install.sh | sh &amp;&amp;');
+    expect(html).toContain('/.local/bin/snxw');
+    expect(INSTALL_LOGIN_COMMAND).toContain('/.local/bin/snxw');
     expect(html).toContain('Click Approve in your browser');
-    expect(html).toContain('https://mcp.snxwboard.app');
+    expect(html).toContain('https://mcp.snxwboard.app/mcp');
     expect(html).toContain('Manage Connected Devices');
     expect(html).not.toContain('Inbox zero');
   });
@@ -384,6 +426,99 @@ describe('15-second guided empty-state onboarding', () => {
     mounted.unmount();
     vi.unstubAllGlobals();
   });
+
+  it('keeps Inbox zero while devices are loading (null) or not loaded cleanly', () => {
+    for (const props of [
+      { connectedDevicesCount: null, devicesLoaded: false },
+      { connectedDevicesCount: null, devicesLoaded: true },
+      { connectedDevicesCount: 0, devicesLoaded: false },
+      { connectedDevicesCount: 0, cardsLoaded: false },
+    ]) {
+      const html = renderToStaticMarkup(
+        React.createElement(ReviewInbox, {
+          ...baseProps,
+          cards: [],
+          ...props,
+        }),
+      );
+      expect(html).not.toContain('Connect your first machine in 15 seconds');
+      expect(html).toContain('Inbox zero');
+    }
+  });
+
+  it('does not show Quick Start when the devices endpoint returns 403', async () => {
+    localStorage.clear();
+    stubLiveApi({ devicesStatus: 403 });
+    const mounted = render(
+      React.createElement(App, {
+        initialConfig: LIVE_CONFIG,
+        initialToken: 'test-token-live',
+        initialTab: 'inbox',
+      }),
+    );
+    await flush();
+    const text = mounted.container.textContent ?? '';
+    expect(text).not.toContain('Connect your first machine in 15 seconds');
+    expect(text).toContain('Inbox zero');
+    mounted.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it('does not show Quick Start while the devices request is pending', async () => {
+    localStorage.clear();
+    stubLiveApi({ devicesPending: true });
+    const mounted = render(
+      React.createElement(App, {
+        initialConfig: LIVE_CONFIG,
+        initialToken: 'test-token-live',
+        initialTab: 'inbox',
+      }),
+    );
+    await flush();
+    const text = mounted.container.textContent ?? '';
+    expect(text).not.toContain('Connect your first machine in 15 seconds');
+    mounted.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it('does not show Quick Start for an offline but registered device', async () => {
+    localStorage.clear();
+    stubLiveApi({
+      devices: [makeDevice({ online: false, presence_status: 'offline', presence_updated_at: null })],
+    });
+    const mounted = render(
+      React.createElement(App, {
+        initialConfig: LIVE_CONFIG,
+        initialToken: 'test-token-live',
+        initialTab: 'inbox',
+      }),
+    );
+    await flush();
+    const text = mounted.container.textContent ?? '';
+    expect(text).not.toContain('Connect your first machine in 15 seconds');
+    expect(text).toContain('Inbox zero');
+    mounted.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it('shows honest clipboard failure feedback instead of Copied', async () => {
+    const mounted = render(
+      React.createElement(ReviewInbox, {
+        ...baseProps,
+        cards: [],
+        connectedDevicesCount: 0,
+      }),
+    );
+    vi.stubGlobal('navigator', { clipboard: undefined });
+    const copyButton = mounted.container.querySelector('button[aria-label="Copy install command"]');
+    expect(copyButton).toBeTruthy();
+    await click(copyButton!);
+    const text = mounted.container.textContent ?? '';
+    expect(text).toContain('Copy failed — select text manually');
+    expect(text).not.toContain('Copied');
+    mounted.unmount();
+    vi.unstubAllGlobals();
+  });
 });
 
 describe('extractCardProof and proof-on-review-card', () => {
@@ -421,9 +556,55 @@ describe('extractCardProof and proof-on-review-card', () => {
       'https://docs.example.com/spec',
     ]);
     expect(proof.links.every((link) => link.url.startsWith('https://'))).toBe(true);
-    expect(proof.checks).toContain('Tests: vitest run — 12 passed');
-    expect(proof.checks).toContain('PASS lint');
-    expect(proof.checks).toContain('Verification: manual review approved');
+    expect(proof.checks).toEqual([
+      { text: 'Tests: vitest run — 12 passed', status: 'pass' },
+      { text: 'PASS lint', status: 'pass' },
+      { text: 'Verification: manual review approved', status: 'neutral' },
+    ]);
+  });
+
+  it('classifies failed, neutral, and passing checks without painting failures green', () => {
+    const card = mapEdgeCard(
+      makeEdgeCard({
+        description: [
+          'Tests: 12 failed, 3 passed',
+          'CI: red',
+          'Verification: not run',
+          'Lint did not PASS',
+          'Tests: 246 passed, 0 failed',
+          'Tests: vitest run',
+        ].join('\n'),
+      }),
+    );
+    const proof = extractCardProof(card);
+    const byText = Object.fromEntries(proof.checks.map((check) => [check.text, check.status]));
+    expect(byText['Tests: 12 failed, 3 passed']).toBe('fail');
+    expect(byText['CI: red']).toBe('fail');
+    expect(byText['Verification: not run']).toBe('fail');
+    expect(byText['Lint did not PASS']).toBe('fail');
+    expect(byText['Tests: 246 passed, 0 failed']).toBe('pass');
+    expect(byText['Tests: vitest run']).toBe('neutral');
+
+    const failedCard = mapEdgeCard(
+      makeEdgeCard({ description: 'Tests: 12 failed, 3 passed' }),
+    );
+    const failedHtml = renderToStaticMarkup(
+      React.createElement(ReviewInbox, {
+        cards: [failedCard],
+        selectedCardId: failedCard.id,
+        onSelectCard: () => undefined,
+        showOtherStatuses: false,
+        onToggleShowOtherStatuses: () => undefined,
+        reviseCardId: null,
+        onOpenRevise: () => undefined,
+        onDecision: async () => undefined,
+        busyCardId: null,
+      }),
+    );
+    expect(failedHtml).toContain('data-check-status="fail"');
+    expect(failedHtml).toContain('Agent-reported');
+    expect(failedHtml).toContain('signal-failed');
+    expect(failedHtml).not.toContain('signal-shipped');
   });
 
   it('rejects unsafe proof URLs cleanly', () => {
@@ -475,6 +656,8 @@ describe('extractCardProof and proof-on-review-card', () => {
     expect(html).toContain('Screenshot Proof');
     expect(html).toContain('Pull Request');
     expect(html).toContain('Tests: vitest passed');
+    expect(html).toContain('Agent-reported');
+    expect(html).toContain('data-check-status="pass"');
     expect(html).toContain('href="https://github.com/acme/repo/pull/7"');
     expect(html).toContain('rel="noopener noreferrer"');
     expect(html).not.toContain('href="javascript:');

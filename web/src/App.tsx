@@ -429,7 +429,8 @@ export function App(props: AppProps) {
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [activeTab, setActiveTab] = useState<SurfaceTab>(initialTab ?? 'inbox');
   const [navExpanded, setNavExpanded] = useState<boolean>(loadNavExpanded);
-  const [devices, setDevices] = useState<DeviceRecord[]>([]);
+  const [devices, setDevices] = useState<DeviceRecord[] | null>(null);
+  const [cardsLoaded, setCardsLoaded] = useState(false);
   const [identity, setIdentity] = useState<AuthMe | null>(null);
   const [authPhase, setAuthPhase] = useState<'checking' | 'authenticated' | 'unauthenticated'>(() =>
     (initialToken ?? loadSessionToken()).trim() ? 'authenticated' : 'checking',
@@ -553,10 +554,20 @@ export function App(props: AppProps) {
     setWorkLogs([]);
     setTotalWorkSeconds(0);
     setStandup(null);
-    setDevices([]);
+    setDevices(null);
+    setCardsLoaded(false);
     setStreamStatus('connecting');
 
     const hasToken = sessionToken.trim().length > 0;
+
+    void client
+      .getDevices()
+      .then((nextDevices) => {
+        if (!cancelled) setDevices(nextDevices);
+      })
+      .catch(() => {
+        if (!cancelled) setDevices(null);
+      });
 
     void Promise.all([
       client.getCardsWithMeta(),
@@ -567,6 +578,7 @@ export function App(props: AppProps) {
       .then(([cardRes, nextPresence, nextStandards, nextSchedules]) => {
         if (cancelled) return;
         setCards(cardRes.cards);
+        setCardsLoaded(true);
         setWipCap(cardRes.wip_cap);
         setPresence(nextPresence);
         setStandards(nextStandards);
@@ -582,7 +594,6 @@ export function App(props: AppProps) {
           client.getWorkLogs(),
           client.getStandup(24),
           client.listRuns({ limit: 100 }),
-          client.getDevices(),
         ]).then((settled) => {
           if (cancelled) return;
           if (settled[0].status === 'fulfilled' && Array.isArray(settled[0].value)) setOpsEvents(settled[0].value);
@@ -598,7 +609,6 @@ export function App(props: AppProps) {
           }
           if (settled[8].status === 'fulfilled' && settled[8].value) setStandup(settled[8].value);
           if (settled[9].status === 'fulfilled' && Array.isArray(settled[9].value)) setRuns(settled[9].value);
-          if (settled[10].status === 'fulfilled' && Array.isArray(settled[10].value)) setDevices(settled[10].value);
         });
       })
       .catch((err: unknown) => {
@@ -985,7 +995,8 @@ export function App(props: AppProps) {
     setRuns([]);
     setTemplates([]);
     setWorkLogs([]);
-    setDevices([]);
+    setDevices(null);
+    setCardsLoaded(false);
     setStandup(null);
     showToast('Signed out.');
   };
@@ -1188,8 +1199,9 @@ export function App(props: AppProps) {
   const streamBadge = STREAM_STATUS_BADGE[streamStatus];
 
   const activePresenceCount = presence.filter((n) => n.status !== 'offline').length;
-  const connectedDeviceCount = devices.filter((d) => !d.revoked_at).length;
-  const onlineDeviceCount = devices.filter((d) => !d.revoked_at && d.online).length;
+  const deviceList = devices ?? [];
+  const connectedDeviceCount = deviceList.filter((d) => !d.revoked_at).length;
+  const onlineDeviceCount = deviceList.filter((d) => !d.revoked_at && d.online).length;
   const connectedDevicesCount = Math.max(connectedDeviceCount, activePresenceCount);
   const devicesBadgeCount = onlineDeviceCount || activePresenceCount || undefined;
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
@@ -1342,6 +1354,7 @@ export function App(props: AppProps) {
                   key={tab.id}
                   type="button"
                   data-tab-id={tab.id}
+                  aria-current={isActive ? 'page' : undefined}
                   onPointerEnter={() => prefetchTab(tab.id)}
                   onFocus={() => prefetchTab(tab.id)}
                   onTouchStart={() => prefetchTab(tab.id)}
@@ -1437,7 +1450,9 @@ export function App(props: AppProps) {
             busyCardId={busyCardId}
             streamStatus={streamStatus}
             wipCap={wipCap}
-            connectedDevicesCount={connectedDevicesCount}
+            connectedDevicesCount={devices === null ? null : connectedDevicesCount}
+            devicesLoaded={devices !== null}
+            cardsLoaded={cardsLoaded}
             onOpenDevices={() => setActiveTab('devices')}
           />
         )}
@@ -1448,9 +1463,19 @@ export function App(props: AppProps) {
               <div>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <h1 className="text-ink text-lg font-semibold tracking-tight">Devices</h1>
-                  <span className="signal-shipped inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold">
-                    <span className="dot-shipped h-1.5 w-1.5 rounded-full" />
-                    {connectedDevicesCount} connected
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                      onlineDeviceCount > 0
+                        ? 'signal-shipped font-semibold'
+                        : 'surface-panel text-ink-secondary'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        onlineDeviceCount > 0 ? 'dot-shipped' : 'bg-ink-muted/50'
+                      }`}
+                    />
+                    {onlineDeviceCount} online · {connectedDeviceCount} registered
                   </span>
                 </div>
                 <p className="text-ink-muted mt-1 text-xs">
@@ -1460,7 +1485,12 @@ export function App(props: AppProps) {
               </div>
             </div>
 
-            <DevicesPanel client={client} apiUrl={config.apiUrl} authMode={config.authMode} />
+            <DevicesPanel
+              client={client}
+              apiUrl={config.apiUrl}
+              authMode={config.authMode}
+              onDevicesChange={setDevices}
+            />
 
             <section
               aria-label="Live Agent Presence"
@@ -1685,6 +1715,7 @@ export function App(props: AppProps) {
             <button
               key={tab.id}
               type="button"
+              aria-current={isActive ? 'page' : undefined}
               onPointerEnter={() => prefetchTab(tab.id)}
               onFocus={() => prefetchTab(tab.id)}
               onTouchStart={() => prefetchTab(tab.id)}

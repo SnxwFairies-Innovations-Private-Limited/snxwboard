@@ -10,6 +10,7 @@ import {
   GitBranch,
   GitPullRequest,
   Image as ImageIcon,
+  Info,
   Laptop,
   Link2,
   MessageSquareWarning,
@@ -23,6 +24,8 @@ import {
 } from 'lucide-react';
 import { SafeText } from './SafeText';
 import { isStreamDisconnected } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
+import { HOSTED_MCP_URL, INSTALL_LOGIN_COMMAND } from '../lib/links';
 import { SAFE_LINK_REL, sanitizeExternalUrl } from '../lib/security';
 import type {
   AppStreamStatus,
@@ -46,11 +49,16 @@ export interface ReviewInboxProps {
   busyCardId: string | null;
   streamStatus?: AppStreamStatus;
   wipCap?: WipCapState;
-  connectedDevicesCount?: number;
+  connectedDevicesCount?: number | null;
+  devicesLoaded?: boolean;
+  cardsLoaded?: boolean;
   onOpenDevices?: () => void;
 }
 
+export { HOSTED_MCP_URL, INSTALL_LOGIN_COMMAND };
+
 export type CardProofKind = 'video' | 'screenshot' | 'pr' | 'link';
+export type CardProofCheckStatus = 'fail' | 'neutral' | 'pass';
 
 export interface CardProofLink {
   url: string;
@@ -59,10 +67,15 @@ export interface CardProofLink {
   host: string;
 }
 
+export interface CardProofCheck {
+  text: string;
+  status: CardProofCheckStatus;
+}
+
 export interface CardProof {
   goal: string | null;
   links: CardProofLink[];
-  checks: string[];
+  checks: CardProofCheck[];
 }
 
 const PROOF_URL_RE = /https?:\/\/[^\s<>()[\]{}"']+/gi;
@@ -144,7 +157,7 @@ export function extractCardProof(card: Card): CardProof {
     links.push(classified);
   }
 
-  const checks: string[] = [];
+  const checks: CardProofCheck[] = [];
   const seenChecks = new Set<string>();
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim().replace(/^[-*•]\s*/, '');
@@ -152,13 +165,38 @@ export function extractCardProof(card: Card): CardProof {
     if (/^(?:tests?|verification|checks?|verified|ci)\s*:/i.test(line) || /\bPASS(?:ED)?\b/.test(line)) {
       if (!seenChecks.has(line)) {
         seenChecks.add(line);
-        checks.push(line);
+        checks.push({ text: line, status: classifyCheckStatus(line) });
       }
     }
   }
 
   return { goal, links, checks };
 }
+
+function classifyCheckStatus(line: string): CardProofCheckStatus {
+  const withoutZeroCounts = line.replace(
+    /\b0\s+(?:failed|failures?|errors?|skipped)\b/gi,
+    '',
+  );
+  const hasFailure =
+    /[1-9]\d*\s+failed\b/i.test(line) ||
+    /\b(?:fail(?:ed|ure|ing)?|error|red|not\s+run|skipped|broken|timed?\s*out|did\s+not\s+pass|0\s+passed)\b/i.test(
+      withoutZeroCounts,
+    );
+  if (hasFailure) return 'fail';
+  const hasPositive =
+    /\b(?:pass(?:ed)?|green|ok)\b/i.test(line) || /[✓✔]/.test(line);
+  return hasPositive ? 'pass' : 'neutral';
+}
+
+const CHECK_STATUS_UI: Record<
+  CardProofCheckStatus,
+  { cls: string; icon: typeof ShieldCheck; label: string }
+> = {
+  pass: { cls: 'signal-shipped', icon: CheckCircle2, label: 'Agent-reported' },
+  neutral: { cls: 'surface-muted text-ink-secondary', icon: Info, label: 'Agent-reported' },
+  fail: { cls: 'signal-failed', icon: XCircle, label: 'Agent-reported' },
+};
 
 function isCardSnoozed(card: Card, nowMs = Date.now()): boolean {
   if (!card.snoozed_until) return false;
@@ -266,13 +304,15 @@ export function ReviewInbox({
   streamStatus,
   wipCap,
   connectedDevicesCount = 0,
+  devicesLoaded = true,
+  cardsLoaded = true,
   onOpenDevices,
 }: ReviewInboxProps) {
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
   const [promoteFlags, setPromoteFlags] = useState<Record<string, boolean>>({});
   const [standardTitles, setStandardTitles] = useState<Record<string, string>>({});
-  const [copied, setCopied] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<{ key: string; ok: boolean } | null>(null);
   const feedbackRef = useRef<HTMLTextAreaElement | null>(null);
 
   const needsYouCards = cards.filter(isCardAwaitingDecision);
@@ -286,8 +326,14 @@ export function ReviewInbox({
     !isStreamDisconnected(streamStatus) &&
     streamStatus !== 'connecting' &&
     streamStatus !== 'reconnecting';
+  const knownDevicesCount =
+    typeof connectedDevicesCount === 'number' ? connectedDevicesCount : null;
   const showQuickStart =
-    streamReady && cards.length === 0 && connectedDevicesCount === 0;
+    streamReady &&
+    cardsLoaded &&
+    devicesLoaded &&
+    cards.length === 0 &&
+    knownDevicesCount === 0;
   const effectiveSelectedCardId =
     selectedCardId && visibleCards.some((c) => c.id === selectedCardId)
       ? selectedCardId
@@ -304,15 +350,26 @@ export function ReviewInbox({
   };
 
   const copyText = async (text: string, key: string) => {
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard) {
-        await navigator.clipboard.writeText(text);
-      }
-      setCopied(key);
-      setTimeout(() => setCopied((current) => (current === key ? null : current)), 1800);
-    } catch {
-      setCopied(null);
-    }
+    const ok = await copyTextToClipboard(text);
+    setCopyState({ key, ok });
+    setTimeout(
+      () => setCopyState((current) => (current?.key === key ? null : current)),
+      2400,
+    );
+  };
+
+  const renderCopyLabel = (key: string) => {
+    if (copyState?.key !== key) return 'Copy';
+    return copyState.ok ? 'Copied' : 'Copy failed — select text manually';
+  };
+
+  const renderCopyIcon = (key: string) => {
+    if (copyState?.key !== key) return <Copy className="h-3.5 w-3.5" />;
+    return copyState.ok ? (
+      <Check className="h-3.5 w-3.5" />
+    ) : (
+      <AlertTriangle className="h-3.5 w-3.5" />
+    );
   };
 
   const handleSubmitRevision = async (card: Card) => {
@@ -405,25 +462,16 @@ export function ReviewInbox({
                 <p className="text-ink text-xs font-semibold">1. Install and sign in</p>
                 <div className="surface-muted mt-1.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2">
                   <code className="text-ink overflow-x-auto font-mono text-xs">
-                    curl -fsSL https://snxwboard.app/install.sh | sh && snxw login
+                    {INSTALL_LOGIN_COMMAND}
                   </code>
                   <button
                     type="button"
-                    onClick={() =>
-                      void copyText(
-                        'curl -fsSL https://snxwboard.app/install.sh | sh && snxw login',
-                        'install',
-                      )
-                    }
+                    onClick={() => void copyText(INSTALL_LOGIN_COMMAND, 'install')}
                     aria-label="Copy install command"
                     className="text-ink-secondary inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
                   >
-                    {copied === 'install' ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    {copied === 'install' ? 'Copied' : 'Copy'}
+                    {renderCopyIcon('install')}
+                    {renderCopyLabel('install')}
                   </button>
                 </div>
               </li>
@@ -438,20 +486,16 @@ export function ReviewInbox({
             <div className="surface-muted flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2">
               <div>
                 <p className="text-ink-muted text-[11px] font-medium">Hosted MCP</p>
-                <code className="text-ink font-mono text-xs">https://mcp.snxwboard.app</code>
+                <code className="text-ink font-mono text-xs">{HOSTED_MCP_URL}</code>
               </div>
               <button
                 type="button"
-                onClick={() => void copyText('https://mcp.snxwboard.app', 'mcp')}
+                onClick={() => void copyText(HOSTED_MCP_URL, 'mcp')}
                 aria-label="Copy hosted MCP URL"
                 className="text-ink-secondary inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
               >
-                {copied === 'mcp' ? (
-                  <Check className="h-3.5 w-3.5" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                {copied === 'mcp' ? 'Copied' : 'Copy'}
+                {renderCopyIcon('mcp')}
+                {renderCopyLabel('mcp')}
               </button>
             </div>
 
@@ -621,17 +665,25 @@ export function ReviewInbox({
                               </a>
                             );
                           })}
-                          {proof.checks.map((check) => (
-                            <span
-                              key={check}
-                              className="signal-shipped inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs"
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                              <span className="truncate">
-                                <SafeText text={check} />
+                          {proof.checks.map((check) => {
+                            const checkMeta = CHECK_STATUS_UI[check.status];
+                            const CheckIcon = checkMeta.icon;
+                            return (
+                              <span
+                                key={check.text}
+                                data-check-status={check.status}
+                                className={`${checkMeta.cls} inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs`}
+                              >
+                                <CheckIcon className="h-3.5 w-3.5 shrink-0" />
+                                <span className="text-ink-muted shrink-0 text-[10px] font-medium">
+                                  {checkMeta.label}
+                                </span>
+                                <span className="truncate">
+                                  <SafeText text={check.text} />
+                                </span>
                               </span>
-                            </span>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                       {!card.diff && proof.links.length === 0 && (
@@ -725,8 +777,8 @@ export function ReviewInbox({
                         />
                         <Sparkles className="h-3.5 w-3.5" />
                         <span>
-                          Save as permanent rule (snxw://standards) — every repeated mistake becomes
-                          a rule
+                          Save as permanent rule (snxw://standards) — every repeated mistake can
+                          become a permanent rule
                         </span>
                       </label>
                       {promoteChecked && (

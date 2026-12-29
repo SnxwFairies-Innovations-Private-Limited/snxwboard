@@ -275,7 +275,7 @@ describe('Connected Devices panel', () => {
     const text = container.textContent ?? '';
     expect(text).toContain('Connected Devices');
     expect(text).toContain('snxw login');
-    expect(text).toContain('https://mcp.snxwboard.app');
+    expect(text).toContain('https://mcp.snxwboard.app/mcp');
     expect(text).toContain('Alice Laptop');
     expect(text).toContain('@alice-laptop');
     expect(text).toContain('claude');

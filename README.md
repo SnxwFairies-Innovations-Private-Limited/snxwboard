@@ -9,7 +9,7 @@ Open-source decision cockpit for Claude Code, Codex, Cursor, and OpenCode across
 
 - → **Connect** Claude Code, Codex, Cursor & OpenCode across your laptop, workstations & VMs in 15 seconds (`snxw login`).
 - → **One AI builds, another checks** — only what needs your decision lands in one calm Review Inbox.
-- → **Press `a` to approve, `f` to revise** — every repeated mistake becomes a permanent rule (`snxw://standards`).
+- → **Press `a` to approve, `f` to revise** — every repeated mistake can become a permanent rule (`snxw://standards`).
 - → **Agents can never self-approve** (`403` fail-closed) — `main` stays yours.
 
 ## Start in 15 seconds
@@ -20,16 +20,23 @@ Open-source decision cockpit for Claude Code, Codex, Cursor, and OpenCode across
 2. Connect your machine:
 
 ```sh
-curl -fsSL https://snxwboard.app/install.sh | sh && snxw login
+curl -fsSL https://snxwboard.app/install.sh | sh && "$HOME/.local/bin/snxw" login
 ```
 
 ### Local-only
 
 ```sh
-curl -fsSL https://snxwboard.app/install.sh | sh && snxw up && snxw open
+curl -fsSL https://snxwboard.app/install.sh | sh
+"$HOME/.local/bin/snxw" up
 ```
 
-No API keys or env vars to copy-paste. `snxw login` opens your browser to approve the machine and auto-detects Claude Code, Codex, Cursor, and OpenCode. Then `snxw up` starts syncing live sessions and approvals.
+Leave `snxw up` running in that terminal. In another terminal:
+
+```sh
+"$HOME/.local/bin/snxw" open
+```
+
+No API keys or env vars to copy-paste. `snxw login` opens your browser to approve the machine and auto-detects Claude Code, Codex, Cursor, and OpenCode. Claude Code sessions sync automatically via HTTP hooks; Codex, Cursor, and OpenCode connect through MCP tools (OpenCode also streams live events when `OPENCODE_SERVER_URL` is set). Hosted MCP endpoint: `https://mcp.snxwboard.app/mcp`.
 
 ## Why snxwboard
 
@@ -45,13 +52,13 @@ No API keys or env vars to copy-paste. `snxw login` opens your browser to approv
 - **Local handoffs.** One agent leaves structured, redacted context and another picks it up, with no nested agents.
 - **Keyboard-first.** `j`/`k` to move, `a` approve, `f` revise, `z` snooze 2h, `u` revert, `/` command palette.
 
-**Current release: `v0.1.0`.** [ROADMAP.md](ROADMAP.md) lists what shipped and what comes next.
+**Latest release: `v0.2.0`** (adds `snxw login`; see the [releases page](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/releases) for the current build). [ROADMAP.md](ROADMAP.md) lists what shipped and what comes next.
 
 ## Local daemon quick start
 
 ```sh
 curl -fsSL https://snxwboard.app/install.sh | sh
-snxw up                  # daemon on 127.0.0.1:7766; leave it running
+"$HOME/.local/bin/snxw" up                  # daemon on 127.0.0.1:7766; leave it running
 ```
 
 In another terminal, connect the agents you use:
@@ -65,7 +72,7 @@ snxw open                # the board in your browser, signed in
 ```
 
 The installer supports Linux and macOS on amd64 and arm64. It checks the archive against the release's `checksums.txt`
-and puts `snxw` in `~/.local/bin`. Set `SNXW_INSTALL_DIR` to use another directory, or `SNXW_VERSION=v0.1.0` to pin a
+and puts `snxw` in `~/.local/bin`. Set `SNXW_INSTALL_DIR` to use another directory, or `SNXW_VERSION=v0.2.0` to pin a
 release. Windows builds are on the [releases page](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/releases).
 
 To build from source with Go 1.26.12 or newer:

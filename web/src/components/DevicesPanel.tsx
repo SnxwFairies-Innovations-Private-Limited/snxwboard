@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Laptop, RefreshCw, ShieldOff } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Laptop, RefreshCw, ShieldOff } from 'lucide-react';
 import { ApiError, SnxwBoardClient } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
+import { HOSTED_MCP_URL } from '../lib/links';
 import { sanitizeApiBaseUrl } from '../lib/security';
 import { defaultApiUrl, resolveApiTransportUrl } from '../lib/snxwbox';
 import type { AuthMode, DeviceRecord } from '../lib/types';
@@ -9,6 +11,7 @@ export interface DevicesPanelProps {
   client?: SnxwBoardClient;
   apiUrl?: string;
   authMode?: AuthMode;
+  onDevicesChange?: (devices: DeviceRecord[]) => void;
 }
 
 function formatLastSeen(value: string | null): string {
@@ -22,7 +25,12 @@ function formatLastSeen(value: string | null): string {
   return new Date(parsed).toISOString().slice(0, 16).replace('T', ' ');
 }
 
-export function DevicesPanel({ client, apiUrl, authMode }: DevicesPanelProps) {
+export function DevicesPanel({
+  client,
+  apiUrl,
+  authMode,
+  onDevicesChange,
+}: DevicesPanelProps) {
   const resolvedClient = useMemo(() => {
     if (client) return client;
     const base = sanitizeApiBaseUrl(apiUrl || '') || defaultApiUrl();
@@ -33,13 +41,15 @@ export function DevicesPanel({ client, apiUrl, authMode }: DevicesPanelProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [copied, setCopied] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<{ key: string; ok: boolean } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      setDevices(await resolvedClient.getDevices());
+      const nextDevices = await resolvedClient.getDevices();
+      setDevices(nextDevices);
+      onDevicesChange?.(nextDevices);
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         setError('Sign in to manage connected devices.');
@@ -50,22 +60,33 @@ export function DevicesPanel({ client, apiUrl, authMode }: DevicesPanelProps) {
     } finally {
       setLoading(false);
     }
-  }, [resolvedClient]);
+  }, [resolvedClient, onDevicesChange]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   const copyText = async (text: string, key: string) => {
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard) {
-        await navigator.clipboard.writeText(text);
-      }
-      setCopied(key);
-      setTimeout(() => setCopied((current) => (current === key ? null : current)), 1800);
-    } catch {
-      setCopied(null);
-    }
+    const ok = await copyTextToClipboard(text);
+    setCopyState({ key, ok });
+    setTimeout(
+      () => setCopyState((current) => (current?.key === key ? null : current)),
+      2400,
+    );
+  };
+
+  const renderCopyLabel = (key: string) => {
+    if (copyState?.key !== key) return 'Copy';
+    return copyState.ok ? 'Copied' : 'Copy failed — select text manually';
+  };
+
+  const renderCopyIcon = (key: string) => {
+    if (copyState?.key !== key) return <Copy className="h-3.5 w-3.5" />;
+    return copyState.ok ? (
+      <Check className="h-3.5 w-3.5" />
+    ) : (
+      <AlertTriangle className="h-3.5 w-3.5" />
+    );
   };
 
   const handleRevoke = async (device: DeviceRecord) => {
@@ -73,7 +94,9 @@ export function DevicesPanel({ client, apiUrl, authMode }: DevicesPanelProps) {
     setError(null);
     try {
       await resolvedClient.revokeDevice(device.id);
-      setDevices((prev) => prev.filter((item) => item.id !== device.id));
+      const nextDevices = devices.filter((item) => item.id !== device.id);
+      setDevices(nextDevices);
+      onDevicesChange?.(nextDevices);
     } catch (err) {
       setError(err instanceof ApiError ? 'Could not revoke this device.' : 'Could not revoke this device.');
     } finally {
@@ -115,23 +138,23 @@ export function DevicesPanel({ client, apiUrl, authMode }: DevicesPanelProps) {
               aria-label="Copy snxw login command"
               className="text-ink-secondary inline-flex items-center gap-1 text-[11px] font-medium"
             >
-              {copied === 'login' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied === 'login' ? 'Copied' : 'Copy'}
+              {renderCopyIcon('login')}
+              {renderCopyLabel('login')}
             </button>
           </div>
         </div>
         <div>
           <p className="text-ink-secondary text-xs font-medium">Hosted MCP URL</p>
           <div className="surface-muted mt-1.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2">
-            <code className="text-ink font-mono text-xs">https://mcp.snxwboard.app</code>
+            <code className="text-ink font-mono text-xs">{HOSTED_MCP_URL}</code>
             <button
               type="button"
-              onClick={() => void copyText('https://mcp.snxwboard.app', 'mcp')}
+              onClick={() => void copyText(HOSTED_MCP_URL, 'mcp')}
               aria-label="Copy hosted MCP URL"
               className="text-ink-secondary inline-flex items-center gap-1 text-[11px] font-medium"
             >
-              {copied === 'mcp' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied === 'mcp' ? 'Copied' : 'Copy'}
+              {renderCopyIcon('mcp')}
+              {renderCopyLabel('mcp')}
             </button>
           </div>
         </div>

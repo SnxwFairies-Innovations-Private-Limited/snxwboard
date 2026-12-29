@@ -526,7 +526,7 @@ export function handleAuthMe(c: Context<AppEnv>): Response {
     device_id: identity.device_id ?? null,
     device_name: identity.device_name ?? null,
     machine_id: identity.machine_id,
-    mcp_url: "https://mcp.snxwboard.app",
+    mcp_url: "https://mcp.snxwboard.app/mcp",
     hosted_multi_tenant: isHostedMultiTenant(c.env),
     auth_method: identity.auth_method ?? null,
   });

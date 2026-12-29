@@ -27,7 +27,7 @@ import (
 
 const (
 	defaultCloudURL = "https://api.snxwboard.app"
-	hostedMCPURL    = "https://mcp.snxwboard.app"
+	hostedMCPURL    = "https://mcp.snxwboard.app/mcp"
 )
 
 var (
