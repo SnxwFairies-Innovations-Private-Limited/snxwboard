@@ -5,3 +5,6 @@ bin/
 coverage
 coverage.out
 dist/
+
+# TypeScript incremental build cache
+*.tsbuildinfo
