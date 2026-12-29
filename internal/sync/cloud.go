@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snxwfairies/snxwboard/internal/config"
@@ -94,31 +95,64 @@ func validateCloudURL(raw string) error {
 }
 
 func LoadConfig(dir string) Config {
-	var cfg Config
-	fromEnv := ConfigFromEnv()
-	if fromEnv.CloudURL != "" || fromEnv.Token != "" || fromEnv.OpsSecret != "" ||
-		fromEnv.Handle != "" || fromEnv.MachineID != "" {
-		cfg = fromEnv
-	} else {
-		if dir == "" {
-			return Config{}
-		}
-		env, err := config.LoadCloudEnv(dir)
-		if err != nil {
-			return Config{}
-		}
-		cfg = Config{
-			CloudURL:  strings.TrimSpace(env.CloudURL),
-			Token:     strings.TrimSpace(env.CloudToken),
-			OpsSecret: strings.TrimSpace(env.OpsSecret),
-			Handle:    strings.TrimSpace(env.Handle),
-			MachineID: strings.TrimSpace(env.MachineID),
-		}
-	}
-	if cfg.CloudURL != "" && validateCloudURL(cfg.CloudURL) != nil {
-		return Config{}
-	}
+	cfg, _ := LoadConfigWithError(dir)
 	return cfg
+}
+
+func sameOrigin(a, b string) bool {
+	au, err := url.Parse(strings.TrimSpace(a))
+	if err != nil || au.Host == "" {
+		return false
+	}
+	bu, err := url.Parse(strings.TrimSpace(b))
+	if err != nil || bu.Host == "" {
+		return false
+	}
+	return strings.EqualFold(au.Scheme, bu.Scheme) && strings.EqualFold(au.Host, bu.Host)
+}
+
+func LoadConfigWithError(dir string) (Config, error) {
+	var (
+		file    config.CloudEnv
+		fileErr error
+	)
+	if dir != "" {
+		file, fileErr = config.LoadCloudEnv(dir)
+	}
+	cfg := Config{
+		CloudURL:  strings.TrimSpace(file.CloudURL),
+		Token:     strings.TrimSpace(file.CloudToken),
+		OpsSecret: strings.TrimSpace(file.OpsSecret),
+		Handle:    strings.TrimSpace(file.Handle),
+		MachineID: strings.TrimSpace(file.MachineID),
+	}
+	fromEnv := ConfigFromEnv()
+	urlFromEnv := fromEnv.CloudURL != ""
+	if urlFromEnv {
+		cfg.CloudURL = fromEnv.CloudURL
+	}
+	if fromEnv.Token != "" {
+		cfg.Token = fromEnv.Token
+	}
+	if fromEnv.OpsSecret != "" {
+		cfg.OpsSecret = fromEnv.OpsSecret
+	}
+	if fromEnv.Handle != "" {
+		cfg.Handle = fromEnv.Handle
+	}
+	if fromEnv.MachineID != "" {
+		cfg.MachineID = fromEnv.MachineID
+	}
+	if urlFromEnv && fromEnv.Token == "" && cfg.Token != "" && !sameOrigin(strings.TrimSpace(file.CloudURL), cfg.CloudURL) {
+		err := fmt.Errorf("refusing to send the cloud.env token to %s: it is saved for %s; set SNXW_CLOUD_TOKEN for the new host or run snxw login", cfg.CloudURL, strings.TrimSpace(file.CloudURL))
+		return Config{}, errors.Join(fileErr, err)
+	}
+	if cfg.CloudURL != "" {
+		if err := validateCloudURL(cfg.CloudURL); err != nil {
+			return Config{}, errors.Join(fileErr, err)
+		}
+	}
+	return cfg, fileErr
 }
 
 func (c Config) Enabled() bool {
@@ -209,6 +243,10 @@ type Bridge struct {
 	dropMu          sync.Mutex
 	droppedSinceLog int
 	lastDropLog     time.Time
+
+	finalMu      sync.Mutex
+	finalPending []pendingOpsEvent
+	connected    atomic.Bool
 }
 
 func applyConfigDefaults(cfg *Config) {
@@ -388,6 +426,19 @@ func (b *Bridge) recordDropped(n int, reason string) {
 	}
 }
 
+func (b *Bridge) Connected() bool {
+	if b == nil {
+		return false
+	}
+	return b.connected.Load()
+}
+
+func (b *Bridge) setConnected(v bool) {
+	if b != nil {
+		b.connected.Store(v)
+	}
+}
+
 func (b *Bridge) LastEventID() string {
 	if b == nil {
 		return ""
@@ -418,12 +469,14 @@ func (b *Bridge) heartbeatLoop(ctx context.Context) {
 		}
 		wait := b.cfg.HeartbeatInterval
 		if err != nil {
+			b.setConnected(false)
 			b.log.Warn("cloud presence post failed", "err", err)
 			backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
 			if backoff > wait {
 				wait = backoff
 			}
 		} else {
+			b.setConnected(true)
 			backoff = 0
 		}
 		select {
@@ -457,6 +510,9 @@ func derivePresence(handle, machineID string, sessions []fold.Session, connected
 	var primary *fold.Session
 	for i := range sessions {
 		s := &sessions[i]
+		if !presenceEligible(s) {
+			continue
+		}
 		switch s.Status {
 		case fold.StatusWaiting:
 			status = "waiting_for_you"
@@ -480,6 +536,15 @@ func derivePresence(handle, machineID string, sessions []fold.Session, connected
 		p.Branch = clipLen(strings.TrimSpace(primary.Branch), 500)
 	}
 	return p
+}
+
+func presenceEligible(s *fold.Session) bool {
+	switch s.Status {
+	case fold.StatusRunning, fold.StatusWaiting, fold.StatusIdle:
+		return true
+	default:
+		return false
+	}
 }
 
 func sessionPriority(cand, curr *fold.Session) bool {
@@ -582,6 +647,14 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 	defer ticker.Stop()
 
 	pending := make([]pendingOpsEvent, 0, b.cfg.MaxBatchSize)
+	defer func() {
+		if len(pending) == 0 {
+			return
+		}
+		b.finalMu.Lock()
+		b.finalPending = append(b.finalPending, pending...)
+		b.finalMu.Unlock()
+	}()
 	backoff := time.Duration(0)
 	var nextAllowed time.Time
 
@@ -695,6 +768,39 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 	}
 }
 
+func (b *Bridge) FinalFlush(ctx context.Context) {
+	if b == nil || ctx == nil {
+		return
+	}
+	b.finalMu.Lock()
+	items := append([]pendingOpsEvent(nil), b.finalPending...)
+	b.finalPending = nil
+	b.finalMu.Unlock()
+	for {
+		select {
+		case item := <-b.outbox:
+			items = append(items, pendingOpsEvent{ev: b.toOpsEvent(item)})
+		default:
+			goto drained
+		}
+	}
+drained:
+	for len(items) > 0 {
+		if ctx.Err() != nil {
+			return
+		}
+		n := len(items)
+		if n > b.cfg.MaxBatchSize {
+			n = b.cfg.MaxBatchSize
+		}
+		chunk := items[:n]
+		if _, err := b.sendPendingOpsEvents(ctx, chunk); err != nil {
+			return
+		}
+		items = items[n:]
+	}
+}
+
 func (b *Bridge) dropOrSplit(ctx context.Context, items []pendingOpsEvent, reason string) ([]pendingOpsEvent, error) {
 	if len(items) == 1 {
 		b.recordDropped(1, reason)
@@ -746,7 +852,7 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.baseURL+"/v1/ops/events", bytes.NewReader(wireBytes))
 	if err != nil {
-		return bumpAttempts(items), err
+		return items, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
@@ -758,7 +864,7 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
-		return bumpAttempts(items), err
+		return items, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -784,6 +890,9 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 		resp.StatusCode != http.StatusRequestTimeout {
 		b.recordDropped(len(items), fmt.Sprintf("http_%d", resp.StatusCode))
 		return nil, nil
+	}
+	if resp.StatusCode >= 500 {
+		return items, fmt.Errorf("POST /v1/ops/events: unexpected status %s", resp.Status)
 	}
 	return bumpAttempts(items), fmt.Errorf("POST /v1/ops/events: unexpected status %s", resp.Status)
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -165,7 +166,7 @@ func (b *HTTPBackend) postJSON(ctx context.Context, path string, in any, wantSta
 	defer resp.Body.Close()
 	if resp.StatusCode != wantStatus {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<12))
-		return fmt.Errorf("%s: %s: %s", path, resp.Status, bytes.TrimSpace(msg))
+		return b.responseError(ctx, path, resp, msg)
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -188,12 +189,48 @@ func (b *HTTPBackend) get(ctx context.Context, path string, q url.Values, out an
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<12))
-		return fmt.Errorf("%s: %s: %s", path, resp.Status, bytes.TrimSpace(msg))
+		return b.responseError(ctx, path, resp, msg)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 		return fmt.Errorf("%s: decode: %w", path, err)
 	}
 	return nil
+}
+
+func (b *HTTPBackend) responseError(ctx context.Context, path string, resp *http.Response, msg []byte) error {
+	trimmed := strings.TrimSpace(string(msg))
+	if resp.StatusCode == http.StatusNotFound && strings.HasPrefix(path, "/v1/") && trimmed == "404 page not found" {
+		version := b.daemonVersion(ctx)
+		if version != "" {
+			return fmt.Errorf("%s: daemon at %s (version %s) does not support this route; it is probably older than this CLI, update and restart it", path, b.addr, version)
+		}
+		return fmt.Errorf("%s: daemon at %s does not support this route; it is probably older than this CLI, update and restart it", path, b.addr)
+	}
+	return fmt.Errorf("%s: %s: %s", path, resp.Status, trimmed)
+}
+
+func (b *HTTPBackend) daemonVersion(ctx context.Context) string {
+	healthCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(healthCtx, http.MethodGet, "http://"+b.addr+"/healthz", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&body); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(body.Version)
 }
 
 func (b *HTTPBackend) authorise(req *http.Request) {

@@ -15,6 +15,7 @@ import (
 
 var wsPingInterval = 45 * time.Second
 var wsDialTimeout = 15 * time.Second
+var wsStableConnection = 30 * time.Second
 
 func (b *Bridge) wsEndpoint(lastEventID string) string {
 	base := b.baseURL
@@ -75,6 +76,10 @@ func (b *Bridge) drainInboxWSOnce(ctx context.Context) (bool, bool, error) {
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(4 << 20)
+	connectedAt := b.now()
+	stable := func(progressed bool) bool {
+		return progressed || b.now().Sub(connectedAt) >= wsStableConnection
+	}
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -110,7 +115,7 @@ func (b *Bridge) drainInboxWSOnce(ctx context.Context) (bool, bool, error) {
 			if ctx.Err() != nil {
 				return progressed, false, ctx.Err()
 			}
-			return progressed, false, err
+			return stable(progressed), false, err
 		}
 		if typ != websocket.MessageText && typ != websocket.MessageBinary {
 			continue
@@ -128,7 +133,7 @@ func (b *Bridge) drainInboxWSOnce(ctx context.Context) (bool, bool, error) {
 		}
 		id := wsFrameID(frame.ID)
 		if err := b.handleInboxFrame(sessionCtx, id, frame.Event, frame.Data); err != nil {
-			return progressed, false, err
+			return stable(progressed), false, err
 		}
 		if id != "" {
 			b.setLastEventID(id)

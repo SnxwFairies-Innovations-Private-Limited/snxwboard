@@ -278,8 +278,7 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 		}
 		if err := loginPollWait(ctx, wait); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				fmt.Println("Login cancelled.")
-				return nil
+				return fmt.Errorf("login cancelled: %w", err)
 			}
 			return err
 		}
@@ -292,8 +291,7 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 		pollResp, err := loginHTTPClient.Do(pollReq)
 		if err != nil {
 			if ctx.Err() != nil {
-				fmt.Println("Login cancelled.")
-				return nil
+				return fmt.Errorf("login cancelled: %w", ctx.Err())
 			}
 			transientFailures++
 			if transientFailures > 5 {
@@ -305,8 +303,7 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 		_ = pollResp.Body.Close()
 		if readErr != nil {
 			if ctx.Err() != nil {
-				fmt.Println("Login cancelled.")
-				return nil
+				return fmt.Errorf("login cancelled: %w", ctx.Err())
 			}
 			transientFailures++
 			if transientFailures > 5 {
@@ -451,8 +448,31 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 	}
 
 	fmt.Printf("Hosted MCP URL: %s\n", hostedMCPURL)
-	fmt.Println("Run `snxw up` to start syncing this device.")
+	if daemonRunningAt(config.Addr()) {
+		fmt.Printf("The snxw daemon is running at %s; restart it (`snxw up`) to use the new cloud connection.\n", config.Addr())
+	} else {
+		fmt.Println("Run `snxw up` to start syncing this device.")
+	}
 	return nil
+}
+
+func daemonRunningAt(addr string) bool {
+	client := &http.Client{Timeout: time.Second}
+	resp, err := client.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var body struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&body); err != nil {
+		return false
+	}
+	return body.OK
 }
 
 func readSmallBody(r io.Reader) string {
@@ -513,7 +533,14 @@ func revokeCloudDevice(ctx context.Context, env config.CloudEnv) error {
 	return nil
 }
 
-func runLogout() error {
+func runLogout(args ...string) error {
+	if len(args) > 0 {
+		if len(args) == 1 && isHelpArg(args[0]) {
+			fmt.Print(usage)
+			return nil
+		}
+		return fmt.Errorf("unexpected argument %q for logout", args[0])
+	}
 	dir, err := config.Dir()
 	if err != nil {
 		return err
@@ -524,11 +551,18 @@ func runLogout() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := revokeCloudDevice(ctx, cloudEnv); err != nil {
-		fmt.Fprintln(os.Stderr, "snxw: warning: could not revoke device token:", sanitizeTerminalText(err.Error()))
+	revokeErr := revokeCloudDevice(ctx, cloudEnv)
+	if revokeErr != nil {
+		fmt.Fprintf(os.Stderr, "snxw: warning: could not revoke device token: %s. The device is still valid on the server; revoke it in the console. A running daemon must be restarted.\n", sanitizeTerminalText(revokeErr.Error()))
 	}
 	if err := config.RemoveCloudEnv(dir); err != nil {
+		if revokeErr != nil {
+			return errors.Join(err, fmt.Errorf("the device is still valid on the server; revoke it in the console and restart any running daemon"))
+		}
 		return err
+	}
+	if revokeErr != nil {
+		return errors.New("local login removed, but the device is still valid on the server; revoke it in the console and restart any running daemon")
 	}
 	fmt.Println("Disconnected cloud sync from this device.")
 	return nil
@@ -557,7 +591,7 @@ func confirmDefaultYes(r io.Reader) bool {
 	reader := bufio.NewReader(r)
 	line, err := reader.ReadString('\n')
 	if err != nil && len(strings.TrimSpace(line)) == 0 {
-		return true
+		return false
 	}
 	answer := strings.ToLower(strings.TrimSpace(line))
 	return answer == "" || answer == "y" || answer == "yes"
