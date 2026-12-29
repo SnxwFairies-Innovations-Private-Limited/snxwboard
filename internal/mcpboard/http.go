@@ -198,19 +198,31 @@ func (b *HTTPBackend) get(ctx context.Context, path string, q url.Values, out an
 }
 
 func (b *HTTPBackend) responseError(ctx context.Context, path string, resp *http.Response, msg []byte) error {
-	trimmed := strings.TrimSpace(string(msg))
-	if resp.StatusCode == http.StatusNotFound && strings.HasPrefix(path, "/v1/") && trimmed == "404 page not found" {
-		version := b.daemonVersion(ctx)
-		if version != "" {
-			return fmt.Errorf("%s: daemon at %s (version %s) does not support this route; it is probably older than this CLI, update and restart it", path, b.addr, version)
-		}
-		return fmt.Errorf("%s: daemon at %s does not support this route; it is probably older than this CLI, update and restart it", path, b.addr)
+	if err := b.OutdatedDaemonError(ctx, path, resp.StatusCode, msg); err != nil {
+		return err
 	}
-	return fmt.Errorf("%s: %s: %s", path, resp.Status, trimmed)
+	return fmt.Errorf("%s: %s: %s", path, resp.Status, bytes.TrimSpace(msg))
+}
+
+func (b *HTTPBackend) OutdatedDaemonError(ctx context.Context, path string, status int, body []byte) error {
+	if !strings.HasPrefix(path, "/v1/") {
+		return nil
+	}
+	text := strings.TrimSpace(string(body))
+	missingGet := status == http.StatusNotFound && text == "404 page not found"
+	missingPost := status == http.StatusMethodNotAllowed && text == "Method Not Allowed"
+	if !missingGet && !missingPost {
+		return nil
+	}
+	daemon := "daemon at " + b.addr
+	if version := b.daemonVersion(ctx); version != "" {
+		daemon += " (version " + version + ")"
+	}
+	return fmt.Errorf("%s: %s does not support this route; it is probably older than this CLI, update and restart it", path, daemon)
 }
 
 func (b *HTTPBackend) daemonVersion(ctx context.Context) string {
-	healthCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(healthCtx, http.MethodGet, "http://"+b.addr+"/healthz", nil)
 	if err != nil {

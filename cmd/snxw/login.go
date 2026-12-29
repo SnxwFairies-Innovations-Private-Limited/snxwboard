@@ -106,6 +106,9 @@ func runLogin(args []string) error {
 	fs.BoolVar(&opts.noConnect, "no-connect", false, "skip connecting detected local coding agents")
 	fs.BoolVar(&opts.yes, "yes", false, "auto-confirm connecting detected local coding agents")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -433,7 +436,15 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 			connectThem := opts.yes
 			if !connectThem {
 				fmt.Printf("Connect %s to snxwboard now? [Y/n] ", strings.Join(tools, ", "))
-				connectThem = confirmDefaultYes(os.Stdin)
+				answer := make(chan bool, 1)
+				go func(stdin io.Reader) { answer <- confirmDefaultYes(stdin) }(os.Stdin)
+				select {
+				case connectThem = <-answer:
+				case <-ctx.Done():
+				}
+				if ctx.Err() != nil {
+					return fmt.Errorf("login cancelled before connecting local tools (this device is already logged in): %w", ctx.Err())
+				}
 			}
 			if connectThem {
 				if cfg, lerr := config.Load(); lerr == nil {
@@ -534,12 +545,8 @@ func revokeCloudDevice(ctx context.Context, env config.CloudEnv) error {
 }
 
 func runLogout(args ...string) error {
-	if len(args) > 0 {
-		if len(args) == 1 && isHelpArg(args[0]) {
-			fmt.Print(usage)
-			return nil
-		}
-		return fmt.Errorf("unexpected argument %q for logout", args[0])
+	if help, err := rejectArgs("logout", args); help || err != nil {
+		return err
 	}
 	dir, err := config.Dir()
 	if err != nil {
@@ -553,16 +560,13 @@ func runLogout(args ...string) error {
 	defer cancel()
 	revokeErr := revokeCloudDevice(ctx, cloudEnv)
 	if revokeErr != nil {
-		fmt.Fprintf(os.Stderr, "snxw: warning: could not revoke device token: %s. The device is still valid on the server; revoke it in the console. A running daemon must be restarted.\n", sanitizeTerminalText(revokeErr.Error()))
+		revokeErr = fmt.Errorf("could not revoke the device token (%s): this device is still valid on the server; revoke it in the console and restart any running daemon", sanitizeTerminalText(revokeErr.Error()))
 	}
 	if err := config.RemoveCloudEnv(dir); err != nil {
-		if revokeErr != nil {
-			return errors.Join(err, fmt.Errorf("the device is still valid on the server; revoke it in the console and restart any running daemon"))
-		}
-		return err
+		return errors.Join(err, revokeErr)
 	}
 	if revokeErr != nil {
-		return errors.New("local login removed, but the device is still valid on the server; revoke it in the console and restart any running daemon")
+		return fmt.Errorf("local login removed, but %w", revokeErr)
 	}
 	fmt.Println("Disconnected cloud sync from this device.")
 	return nil

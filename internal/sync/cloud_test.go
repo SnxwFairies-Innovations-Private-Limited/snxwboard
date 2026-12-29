@@ -1341,10 +1341,21 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 	}
 
 	var permPosts atomic.Int32
+	var permDown atomic.Bool
+	permDown.Store(true)
+	permDelivered := make(chan struct{}, 1)
 	permServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/ops/events" {
 			permPosts.Add(1)
-			http.Error(w, "down forever", http.StatusInternalServerError)
+			if permDown.Load() {
+				http.Error(w, "down for now", http.StatusInternalServerError)
+				return
+			}
+			select {
+			case permDelivered <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		if r.URL.Path == "/v1/inbox/stream" {
@@ -1374,13 +1385,17 @@ func TestCloudBridgeOutboundQueueBoundUnderPermanentFailure(t *testing.T) {
 	defer cancel2()
 	bridge2.Start(ctx2)
 	bridge2.Enqueue([]store.Event{{Seq: 99, TS: 1700000003000, Source: "claude", Session: "s-perm", Kind: fold.KindToolStart, Body: json.RawMessage(`{}`)}}, nil)
-	time.Sleep(250 * time.Millisecond)
-	bridge2.Stop()
-
-	gotAttempts := permPosts.Load()
-	if gotAttempts < 2 || gotAttempts > 8 {
-		t.Fatalf("permanent 500 attempts = %d, want bounded retry count in [2..8]", gotAttempts)
+	outageDeadline := time.Now().Add(5 * time.Second)
+	for permPosts.Load() <= int32(defaultMaxRetryAttempts)+2 && time.Now().Before(outageDeadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
+	permDown.Store(false)
+	select {
+	case <-permDelivered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("event was dropped during the 500 outage after %d attempts", permPosts.Load())
+	}
+	bridge2.Stop()
 }
 
 func TestCloudBridgeOutboundPermanent400DoesNotLoop(t *testing.T) {

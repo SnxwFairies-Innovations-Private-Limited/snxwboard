@@ -244,9 +244,8 @@ type Bridge struct {
 	droppedSinceLog int
 	lastDropLog     time.Time
 
-	finalMu      sync.Mutex
-	finalPending []pendingOpsEvent
-	connected    atomic.Bool
+	unsent    []pendingOpsEvent
+	connected atomic.Bool
 }
 
 func applyConfigDefaults(cfg *Config) {
@@ -433,12 +432,6 @@ func (b *Bridge) Connected() bool {
 	return b.connected.Load()
 }
 
-func (b *Bridge) setConnected(v bool) {
-	if b != nil {
-		b.connected.Store(v)
-	}
-}
-
 func (b *Bridge) LastEventID() string {
 	if b == nil {
 		return ""
@@ -469,14 +462,14 @@ func (b *Bridge) heartbeatLoop(ctx context.Context) {
 		}
 		wait := b.cfg.HeartbeatInterval
 		if err != nil {
-			b.setConnected(false)
+			b.connected.Store(false)
 			b.log.Warn("cloud presence post failed", "err", err)
 			backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
 			if backoff > wait {
 				wait = backoff
 			}
 		} else {
-			b.setConnected(true)
+			b.connected.Store(true)
 			backoff = 0
 		}
 		select {
@@ -647,14 +640,7 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 	defer ticker.Stop()
 
 	pending := make([]pendingOpsEvent, 0, b.cfg.MaxBatchSize)
-	defer func() {
-		if len(pending) == 0 {
-			return
-		}
-		b.finalMu.Lock()
-		b.finalPending = append(b.finalPending, pending...)
-		b.finalMu.Unlock()
-	}()
+	defer func() { b.unsent = pending }()
 	backoff := time.Duration(0)
 	var nextAllowed time.Time
 
@@ -768,33 +754,40 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 	}
 }
 
-func (b *Bridge) FinalFlush(ctx context.Context) {
-	if b == nil || ctx == nil {
+func (b *Bridge) Shutdown(ctx context.Context) {
+	if b == nil {
 		return
 	}
-	b.finalMu.Lock()
-	items := append([]pendingOpsEvent(nil), b.finalPending...)
-	b.finalPending = nil
-	b.finalMu.Unlock()
-	for {
+	stopped := make(chan struct{})
+	go func() {
+		b.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		b.log.Warn("cloud sync did not stop in time; skipping final flush")
+		return
+	}
+	b.finalFlush(ctx)
+}
+
+func (b *Bridge) finalFlush(ctx context.Context) {
+	items := b.unsent
+	b.unsent = nil
+	for queued := true; queued; {
 		select {
 		case item := <-b.outbox:
 			items = append(items, pendingOpsEvent{ev: b.toOpsEvent(item)})
 		default:
-			goto drained
+			queued = false
 		}
 	}
-drained:
 	for len(items) > 0 {
-		if ctx.Err() != nil {
-			return
-		}
-		n := len(items)
-		if n > b.cfg.MaxBatchSize {
-			n = b.cfg.MaxBatchSize
-		}
-		chunk := items[:n]
-		if _, err := b.sendPendingOpsEvents(ctx, chunk); err != nil {
+		n := min(len(items), b.cfg.MaxBatchSize)
+		unsent, err := b.sendPendingOpsEvents(ctx, items[:n])
+		if err != nil {
+			b.log.Warn("cloud sync could not deliver events before shutdown", "undelivered", len(unsent)+len(items)-n, "err", err)
 			return
 		}
 		items = items[n:]
@@ -852,7 +845,7 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.baseURL+"/v1/ops/events", bytes.NewReader(wireBytes))
 	if err != nil {
-		return items, err
+		return bumpAttempts(items), err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")

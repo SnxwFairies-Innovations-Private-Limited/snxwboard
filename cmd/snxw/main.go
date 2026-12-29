@@ -28,13 +28,60 @@ import (
 var version = ""
 
 func init() {
-	if version != "" {
-		return
+	bi, ok := debug.ReadBuildInfo()
+	if version == "" {
+		version = "dev"
+		if ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			version = bi.Main.Version
+		}
 	}
-	version = "dev"
-	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
-		version = bi.Main.Version
+	if ok {
+		version = withCommit(version, bi.Settings)
 	}
+}
+
+func withCommit(v string, settings []debug.BuildSetting) string {
+	var revision string
+	var modified bool
+	for _, s := range settings {
+		switch s.Key {
+		case "vcs.revision":
+			revision = s.Value
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if revision == "" {
+		return v
+	}
+	if len(revision) > 7 {
+		revision = revision[:7]
+	}
+	if modified {
+		revision += "+dirty"
+	}
+	return v + " (" + revision + ")"
+}
+
+func isHelpArg(arg string) bool {
+	switch arg {
+	case "help", "--help", "-help", "-h":
+		return true
+	}
+	return false
+}
+
+func rejectArgs(command string, args []string) (help bool, err error) {
+	for _, arg := range args {
+		if isHelpArg(arg) {
+			fmt.Print(usage)
+			return true, nil
+		}
+	}
+	if len(args) > 0 {
+		return false, fmt.Errorf("unexpected argument %q for %s", args[0], command)
+	}
+	return false, nil
 }
 
 const usage = `snxw — local event daemon for coding agents
@@ -91,12 +138,15 @@ func run(args []string) error {
 		return nil
 	}
 	switch args[0] {
+	case "help", "--help", "-help", "-h":
+		fmt.Print(usage)
+		return nil
 	case "login":
 		return runLogin(args[1:])
 	case "logout":
-		return runLogout()
+		return runLogout(args[1:]...)
 	case "up":
-		return runUp()
+		return runUp(args[1:]...)
 	case "status":
 		return runStatus()
 	case "mcp":
@@ -126,7 +176,18 @@ func run(args []string) error {
 	}
 }
 
-func runUp() error {
+const bridgeShutdownTimeout = 3 * time.Second
+
+func runUp(args ...string) error {
+	if help, err := rejectArgs("up", args); help || err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveDaemon(ctx)
+}
+
+func serveDaemon(ctx context.Context) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -140,8 +201,9 @@ func runUp() error {
 	defer st.Close()
 
 	var (
-		srv    *server.Server
-		bridge *cloudsync.Bridge
+		srv      *server.Server
+		bridge   *cloudsync.Bridge
+		cloudCfg cloudsync.Config
 	)
 
 	srv = server.New(server.Options{
@@ -153,27 +215,35 @@ func runUp() error {
 		OnFlush: func(events []store.Event, sessions []fold.Session) {
 			bridge.Enqueue(events, sessions)
 		},
+		CloudStatus: func() server.CloudStatus {
+			if bridge == nil {
+				return server.CloudStatus{}
+			}
+			return server.CloudStatus{Enabled: true, Connected: bridge.Connected(), Handle: cloudCfg.Handle, URL: cloudCfg.CloudURL}
+		},
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if cloudCfg := cloudsync.LoadConfig(cfg.Dir); cloudCfg.Enabled() {
+	cloudCfg, cloudErr := cloudsync.LoadConfigWithError(cfg.Dir)
+	if cloudErr != nil {
+		logger.Warn("cloud config problem", "err", cloudErr)
+	}
+	if cloudCfg.Enabled() {
 		bridge = cloudsync.New(cloudCfg, cloudsync.Options{
 			Sessions: func(ctx context.Context) ([]fold.Session, error) {
 				return srv.SessionsSnapshot(ctx)
 			},
-			Ingest: func(_ context.Context, ev store.Event) error {
-				if !srv.EnqueueEvent(ev) {
-					return errors.New("ingest buffer full")
-				}
-				return nil
-			},
+			Ingest: inboxIngest(ctx, func(ev store.Event) bool {
+				return srv.EnqueueEvent(ev)
+			}),
 			ConnectedAgents: connectedAgentNames,
 			Logger:          logger,
 		})
-		bridge.Start(ctx)
-		defer bridge.Stop()
+		bridge.Start(context.WithoutCancel(ctx))
+		defer func() {
+			flushCtx, cancel := context.WithTimeout(context.Background(), bridgeShutdownTimeout)
+			defer cancel()
+			bridge.Shutdown(flushCtx)
+		}()
 		logger.Info("cloud sync bridge enabled", "url", cloudCfg.CloudURL, "handle", cloudCfg.Handle, "machine_id", cloudCfg.MachineID)
 	}
 
@@ -195,10 +265,26 @@ func runUp() error {
 	return srv.Serve(ctx, cfg.Addr)
 }
 
+func inboxIngest(daemon context.Context, enqueue func(store.Event) bool) func(context.Context, store.Event) error {
+	return func(_ context.Context, ev store.Event) error {
+		if daemon.Err() != nil {
+			return errors.New("daemon shutting down")
+		}
+		if !enqueue(ev) {
+			return errors.New("ingest buffer full")
+		}
+		return nil
+	}
+}
+
 func runStatus() error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	cloudCfg, cloudErr := cloudsync.LoadConfigWithError(cfg.Dir)
+	if cloudErr != nil {
+		fmt.Printf("cloud config problem: %v\n", cloudErr)
 	}
 	resp, err := httpClient().Get("http://" + cfg.Addr + "/healthz")
 	if err != nil {
@@ -207,8 +293,9 @@ func runStatus() error {
 	defer resp.Body.Close()
 
 	var health struct {
-		OK      bool   `json:"ok"`
-		Version string `json:"version"`
+		OK      bool                `json:"ok"`
+		Version string              `json:"version"`
+		Cloud   *server.CloudStatus `json:"cloud"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&health); err != nil {
 		return fmt.Errorf("read health: %w", err)
@@ -217,10 +304,16 @@ func runStatus() error {
 		return errors.New("daemon unhealthy")
 	}
 	fmt.Printf("ok snxw %s (%s)\n", health.Version, cfg.Addr)
-	cloudCfg := cloudsync.LoadConfig(cfg.Dir)
-	if cloudCfg.Enabled() {
-		fmt.Printf("cloud: %s @ %s\n", cloudCfg.Handle, cloudCfg.CloudURL)
-	} else {
+	switch cloud := health.Cloud; {
+	case cloud == nil:
+		fmt.Println("cloud: unknown (this daemon does not report it; update and restart it)")
+	case cloud.Enabled && cloud.Connected:
+		fmt.Printf("cloud: %s @ %s (connected)\n", cloud.Handle, cloud.URL)
+	case cloud.Enabled:
+		fmt.Printf("cloud: %s @ %s (not connected; see the daemon log)\n", cloud.Handle, cloud.URL)
+	case cloudCfg.Enabled():
+		fmt.Println("cloud: not connected (a login is configured; restart the daemon to use it)")
+	default:
 		fmt.Println("cloud: not connected (run snxw login)")
 	}
 	return nil

@@ -51,11 +51,9 @@ func TestLoadConfigReadsCloudEnvAndEnvOverrides(t *testing.T) {
 	if overridden.Handle != "@override" {
 		t.Fatalf("env override failed: %+v", overridden)
 	}
-	if overridden.CloudURL != "" || overridden.Token != "" || overridden.OpsSecret != "" || overridden.MachineID != "" {
-		t.Fatalf("env mode mixed fields from cloud.env: %+v", overridden)
-	}
-	if overridden.Enabled() {
-		t.Fatalf("partial env config must not be enabled by mixing cloud.env values: %+v", overridden)
+	if overridden.CloudURL != "https://api.example.com" || overridden.Token != "snxd_file_token" ||
+		overridden.OpsSecret != "file_ops_secret" || overridden.MachineID != "machine-file" || !overridden.Enabled() {
+		t.Fatalf("one env var must overlay cloud.env, not replace it: %+v", overridden)
 	}
 	t.Setenv("SNXW_CLOUD_URL", "https://env.example.com")
 	t.Setenv("SNXW_CLOUD_TOKEN", "snxd_env_token")
