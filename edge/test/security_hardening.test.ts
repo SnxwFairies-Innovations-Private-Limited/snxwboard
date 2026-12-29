@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
-import worker, { app } from "../src/index";
+import worker, {
+  app,
+  classifyWorkspaceWriteRoute,
+  QUOTA_EXEMPT_MUTATIONS,
+} from "../src/index";
 import {
   SESSION_COOKIE_NAME,
   identityForDeviceId,
@@ -8,6 +12,7 @@ import {
   verifyCookieValue,
 } from "../src/auth";
 import { deviceAuthServerKey } from "../src/device_auth";
+import { runDueSchedules } from "../src/schedules";
 import type { Env } from "../src/types";
 import {
   call,
@@ -477,6 +482,15 @@ describe("security hardening regressions", () => {
     ctx.db.db
       .prepare("INSERT INTO identity_invites (code_hash, identity_id, created_by, created_at, expires_at) VALUES ('inv_pre', ?, '@admin', ?, ?)")
       .run(pre.id, now, new Date(Date.now() + 86_400_000).toISOString());
+    ctx.db.db
+      .prepare(
+        `INSERT INTO devices
+           (id, workspace_id, owner_identity_id, device_name, machine_id, os, arch, handle,
+            token_hash, ops_secret_salt, connected_agents, last_seen_at, created_at, updated_at, revoked_at)
+         VALUES ('dev_pre', 'workspace', ?, 'Pre Laptop', 'machine-pre', '', '', '@pre-laptop',
+                 ?, 'salt', '[]', NULL, ?, ?, NULL)`,
+      )
+      .run(pre.id, await sha256Hex("pre-owner-device-token"), now, now);
     expect((await call(app, env, "/v1/cards", { token: oldToken })).status).toBe(200);
 
     const ownerCookie = await oauthSignIn(env, "owner@example.com");
@@ -494,6 +508,9 @@ describe("security hardening regressions", () => {
       ctx.db.query("SELECT code_hash FROM identity_invites WHERE identity_id = ?", pre.id),
     ).toHaveLength(0);
     expect((await call(app, env, "/v1/cards", { token: oldToken })).status).toBe(401);
+    expect(
+      ctx.db.one<{ revoked_at: string | null }>("SELECT revoked_at FROM devices WHERE id = 'dev_pre'")?.revoked_at,
+    ).not.toBeNull();
     expect((await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } })).status).toBe(200);
   });
 
@@ -1160,5 +1177,307 @@ describe("security hardening regressions", () => {
     expect(ctx.db.query("SELECT id FROM companies")).toHaveLength(0);
     expect(ctx.db.query("SELECT name FROM task_people")).toHaveLength(0);
     expect(ctx.db.query("SELECT id FROM ops_digests")).toHaveLength(0);
+  });
+
+  it("classifies every mutating /v1 route as metered or explicitly exempt", () => {
+    const safe = new Set(["GET", "HEAD", "OPTIONS", "ALL"]);
+    const routes = (
+      app as unknown as { routes: Array<{ method: string; path: string }> }
+    ).routes.filter(
+      (route) =>
+        route.path.startsWith("/v1/") &&
+        route.path !== "/v1/*" &&
+        !safe.has(route.method.toUpperCase()),
+    );
+    expect(routes.length).toBeGreaterThan(40);
+    for (const route of routes) {
+      expect(["metered", "exempt", "conditional"], `${route.method} ${route.path}`).toContain(
+        classifyWorkspaceWriteRoute(route.method, route.path),
+      );
+    }
+    expect(QUOTA_EXEMPT_MUTATIONS.length).toBeGreaterThan(10);
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/notes")).toBe("metered");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/team/link")).toBe("metered");
+    expect(classifyWorkspaceWriteRoute("PUT", "/v1/ship/repos")).toBe("metered");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/team")).toBe("conditional");
+    expect(classifyWorkspaceWriteRoute("PATCH", "/v1/identities/:handle")).toBe("conditional");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/auth/device/poll")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/inbox/ws-ticket")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("DELETE", "/v1/devices/:id")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/devices/:id/revoke")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/devices/self/revoke")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/runs/:id/stop")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/ops/events")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/presence")).toBe("exempt");
+    expect(classifyWorkspaceWriteRoute("POST", "/v1/invites/check")).toBe("exempt");
+  });
+
+  it("enforces default workspace write quotas on team routes and admin identity patches while exempting owner safety actions", async () => {
+    const ctx = createTestContext();
+    const env = { ...ctx.env, WORKSPACE_DAILY_BYTES_CAP: "1" } as Env;
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const admin = await seedIdentity(ctx.db, "@admin", "admin");
+    await seedIdentity(ctx.db, "@target", "builder");
+
+    const teamFull = await call(app, env, "/v1/team", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Asha", view: "full" },
+    });
+    expect(teamFull.status).toBe(429);
+    expect(((await teamFull.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+
+    const teamLink = await call(app, env, "/v1/team/link", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Asha" },
+    });
+    expect(teamLink.status).toBe(429);
+
+    const adminPatch = await call(app, env, "/v1/identities/@target", {
+      method: "PATCH",
+      token: admin.token,
+      body: { role: "observer" },
+    });
+    expect(adminPatch.status).toBe(429);
+
+    const ownerDemote = await call(app, env, "/v1/identities/@target", {
+      method: "PATCH",
+      token: owner.token,
+      body: { role: "observer" },
+    });
+    expect(ownerDemote.status).toBe(200);
+
+    const ownerRevoke = await call(app, env, "/v1/team", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Nobody", view: "none" },
+    });
+    expect(ownerRevoke.status).toBe(200);
+  });
+
+  it("rejects observers before charging quota and allows owner revocations after quota exhaustion", async () => {
+    const ctx = createTestContext();
+    const env = { ...ctx.env, WORKSPACE_DAILY_WRITES_CAP: "1" } as Env;
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const observer = await seedIdentity(ctx.db, "@observer", "observer");
+    await seedIdentity(ctx.db, "@target", "builder");
+    const ownerRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = '@owner'")!;
+    const now = new Date().toISOString();
+    ctx.db.db
+      .prepare(
+        `INSERT INTO devices
+           (id, workspace_id, owner_identity_id, device_name, machine_id, os, arch, handle,
+            token_hash, ops_secret_salt, connected_agents, last_seen_at, created_at, updated_at, revoked_at)
+         VALUES ('dev_quota', 'workspace', ?, 'Quota Laptop', 'machine-quota', '', '', '@quota-laptop',
+                 ?, 'salt', '[]', NULL, ?, ?, NULL)`,
+      )
+      .run(ownerRow.id, await sha256Hex("quota-device-token"), now, now);
+
+    const observerWrite = await call(app, env, "/v1/notes", {
+      method: "POST",
+      token: observer.token,
+      body: { title: "No", body: "No" },
+    });
+    expect(observerWrite.status).toBe(403);
+    expect(((await observerWrite.json()) as { error: { code: string } }).error.code).toBe("forbidden");
+    expect(ctx.db.query("SELECT * FROM workspace_daily_quotas")).toHaveLength(0);
+
+    const first = await call(app, env, "/v1/notes", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "One", body: "One" },
+    });
+    expect(first.status).toBe(200);
+    const blocked = await call(app, env, "/v1/notes", {
+      method: "POST",
+      token: owner.token,
+      body: { title: "Two", body: "Two" },
+    });
+    expect(blocked.status).toBe(429);
+    expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+
+    const revoke = await call(app, env, "/v1/devices/dev_quota/revoke", {
+      method: "POST",
+      token: owner.token,
+    });
+    expect(revoke.status).toBe(200);
+    const demote = await call(app, env, "/v1/identities/@target", {
+      method: "PATCH",
+      token: owner.token,
+      body: { role: "observer" },
+    });
+    expect(demote.status).toBe(200);
+  });
+
+  it("defers due scheduled messages when the workspace write quota is exhausted", async () => {
+    const ctx = createTestContext();
+    const env = { ...ctx.env, WORKSPACE_DAILY_BYTES_CAP: "1" } as Env;
+    await seedIdentity(ctx.db, "@owner", "owner");
+    await seedIdentity(ctx.db, "@agent", "builder");
+    const now = new Date("2026-11-25T10:00:30.000Z");
+    ctx.db.db
+      .prepare(
+        `INSERT INTO schedules
+           (id, workspace_id, name, cron, from_handle, to_handle, command, body, enabled, next_run_at, last_run_at, created_by, created_at, updated_at)
+         VALUES ('sch_quota', 'workspace', 'quota', '* * * * *', '@owner', '@agent', NULL, 'tick', 1, '2026-11-25T10:00:00.000Z', NULL, '@owner', ?, ?)`,
+      )
+      .run(now.toISOString(), now.toISOString());
+    const result = await runDueSchedules(env, now);
+    expect(result.fired).toBe(0);
+    expect(ctx.db.query("SELECT seq FROM messages")).toHaveLength(0);
+    const row = ctx.db.one<{ next_run_at: string; last_run_at: string | null }>(
+      "SELECT next_run_at, last_run_at FROM schedules WHERE id = 'sch_quota'",
+    )!;
+    expect(row.next_run_at).toBe("2026-11-25T10:01:00.000Z");
+    expect(row.last_run_at).toBeNull();
+  });
+
+  it("enforces the workspace identity cap when creating a team member", async () => {
+    const ctx = createTestContext();
+    const env = { ...ctx.env, MAX_IDENTITIES_PER_WORKSPACE: "1" } as Env;
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const person = await call(app, env, "/v1/people", {
+      method: "POST",
+      token: owner.token,
+      body: { name: "Asha" },
+    });
+    expect(person.status).toBe(200);
+    const member = await call(app, env, "/v1/team", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Asha", view: "mine" },
+    });
+    expect(member.status).toBe(429);
+    expect(((await member.json()) as { error: { code: string } }).error.code).toBe("identity_limit_reached");
+  });
+
+  it("closes an admin socket subscribed to another handle immediately on demotion", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await seedIdentity(ctx.db, "@owner", "owner");
+      const admin = await seedIdentity(ctx.db, "@admin", "admin");
+      const opened = await call(app, env, "/v1/inbox/ws?handle=@owner", {
+        headers: { upgrade: "websocket" },
+        token: admin.token,
+      });
+      expect(opened.status).toBe(101);
+      const socket = ctx.state.sockets[0] as FakeWebSocket;
+      const demoted = await call(app, env, "/v1/identities/@admin", {
+        method: "PATCH",
+        token: owner.token,
+        body: { role: "observer" },
+      });
+      expect(demoted.status).toBe(200);
+      expect(socket.closed).toEqual({ code: 4001, reason: "access changed" });
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("closes a member's device socket when team access is downgraded", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await seedIdentity(ctx.db, "@owner", "owner");
+      const member = await seedIdentity(ctx.db, "@member", "builder");
+      const memberRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = '@member'")!;
+      ctx.db.db
+        .prepare("UPDATE identities SET person = 'Asha', board_view = 'full' WHERE id = ?")
+        .run(memberRow.id);
+      const now = new Date().toISOString();
+      const deviceToken = "snxd_member_downgrade_token_123456";
+      ctx.db.db
+        .prepare(
+          `INSERT INTO devices
+             (id, workspace_id, owner_identity_id, device_name, machine_id, os, arch, handle,
+              token_hash, ops_secret_salt, connected_agents, last_seen_at, created_at, updated_at, revoked_at)
+           VALUES ('dev_downgrade', 'workspace', ?, 'Asha Laptop', 'machine-asha', '', '', '@asha-laptop',
+                   ?, 'salt', '[]', NULL, ?, ?, NULL)`,
+        )
+        .run(memberRow.id, await sha256Hex(deviceToken), now, now);
+      const opened = await call(app, env, "/v1/inbox/ws?handle=@asha-laptop", {
+        headers: { upgrade: "websocket" },
+        token: deviceToken,
+      });
+      expect(opened.status).toBe(101);
+      const socket = ctx.state.sockets[0] as FakeWebSocket;
+      expect(member.handle).toBe("@member");
+      const downgraded = await call(app, env, "/v1/team", {
+        method: "POST",
+        token: owner.token,
+        body: { person: "Asha", view: "mine" },
+      });
+      expect(downgraded.status).toBe(200);
+      expect(socket.closed).toEqual({ code: 4001, reason: "access changed" });
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("rejects a WS ticket minted before team access is set to none", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const member = await seedIdentity(ctx.db, "@member", "builder");
+    const memberRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = '@member'")!;
+    ctx.db.db.prepare("UPDATE identities SET person = 'Asha' WHERE id = ?").run(memberRow.id);
+    const ticketRes = await call(app, env, "/v1/inbox/ws-ticket", {
+      method: "POST",
+      token: member.token,
+    });
+    expect(ticketRes.status).toBe(200);
+    const { ticket } = (await ticketRes.json()) as { ticket: string };
+    const revoked = await call(app, env, "/v1/team", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Asha", view: "none" },
+    });
+    expect(revoked.status).toBe(200);
+    const upgrade = await call(
+      app,
+      env,
+      `/v1/inbox/ws?handle=${encodeURIComponent(member.handle)}&ticket=${encodeURIComponent(ticket)}`,
+      { headers: { upgrade: "websocket" } },
+    );
+    expect(upgrade.status).toBe(401);
+    expect(
+      ctx.db.one<{ session_version: number }>("SELECT session_version FROM identities WHERE id = ?", memberRow.id)
+        ?.session_version,
+    ).toBe(2);
+  });
+
+  it("returns 200 rather than 409 when the hub is unavailable during identity demotion", async () => {
+    const ctx = createTestContext();
+    const baseEnv = deviceEnv(ctx.env);
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    await seedIdentity(ctx.db, "@target", "builder");
+    const originalName = baseEnv.WORKSPACE_HUB.idFromName("workspace");
+    const baseHub = baseEnv.WORKSPACE_HUB.get(originalName);
+    const flakyHub = {
+      idFromName: (name: string) => baseEnv.WORKSPACE_HUB.idFromName(name),
+      get: () => ({
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === "DELETE") throw new Error("hub unavailable");
+          return baseHub.fetch(input as never, init as never);
+        },
+      }),
+    };
+    const env = {
+      ...baseEnv,
+      WORKSPACE_HUB: flakyHub as unknown as Env["WORKSPACE_HUB"],
+    } as Env;
+    const res = await call(app, env, "/v1/identities/@target", {
+      method: "PATCH",
+      token: owner.token,
+      body: { role: "observer" },
+    });
+    expect(res.status).toBe(200);
+    expect(
+      ctx.db.one<{ role: string }>("SELECT role FROM identities WHERE handle = '@target'")?.role,
+    ).toBe("observer");
   });
 });

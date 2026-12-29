@@ -221,6 +221,9 @@ async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | 
         statements.push(
           env.DB.prepare("DELETE FROM identity_sessions WHERE identity_id = ?").bind(existingRow.id),
           env.DB.prepare("DELETE FROM identity_invites WHERE identity_id = ?").bind(existingRow.id),
+          env.DB.prepare(
+            "UPDATE devices SET revoked_at = ?, updated_at = ? WHERE owner_identity_id = ? AND revoked_at IS NULL",
+          ).bind(now, now, existingRow.id),
         );
       }
       await env.DB.batch(statements);

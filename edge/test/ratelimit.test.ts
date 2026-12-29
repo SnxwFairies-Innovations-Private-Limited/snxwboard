@@ -175,4 +175,46 @@ describe("rate limit over HTTP", () => {
     }
     expect((await call(app, env, "/v1/cards", { token: a.token })).status).toBe(200);
   });
+
+  it("stops charging the shared workspace bucket once a noisy handle hits its per-handle limit", async () => {
+    const { db, env } = createTestContext();
+    env.RATE_LIMIT_PER_MIN = "100";
+    const noisy = await seedIdentity(db, "@noisy", "builder");
+    const owner = await seedIdentity(db, "@owner", "owner");
+    for (let i = 0; i < 250; i += 1) {
+      const res = await call(app, env, "/v1/cards", { token: noisy.token });
+      expect(res.status, `request ${i + 1}`).toBe(i < 100 ? 200 : 429);
+    }
+    expect((await call(app, env, "/v1/cards", { token: owner.token })).status).toBe(200);
+  });
+
+  it("exempts owner device revocation from an exhausted shared workspace bucket", async () => {
+    const { db, env } = createTestContext();
+    env.RATE_LIMIT_PER_MIN = "100";
+    const owner = await seedIdentity(db, "@owner", "owner");
+    const handles = [];
+    for (let i = 0; i < 4; i += 1) {
+      handles.push(await seedIdentity(db, `@h${i}`, "builder"));
+    }
+    for (let i = 0; i < 240; i += 1) {
+      expect((await call(app, env, "/v1/cards", { token: handles[i % 3]!.token })).status).toBe(200);
+    }
+    expect((await call(app, env, "/v1/cards", { token: handles[3]!.token })).status).toBe(429);
+    const ownerRow = db.one<{ id: string }>("SELECT id FROM identities WHERE handle = '@owner'")!;
+    const now = new Date().toISOString();
+    db.db
+      .prepare(
+        `INSERT INTO devices
+           (id, workspace_id, owner_identity_id, device_name, machine_id, os, arch, handle,
+            token_hash, ops_secret_salt, connected_agents, last_seen_at, created_at, updated_at, revoked_at)
+         VALUES ('dev_rl', 'workspace', ?, 'Rate Laptop', 'machine-rl', '', '', '@rl-laptop',
+                 ?, 'salt', '[]', NULL, ?, ?, NULL)`,
+      )
+      .run(ownerRow.id, "a".repeat(64), now, now);
+    const revoke = await call(app, env, "/v1/devices/dev_rl/revoke", {
+      method: "POST",
+      token: owner.token,
+    });
+    expect(revoke.status).toBe(200);
+  });
 });

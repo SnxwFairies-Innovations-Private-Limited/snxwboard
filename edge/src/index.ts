@@ -123,7 +123,7 @@ import {
   handleUpdateTask,
 } from "./tasks";
 import {
-  closeStreams,
+  closeIdentityStreams,
   handleAcceptInvite,
   handleCheckInvite,
   handleCreateSignInLink,
@@ -307,46 +307,116 @@ app.use("/v1/*", async (c, next) => {
 app.use("/v1/*", cookieCsrfMiddleware);
 app.use("/v1/*", rateLimit, enforceBoardView);
 
-function isWorkspaceWriteRoute(method: string, path: string): boolean {
-  if (method === "POST") {
-    if (
-      path === "/v1/messages" ||
-      path === "/v1/standards" ||
-      path === "/v1/schedules" ||
-      path === "/v1/templates" ||
-      path === "/v1/work-logs" ||
-      path === "/v1/identities" ||
-      path === "/v1/companies" ||
-      path === "/v1/people" ||
-      path === "/v1/ops/digests"
-    ) {
-      return true;
-    }
-    return /^\/v1\/(documents|notes|cards|projects|tasks)(\/|$)/.test(path);
+export const QUOTA_EXEMPT_MUTATIONS = [
+  "POST /v1/auth/*",
+  "POST /v1/me/sign-out",
+  "POST /v1/inbox/ws-ticket",
+  "DELETE /v1/*",
+  "POST /v1/devices/:id/revoke",
+  "POST /v1/runs/:id/stop",
+  "POST /v1/team (view=none or demotion)",
+  "PATCH /v1/identities/:handle (owner revocation/demotion)",
+  "POST /v1/ops/events",
+  "POST /v1/presence",
+  "POST /v1/webhooks/github",
+  "POST /v1/sandbox/callback",
+  "POST /v1/invites/accept",
+  "POST /v1/invites/check",
+] as const;
+
+export type WorkspaceWriteQuotaClassification = "metered" | "exempt" | "conditional";
+
+export function classifyWorkspaceWriteRoute(method: string, path: string): WorkspaceWriteQuotaClassification {
+  const upper = method.toUpperCase();
+  if (upper === "GET" || upper === "HEAD" || upper === "OPTIONS") return "exempt";
+  if (upper === "DELETE") return "exempt";
+  if (path === "/v1/auth" || path.startsWith("/v1/auth/") || path === "/v1/me/sign-out" || path === "/v1/inbox/ws-ticket") {
+    return "exempt";
   }
-  if (method === "PATCH" || method === "PUT") {
-    if (method === "PUT" && path === "/v1/ship/repos") return true;
-    if (method === "PUT" && !/^\/v1\/documents(\/|$)/.test(path)) return false;
-    return /^\/v1\/(documents|notes|cards|projects|tasks)(\/|$)/.test(path);
+  if (upper === "POST" && /^\/v1\/devices\/[^/]+\/revoke$/.test(path)) return "exempt";
+  if (upper === "POST" && /^\/v1\/runs\/[^/]+\/stop$/.test(path)) return "exempt";
+  if (
+    upper === "POST" &&
+    (path === "/v1/ops/events" ||
+      path === "/v1/presence" ||
+      path === "/v1/webhooks/github" ||
+      path === "/v1/sandbox/callback" ||
+      path === "/v1/invites/accept" ||
+      path === "/v1/invites/check")
+  ) {
+    return "exempt";
+  }
+  if (upper === "POST" && path === "/v1/team") return "conditional";
+  if (upper === "PATCH" && /^\/v1\/identities\/[^/]+$/.test(path)) return "conditional";
+  return "metered";
+}
+
+const BOARD_VIEW_RANK: Record<string, number> = { mine: 1, company: 2, full: 3 };
+
+function parseQuotaBody(raw: Uint8Array): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function isConditionalQuotaExempt(
+  env: Env,
+  identity: Identity,
+  method: string,
+  path: string,
+  body: Record<string, unknown> | null,
+): Promise<boolean> {
+  if (!body) return false;
+  if (method === "POST" && path === "/v1/team") {
+    const view = typeof body.view === "string" ? body.view : "";
+    if (view === "none") return true;
+    const person = typeof body.person === "string" ? body.person.trim() : "";
+    if (!person) return false;
+    const existing = await env.DB.prepare(
+      "SELECT board_view FROM identities WHERE workspace_id = ? AND person = ?",
+    )
+      .bind(identity.workspace_id, person)
+      .first<{ board_view: string }>();
+    if (!existing) return false;
+    return (BOARD_VIEW_RANK[view] ?? 0) < (BOARD_VIEW_RANK[existing.board_view] ?? 0);
+  }
+  if (method === "PATCH" && /^\/v1\/identities\/[^/]+$/.test(path)) {
+    if (identity.role !== "owner") return false;
+    return body.role !== undefined || body.board_view !== undefined || body.token !== undefined;
   }
   return false;
 }
 
 app.use("/v1/*", async (c, next) => {
   const method = c.req.method.toUpperCase();
-  if (!isWorkspaceWriteRoute(method, c.req.path)) return next();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return next();
   const identity = c.get("identity");
   if (!identity) return next();
-  let bytes: number;
+  const path = c.req.path;
+  const classification = classifyWorkspaceWriteRoute(method, path);
+  if (classification === "exempt") return next();
+  if (identity.role === "observer") {
+    return jsonError(c, 403, "forbidden", "Observer identities are read-only");
+  }
+  let raw: Uint8Array<ArrayBuffer>;
   try {
-    bytes = (await readCappedBody(c.req.raw.clone() as unknown as Request, 2 * 1024 * 1024)).byteLength;
+    raw = await readCappedBody(c.req.raw.clone() as unknown as Request, 2 * 1024 * 1024);
   } catch (error) {
     if (error instanceof PayloadTooLargeError) {
       return jsonError(c, 413, "payload_too_large", "Request body exceeds 2 MiB");
     }
     throw error;
   }
-  const quota = await consumeWorkspaceWriteQuota(c.env, identity.workspace_id, bytes);
+  if (classification === "conditional") {
+    const body = parseQuotaBody(raw);
+    if (await isConditionalQuotaExempt(c.env, identity, method, path, body)) return next();
+  }
+  const quota = await consumeWorkspaceWriteQuota(c.env, identity.workspace_id, raw.byteLength);
   if (!quota.ok) {
     c.header("retry-after", String(quota.retryAfter));
     return jsonError(c, 429, "quota_exceeded", "Daily workspace write quota exceeded");
@@ -1557,8 +1627,9 @@ app.patch("/v1/identities/:handle", async (c) => {
   binds.push(nowIso());
   binds.push(handle, identity.workspace_id, existing.role);
 
+  let results: Array<{ results?: unknown[]; meta?: { changes?: number } }>;
   try {
-    const results = await c.env.DB.batch([
+    results = await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE identities SET ${sets.join(", ")}
           WHERE handle = ? AND workspace_id = ? AND role = ?
@@ -1577,24 +1648,30 @@ app.patch("/v1/identities/:handle", async (c) => {
         nowIso(),
       ),
     ]);
-    if (Number(results[0]?.meta?.changes ?? 0) === 0 || !results[0]?.results?.[0]) {
-      return jsonError(c, 409, "conflict", "Identity role changed concurrently; retry");
-    }
-    if (nextRole !== existing.role || nextBoardView !== existing.board_view) {
-      await closeStreams(c.env, handle, identity.workspace_id, null, existing.id);
+  } catch {
+    return jsonError(c, 409, "conflict", "email or token is already in use");
+  }
+  if (Number(results[0]?.meta?.changes ?? 0) === 0 || !results[0]?.results?.[0]) {
+    return jsonError(c, 409, "conflict", "Identity role changed concurrently; retry");
+  }
+  if (nextRole !== existing.role || nextBoardView !== existing.board_view) {
+    try {
+      await closeIdentityStreams(c.env, identity.workspace_id, existing.id);
       const ownedDevices = await c.env.DB.prepare(
         "SELECT id FROM devices WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL",
       )
         .bind(existing.id, identity.workspace_id)
         .all<{ id: string }>();
       for (const device of ownedDevices.results ?? []) {
-        await closeDeviceStreams(c.env, identity.workspace_id, device.id);
+        try {
+          await closeDeviceStreams(c.env, identity.workspace_id, device.id);
+        } catch {
+        }
       }
+    } catch {
     }
-    return c.json({ identity: results[0]?.results?.[0] ?? null });
-  } catch {
-    return jsonError(c, 409, "conflict", "email or token is already in use");
   }
+  return c.json({ identity: results[0]?.results?.[0] ?? null });
 });
 
 const WS_TICKET_TTL_SECONDS = 30;
@@ -1637,6 +1714,7 @@ app.post("/v1/inbox/ws-ticket", async (c) => {
         wid: identity.workspace_id,
         handle: identity.handle,
         bv: identity.board_view,
+        sv: identity.session_version,
         exp,
       };
   const ticket = await signCookieValue(JSON.stringify(payload), secret, "ws-ticket");
@@ -1682,9 +1760,11 @@ async function wsTicketIdentity(c: Context<AppEnv>, ticket: string): Promise<Ver
     return { identity, jti: payload.jti, exp: payload.exp };
   }
   if (payload.kind !== "identity" || typeof payload.sub !== "string") return null;
+  if (typeof payload.sv !== "number" || !Number.isInteger(payload.sv)) return null;
   const identity = await identityForId(c.env.DB, payload.sub);
   if (!identity) return null;
   if (identity.workspace_id !== payload.wid || identity.handle !== payload.handle) return null;
+  if (identity.session_version !== payload.sv) return null;
   return {
     identity: {
       ...identity,
