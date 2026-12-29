@@ -3,7 +3,7 @@ import type { D1PreparedStatement } from "@cloudflare/workers-types";
 import type { AppEnv, CompanyRow, CompanyTaskRow, CompanyTaskUpdateRow, Env, Identity, TaskPersonRow } from "./types";
 import { isPrivileged } from "./auth";
 import { auditStmt, broadcast } from "./core";
-import { revokeIdentityAccess } from "./team";
+import { closeIdentityStreams, revokeAccessStmts } from "./team";
 import { escapeLike, isRecord, jsonError, newId, nowIso, parsePositiveInt, readJsonObject } from "./http";
 import {
   COMPLIANCE_NOTE,
@@ -441,7 +441,7 @@ async function setDeleted(env: Env, identity: Identity, id: string, deleted: boo
   await auditStmt(env.DB, {
     actor: identity.handle,
     action: deleted ? "company_task.delete" : "company_task.restore",
-    subject: id,
+    subject: row.id,
     workspace_id: identity.workspace_id,
   }).run();
   await notify(env, identity.workspace_id);
@@ -922,20 +922,48 @@ export const handleDeletePerson = (c: Context<AppEnv>) =>
     if (member && !isPrivileged(identity)) {
       throw new TaskError(403, "forbidden", "Only owner or admin may remove someone who can sign in");
     }
-    const removed = await c.env.DB.prepare(
-      "DELETE FROM task_people WHERE workspace_id = ? AND name = ? RETURNING name",
+    const personRow = await c.env.DB.prepare(
+      "SELECT name FROM task_people WHERE workspace_id = ? AND name = ?",
     )
       .bind(ws, name)
-      .first();
-    if (!removed) throw new TaskError(404, "not_found", "Person not found");
+      .first<{ name: string }>();
+    if (!personRow) throw new TaskError(404, "not_found", "Person not found");
+    const statements = [
+      c.env.DB.prepare("DELETE FROM task_people WHERE workspace_id = ? AND name = ?").bind(ws, name),
+      c.env.DB.prepare(
+        `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+         SELECT ?, ?, ?, 'person.delete', ?, ?, ?
+          WHERE changes() > 0`,
+      ).bind(
+        ws,
+        newId("aud"),
+        identity.handle,
+        name,
+        JSON.stringify(member ? { identity_id: member.id } : {}),
+        nowIso(),
+      ),
+    ];
     if (member) {
-      await revokeIdentityAccess(c.env, member.id, ws);
-      await c.env.DB.prepare(
-        "UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ? AND workspace_id = ?",
-      )
-        .bind(member.id, ws)
-        .run();
+      statements.push(
+        ...revokeAccessStmts(c.env, member.id, ws),
+        c.env.DB.prepare(
+          "UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ? AND workspace_id = ?",
+        ).bind(member.id, ws),
+      );
+    }
+    const results = await c.env.DB.batch(statements);
+    if (Number(results[0]?.meta?.changes ?? 0) === 0) {
+      throw new TaskError(404, "not_found", "Person not found");
+    }
+    let streamsError = false;
+    if (member) {
+      try {
+        await closeIdentityStreams(c.env, ws, member.id);
+      } catch (error) {
+        streamsError = true;
+        console.error("failed to close person streams", error);
+      }
     }
     await notify(c.env, ws);
-    return { name, deleted: true };
+    return { name, deleted: true, ...(streamsError ? { streams_error: true } : {}) };
   });

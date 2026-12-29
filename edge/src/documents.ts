@@ -346,18 +346,26 @@ export async function deleteDocument(
   if (identity.role === "observer") {
     throw new DocumentError(403, "forbidden", "Observer identities are read-only");
   }
+  if ((key.id?.length ?? 0) > 128 || (key.slug?.length ?? 0) > 128) {
+    throw new DocumentError(400, "invalid_key", "Document key is too long");
+  }
   const workspaceId = identity.workspace_id || "workspace";
   const existing = await findDocument(env, key, workspaceId);
   if (!existing) throw new DocumentError(404, "not_found", "Document not found");
   const results = await env.DB.batch([
     env.DB.prepare("DELETE FROM notes WHERE id = ? AND workspace_id = ?").bind(existing.id, workspaceId),
-    auditStmt(env.DB, {
-      actor: identity.handle,
-      action: "document.delete",
-      subject: existing.id,
-      detail: { slug: existing.slug },
-      workspace_id: workspaceId,
-    }),
+    env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'document.delete', ?, ?, ?
+        WHERE changes() > 0`,
+    ).bind(
+      workspaceId,
+      newId("aud"),
+      identity.handle,
+      existing.id,
+      JSON.stringify({ slug: existing.slug }),
+      nowIso(),
+    ),
   ]);
   if (Number(results[0]?.meta?.changes ?? 0) === 0) {
     throw new DocumentError(404, "not_found", "Document not found");

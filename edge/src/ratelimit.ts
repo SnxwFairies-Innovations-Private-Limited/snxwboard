@@ -1,5 +1,5 @@
 import type { MiddlewareHandler } from "hono";
-import type { AppEnv, Env } from "./types";
+import type { AppEnv, Env, Identity } from "./types";
 import { jsonError } from "./http";
 
 const WINDOW_MS = 60_000;
@@ -125,12 +125,39 @@ export function takeWorkspaceRateLimit(
   return takeFixedRateLimit(`ws:${workspaceId}`, Math.max(general * 2, 240), 1, now);
 }
 
-function isSharedBucketExempt(method: string, path: string): boolean {
+async function isSharedBucketExempt(
+  env: Env,
+  identity: Identity,
+  method: string,
+  path: string,
+): Promise<boolean> {
   const upper = method.toUpperCase();
-  return (
-    (upper === "DELETE" && /^\/v1\/devices\/[^/]+$/.test(path)) ||
-    (upper === "POST" && /^\/v1\/devices\/[^/]+\/revoke$/.test(path))
-  );
+  if (upper === "POST" && path === "/v1/devices/self/revoke") {
+    return identity.auth_method === "device" && Boolean(identity.device_id);
+  }
+  const match =
+    upper === "DELETE"
+      ? /^\/v1\/devices\/([^/]+)$/.exec(path)
+      : upper === "POST"
+        ? /^\/v1\/devices\/([^/]+)\/revoke$/.exec(path)
+        : null;
+  const rawId = match?.[1];
+  if (!rawId || rawId === "self") return false;
+  let id = rawId;
+  try {
+    id = decodeURIComponent(rawId);
+  } catch {
+  }
+  try {
+    const row = await env.DB.prepare(
+      "SELECT revoked_at FROM devices WHERE id = ? AND workspace_id = ?",
+    )
+      .bind(id, identity.workspace_id || "workspace")
+      .first<{ revoked_at: string | null }>();
+    return Boolean(row && row.revoked_at === null);
+  } catch {
+    return false;
+  }
 }
 
 export const rateLimit: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -149,7 +176,7 @@ export const rateLimit: MiddlewareHandler<AppEnv> = async (c, next) => {
       return jsonError(c, 429, "rate_limited", RATE_LIMITED_MESSAGE);
     }
   }
-  if (!isSharedBucketExempt(c.req.method, c.req.path)) {
+  if (!(await isSharedBucketExempt(c.env, identity, c.req.method, c.req.path))) {
     const shared = takeWorkspaceRateLimit(c.env, workspaceId);
     if (shared !== null) {
       c.header("retry-after", String(shared));

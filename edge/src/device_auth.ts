@@ -2,10 +2,11 @@ import type { Context } from "hono";
 import type { AppEnv, DeviceAuthRequestRow, DeviceRow, Env, Identity, PresenceRow } from "./types";
 import { DEVICE_TOKEN_PREFIX, constantTimeEqual, derivePurposeKey, isPrivileged, sha256Hex } from "./auth";
 import { parseAllowedOrigins } from "./cors";
-import { auditStmt, hubStub } from "./core";
+import { hubStub } from "./core";
 import { jsonError, newId, nowIso, readJsonObject } from "./http";
 import { webAppOrigin } from "./oauth";
 import { takeRateLimit } from "./ratelimit";
+import { parseMaxDevices } from "./quotas";
 
 const encoder = new TextEncoder();
 const USER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -513,6 +514,19 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
   )
     .bind(workspaceId, pending.machine_id)
     .first<DeviceRow>();
+  if (!replaced) {
+    const deviceCap = parseMaxDevices(c.env.MAX_DEVICES_PER_WORKSPACE);
+    if (deviceCap > 0) {
+      const activeCount = await c.env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM devices WHERE workspace_id = ? AND revoked_at IS NULL",
+      )
+        .bind(workspaceId)
+        .first<{ c: number }>();
+      if (Number(activeCount?.c ?? 0) >= deviceCap) {
+        return jsonError(c, 429, "device_limit_reached", "Active device limit reached for this workspace");
+      }
+    }
+  }
   const handle =
     replaced?.handle ?? (await uniqueDeviceHandle(c.env, identity, pending.device_name, pending.machine_id));
   const deviceId = newId("dev");
@@ -908,24 +922,27 @@ export async function handleRevokeDevice(c: Context<AppEnv>): Promise<Response> 
     if (csrf) return csrf;
   }
   const id = c.req.param("id") ?? "";
-  if (!id) return jsonError(c, 400, "invalid_id", "device id is required");
+  if (!id || id.length > 128) return jsonError(c, 400, "invalid_id", "device id is required");
   const device = await c.env.DB.prepare("SELECT * FROM devices WHERE id = ? AND workspace_id = ?")
     .bind(id, identity.workspace_id)
     .first<DeviceRow>();
   if (!device) return jsonError(c, 404, "not_found", "Device not found");
   const now = nowIso();
+  const detail = JSON.stringify({
+    device_name: device.device_name,
+    machine_id: device.machine_id,
+    handle: device.handle,
+  });
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE devices SET revoked_at = ?, updated_at = ?
         WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`,
     ).bind(now, now, id, identity.workspace_id),
-    auditStmt(c.env.DB, {
-      actor: identity.handle,
-      action: "device.revoked",
-      subject: id,
-      detail: { device_name: device.device_name, machine_id: device.machine_id, handle: device.handle },
-      workspace_id: device.workspace_id,
-    }),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'device.revoked', ?, ?, ?
+        WHERE changes() > 0`,
+    ).bind(device.workspace_id, newId("aud"), identity.handle, id, detail, now),
   ]);
   const revoked = Number(results[0]?.meta?.changes ?? 0) > 0;
   const closed = await closeDeviceStreams(c.env, device.workspace_id, id);
@@ -949,18 +966,21 @@ export async function handleSelfRevokeDevice(c: Context<AppEnv>): Promise<Respon
     .first<DeviceRow>();
   if (!device) return jsonError(c, 404, "not_found", "Device not found");
   const now = nowIso();
+  const detail = JSON.stringify({
+    device_name: device.device_name,
+    machine_id: device.machine_id,
+    self: true,
+  });
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE devices SET revoked_at = ?, updated_at = ?
         WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`,
     ).bind(now, now, device.id, identity.workspace_id),
-    auditStmt(c.env.DB, {
-      actor: identity.handle,
-      action: "device.revoked",
-      subject: device.id,
-      detail: { device_name: device.device_name, machine_id: device.machine_id, self: true },
-      workspace_id: device.workspace_id,
-    }),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'device.revoked', ?, ?, ?
+        WHERE changes() > 0`,
+    ).bind(device.workspace_id, newId("aud"), identity.handle, device.id, detail, now),
   ]);
   const revoked = Number(results[0]?.meta?.changes ?? 0) > 0;
   const closed = await closeDeviceStreams(c.env, device.workspace_id, device.id);

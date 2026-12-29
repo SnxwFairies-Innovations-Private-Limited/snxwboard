@@ -44,7 +44,7 @@ export function revokeAccessStmts(
     env.DB.prepare("DELETE FROM identity_sessions WHERE identity_id = ?").bind(identityId),
     env.DB.prepare("DELETE FROM identity_invites WHERE identity_id = ?").bind(identityId),
     env.DB.prepare(
-      "UPDATE identities SET session_version = session_version + 1, updated_at = ? WHERE id = ? AND workspace_id = ?",
+      "UPDATE identities SET session_version = session_version + 1, token_hash = NULL, updated_at = ? WHERE id = ? AND workspace_id = ?",
     ).bind(now, identityId, workspaceId),
     env.DB.prepare(
       `UPDATE devices SET revoked_at = ?, updated_at = ?
@@ -75,6 +75,48 @@ export async function closeIdentityStreams(
   const url = new URL("https://workspace-hub/streams");
   url.searchParams.set("identity_id", identityId);
   await hubStub(env, workspaceId).fetch(url.toString(), { method: "DELETE" });
+}
+
+export async function identityHasActiveAccess(
+  env: Env,
+  workspaceId: string,
+  identityId: string,
+): Promise<boolean> {
+  const now = nowIso();
+  const row = await env.DB.prepare(
+    `SELECT
+       CASE WHEN i.token_hash IS NOT NULL THEN 1 ELSE 0 END AS has_token,
+       (SELECT COUNT(*) FROM identity_sessions s WHERE s.identity_id = i.id AND s.expires_at > ?) AS sessions,
+       (SELECT COUNT(*) FROM identity_invites v WHERE v.identity_id = i.id AND v.expires_at > ?) AS invites,
+       (SELECT COUNT(*) FROM devices d
+         WHERE d.owner_identity_id = i.id AND d.workspace_id = i.workspace_id AND d.revoked_at IS NULL) AS devices
+       FROM identities i
+      WHERE i.id = ? AND i.workspace_id = ?`,
+  )
+    .bind(now, now, identityId, workspaceId)
+    .first<{ has_token: number; sessions: number; invites: number; devices: number }>();
+  if (!row) return false;
+  return (
+    Number(row.has_token) > 0 ||
+    Number(row.sessions) > 0 ||
+    Number(row.invites) > 0 ||
+    Number(row.devices) > 0
+  );
+}
+
+export async function teamMemberHasActiveAccess(
+  env: Env,
+  workspaceId: string,
+  person: string,
+): Promise<boolean> {
+  if (!person) return false;
+  const member = await env.DB.prepare(
+    "SELECT id FROM identities WHERE workspace_id = ? AND person = ? AND role NOT IN ('owner', 'admin') LIMIT 1",
+  )
+    .bind(workspaceId, person)
+    .first<{ id: string }>();
+  if (!member) return false;
+  return identityHasActiveAccess(env, workspaceId, member.id);
 }
 
 export async function revokeIdentityAccess(
@@ -151,6 +193,7 @@ async function createMember(
   workspaceId: string,
   person: string,
   view: BoardView,
+  actorHandle: string,
 ): Promise<MemberRow> {
   const known = await env.DB.prepare(
     "SELECT name FROM task_people WHERE workspace_id = ? AND name = ?",
@@ -173,12 +216,19 @@ async function createMember(
   const taken = await env.DB.prepare("SELECT 1 AS found FROM identities WHERE handle = ?").bind(`@${slug}`).first();
   const handle = taken ? `@${slug}-${crypto.randomUUID().slice(0, 6)}` : `@${slug}`;
   const now = nowIso();
-  await env.DB.prepare(
-    `INSERT INTO identities (id, handle, display_name, role, board_view, person, workspace_id, created_at, updated_at)
-     VALUES (?, ?, ?, 'builder', ?, ?, ?, ?, ?)`,
-  )
-    .bind(newId("idn"), handle, person, view, person, workspaceId, now, now)
-    .run();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO identities (id, handle, display_name, role, board_view, person, workspace_id, created_at, updated_at)
+       VALUES (?, ?, ?, 'builder', ?, ?, ?, ?, ?)`,
+    ).bind(newId("idn"), handle, person, view, person, workspaceId, now, now),
+    auditStmt(env.DB, {
+      actor: actorHandle,
+      action: "team.access",
+      subject: handle,
+      detail: { view },
+      workspace_id: workspaceId,
+    }),
+  ]);
   return requireMember(env, workspaceId, person);
 }
 
@@ -189,29 +239,70 @@ async function setAccess(env: Env, identity: Identity, body: Record<string, unkn
   const access = oneOf(body.view, ACCESS_CHOICES, "view");
   const [existing] = await listMembers(env, ws, person);
   const member = existing ? await requireMember(env, ws, person) : null;
+  let streamsError = false;
   if (access === "none") {
-    if (member) await revokeIdentityAccess(env, member.id, ws);
-  } else if (member) {
-    await env.DB.prepare(
-      "UPDATE identities SET board_view = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
-    )
-      .bind(access, nowIso(), member.id, ws)
-      .run();
-    await closeIdentityStreams(env, ws, member.id);
+    if (!member) return { member: null, invite: null };
+    if (!(await identityHasActiveAccess(env, ws, member.id))) {
+      const [updated] = await listMembers(env, ws, person);
+      return { member: updated ? presentMember(updated) : null, invite: null };
+    }
+    await env.DB.batch([
+      ...revokeAccessStmts(env, member.id, ws),
+      auditStmt(env.DB, {
+        actor: identity.handle,
+        action: "team.access",
+        subject: member.handle,
+        detail: { view: access },
+        workspace_id: ws,
+      }),
+    ]);
+    try {
+      await closeIdentityStreams(env, ws, member.id);
+    } catch (error) {
+      streamsError = true;
+      console.error("failed to close team streams", error);
+    }
+    const [updated] = await listMembers(env, ws, person);
+    return {
+      member: updated ? presentMember(updated) : null,
+      invite: null,
+      ...(streamsError ? { streams_error: true } : {}),
+    };
   }
-  const current = member ?? (access === "none" ? null : await createMember(env, ws, person, access));
-  await auditStmt(env.DB, {
-    actor: identity.handle,
-    action: "team.access",
-    subject: current?.handle ?? person,
-    detail: { view: access },
-    workspace_id: ws,
-  }).run();
-  const invite = current && access !== "none" && current.sessions === 0 ? await createInvite(env, identity, current) : null;
+  let current: MemberRow;
+  if (member) {
+    const now = nowIso();
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE identities SET board_view = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
+      ).bind(access, now, member.id, ws),
+      auditStmt(env.DB, {
+        actor: identity.handle,
+        action: "team.access",
+        subject: member.handle,
+        detail: { view: access },
+        workspace_id: ws,
+      }),
+    ]);
+    try {
+      await closeIdentityStreams(env, ws, member.id);
+    } catch (error) {
+      streamsError = true;
+      console.error("failed to close team streams", error);
+    }
+    current = member;
+  } else {
+    current = await createMember(env, ws, person, access, identity.handle);
+  }
+  const invite =
+    current.sessions === 0 ? await createInvite(env, identity, current) : null;
   const [updated] = await listMembers(env, ws, person);
-  return { member: updated ? presentMember(updated) : null, invite };
+  return {
+    member: updated ? presentMember(updated) : null,
+    invite,
+    ...(streamsError ? { streams_error: true } : {}),
+  };
 }
-
 async function checkInvite(env: Env, body: Record<string, unknown>) {
   const member = await env.DB.prepare(
     `SELECT i.person FROM identity_invites v JOIN identities i ON i.id = v.identity_id

@@ -131,6 +131,7 @@ import {
   handleMe,
   handleSetTeamAccess,
   handleSignOut,
+  teamMemberHasActiveAccess,
 } from "./team";
 import { handleMcp } from "./mcp";
 import {
@@ -308,14 +309,17 @@ app.use("/v1/*", cookieCsrfMiddleware);
 app.use("/v1/*", rateLimit, enforceBoardView);
 
 export const QUOTA_EXEMPT_MUTATIONS = [
-  "POST /v1/auth/*",
+  "POST /v1/auth/logout",
+  "POST /v1/auth/device/start",
+  "POST /v1/auth/device/poll",
+  "POST /v1/auth/device/deny",
   "POST /v1/me/sign-out",
   "POST /v1/inbox/ws-ticket",
   "DELETE /v1/*",
   "POST /v1/devices/:id/revoke",
   "POST /v1/runs/:id/stop",
-  "POST /v1/team (view=none or demotion)",
-  "PATCH /v1/identities/:handle (owner revocation/demotion)",
+  "POST /v1/team (view=none with active member or demotion)",
+  "PATCH /v1/identities/:handle (owner strict-demotion only)",
   "POST /v1/ops/events",
   "POST /v1/presence",
   "POST /v1/webhooks/github",
@@ -330,6 +334,7 @@ export function classifyWorkspaceWriteRoute(method: string, path: string): Works
   const upper = method.toUpperCase();
   if (upper === "GET" || upper === "HEAD" || upper === "OPTIONS") return "exempt";
   if (upper === "DELETE") return "exempt";
+  if (upper === "POST" && path === "/v1/auth/device/approve") return "metered";
   if (path === "/v1/auth" || path.startsWith("/v1/auth/") || path === "/v1/me/sign-out" || path === "/v1/inbox/ws-ticket") {
     return "exempt";
   }
@@ -352,6 +357,7 @@ export function classifyWorkspaceWriteRoute(method: string, path: string): Works
 }
 
 const BOARD_VIEW_RANK: Record<string, number> = { mine: 1, company: 2, full: 3 };
+const ROLE_RANK: Record<string, number> = { observer: 0, builder: 1, admin: 2, owner: 3 };
 
 function parseQuotaBody(raw: Uint8Array): Record<string, unknown> | null {
   try {
@@ -374,20 +380,51 @@ async function isConditionalQuotaExempt(
   if (!body) return false;
   if (method === "POST" && path === "/v1/team") {
     const view = typeof body.view === "string" ? body.view : "";
-    if (view === "none") return true;
     const person = typeof body.person === "string" ? body.person.trim() : "";
-    if (!person) return false;
+    if (view === "none") return teamMemberHasActiveAccess(env, identity.workspace_id, person);
+    if (!person || BOARD_VIEW_RANK[view] === undefined) return false;
     const existing = await env.DB.prepare(
-      "SELECT board_view FROM identities WHERE workspace_id = ? AND person = ?",
+      "SELECT board_view FROM identities WHERE workspace_id = ? AND person = ? AND role NOT IN ('owner', 'admin')",
     )
       .bind(identity.workspace_id, person)
       .first<{ board_view: string }>();
     if (!existing) return false;
-    return (BOARD_VIEW_RANK[view] ?? 0) < (BOARD_VIEW_RANK[existing.board_view] ?? 0);
+    return BOARD_VIEW_RANK[view]! < (BOARD_VIEW_RANK[existing.board_view] ?? 0);
   }
   if (method === "PATCH" && /^\/v1\/identities\/[^/]+$/.test(path)) {
     if (identity.role !== "owner") return false;
-    return body.role !== undefined || body.board_view !== undefined || body.token !== undefined;
+    const keys = Object.keys(body);
+    if (keys.length === 0 || keys.some((key) => key !== "role" && key !== "board_view")) return false;
+    const raw = path.slice("/v1/identities/".length);
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+    }
+    const handle = normalizeHandle(decoded);
+    if (!handle) return false;
+    const target = await env.DB.prepare(
+      "SELECT role, board_view FROM identities WHERE handle = ? AND workspace_id = ?",
+    )
+      .bind(handle, identity.workspace_id)
+      .first<{ role: string; board_view: string }>();
+    if (!target) return false;
+    let strictDrop = false;
+    if (body.role !== undefined) {
+      if (typeof body.role !== "string") return false;
+      const oldRank = ROLE_RANK[target.role];
+      const newRank = ROLE_RANK[body.role];
+      if (oldRank === undefined || newRank === undefined || newRank > oldRank) return false;
+      if (newRank < oldRank) strictDrop = true;
+    }
+    if (body.board_view !== undefined) {
+      if (typeof body.board_view !== "string") return false;
+      const oldRank = BOARD_VIEW_RANK[target.board_view];
+      const newRank = BOARD_VIEW_RANK[body.board_view];
+      if (oldRank === undefined || newRank === undefined || newRank > oldRank) return false;
+      if (newRank < oldRank) strictDrop = true;
+    }
+    return strictDrop;
   }
   return false;
 }
@@ -1223,8 +1260,11 @@ app.delete("/v1/cards/:id/dependencies/:blockerId", async (c) => {
   if (denied) return denied;
   const identity = c.get("identity");
 
-  const cardId = c.req.param("id");
-  const blockerId = c.req.param("blockerId");
+  const cardId = c.req.param("id") ?? "";
+  const blockerId = c.req.param("blockerId") ?? "";
+  if (!cardId || cardId.length > 128 || !blockerId || blockerId.length > 128) {
+    return jsonError(c, 400, "invalid_id", "Dependency id is invalid");
+  }
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
       `DELETE FROM card_dependencies
@@ -1396,7 +1436,8 @@ app.post("/v1/schedules", async (c) => {
 });
 
 app.delete("/v1/schedules/:id", async (c) => {
-  const id = c.req.param("id");
+  const id = c.req.param("id") ?? "";
+  if (!id || id.length > 128) return jsonError(c, 400, "invalid_id", "Schedule id is invalid");
   const denied = rejectObserver(c);
   if (denied) return denied;
   const identity = c.get("identity");
@@ -1654,24 +1695,33 @@ app.patch("/v1/identities/:handle", async (c) => {
   if (Number(results[0]?.meta?.changes ?? 0) === 0 || !results[0]?.results?.[0]) {
     return jsonError(c, 409, "conflict", "Identity role changed concurrently; retry");
   }
+  let streamsError = false;
   if (nextRole !== existing.role || nextBoardView !== existing.board_view) {
     try {
       await closeIdentityStreams(c.env, identity.workspace_id, existing.id);
+    } catch (error) {
+      streamsError = true;
+      console.error("failed to close identity streams", error);
+    }
+    try {
       const ownedDevices = await c.env.DB.prepare(
         "SELECT id FROM devices WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL",
       )
         .bind(existing.id, identity.workspace_id)
         .all<{ id: string }>();
       for (const device of ownedDevices.results ?? []) {
-        try {
-          await closeDeviceStreams(c.env, identity.workspace_id, device.id);
-        } catch {
-        }
+        const closed = await closeDeviceStreams(c.env, identity.workspace_id, device.id);
+        if (closed.error) streamsError = true;
       }
-    } catch {
+    } catch (error) {
+      streamsError = true;
+      console.error("failed to close identity streams", error);
     }
   }
-  return c.json({ identity: results[0]?.results?.[0] ?? null });
+  return c.json({
+    identity: results[0]?.results?.[0] ?? null,
+    ...(streamsError ? { streams_error: true } : {}),
+  });
 });
 
 const WS_TICKET_TTL_SECONDS = 30;

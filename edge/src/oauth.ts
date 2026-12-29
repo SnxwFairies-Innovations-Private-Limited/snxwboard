@@ -16,6 +16,7 @@ import {
   verifyCookieValue,
 } from "./auth";
 import { auditStmt } from "./core";
+import { closeIdentityStreams } from "./team";
 import { jsonError, newId, nowIso } from "./http";
 import { isSnxwboxStaging } from "./snxwbox";
 
@@ -213,7 +214,7 @@ async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | 
         ).bind(email),
         env.DB.prepare(
           `UPDATE identities
-              SET email_verified_at = ?, role = ?, board_view = 'full', updated_at = ?${firstVerification ? ", token_hash = NULL" : ""}
+              SET email_verified_at = ?, role = ?, board_view = 'full', updated_at = ?${firstVerification ? ", token_hash = NULL, session_version = session_version + 1" : ""}
             WHERE id = ? AND workspace_id = 'workspace'`,
         ).bind(now, ownerRole, now, existingRow.id),
       ];
@@ -227,6 +228,13 @@ async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | 
         );
       }
       await env.DB.batch(statements);
+      if (firstVerification) {
+        try {
+          await closeIdentityStreams(env, "workspace", existingRow.id);
+        } catch (error) {
+          console.error("failed to close owner streams", error);
+        }
+      }
       return identityForWorkspaceEmail(env.DB, email, "workspace");
     }
     const handle = await uniqueHandleFor(env, email);
