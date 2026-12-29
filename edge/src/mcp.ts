@@ -47,6 +47,7 @@ import {
 } from "./tasks";
 import { REPEAT_RULES } from "./recurrence";
 import { RATE_LIMITED_MESSAGE, takeRateLimit } from "./ratelimit";
+import { consumeWorkspaceWriteQuota } from "./quotas";
 import { listProjectsWithCounts, searchWorkspaceData } from "./workspace";
 import {
   DocumentError,
@@ -823,10 +824,10 @@ async function reportOpsEvent(env: Env, identity: Identity, args: Record<string,
   };
   const workspaceId = identity.workspace_id || "workspace";
   await env.DB.prepare(
-    `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO ops_events (workspace_id, id, type, source, payload, resolves, received_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(workspaceId, id, kind, identity.handle, JSON.stringify(payload), now)
+    .bind(workspaceId, id, kind, identity.handle, JSON.stringify(payload), payload.resolves, now)
     .run();
   await broadcast(
     env,
@@ -930,7 +931,7 @@ async function stopRunTool(env: Env, identity: Identity, args: Record<string, un
 }
 
 async function clipUrlTool(env: Env, identity: Identity, args: Record<string, unknown>): Promise<unknown> {
-  const retryAfter = takeRateLimit(env, identity.handle, "clip");
+  const retryAfter = takeRateLimit(env, identity.handle, "clip", 1, Date.now(), identity.workspace_id || "workspace");
   if (retryAfter !== null) {
     throw new McpToolError(RATE_LIMITED_CODE, RATE_LIMITED_MESSAGE, 429, {
       status: 429,
@@ -994,6 +995,20 @@ function documentKey(args: Record<string, unknown>): { id?: string | null; slug?
   if (!id && !slug) throw new McpToolError(-32602, "id or slug is required", 200);
   return { id, slug };
 }
+
+const READ_ONLY_MCP_TOOLS = new Set([
+  "whats_running",
+  "read_standards",
+  "list_ops_events",
+  "get_factory_summary",
+  "list_projects",
+  "search_workspace",
+  "list_runs",
+  "list_company_tasks",
+  "read_document",
+  "list_documents",
+  "search_documents",
+]);
 
 const HANDLERS: Record<
   string,
@@ -1108,6 +1123,25 @@ async function dispatch(request: RpcRequest, identity: Identity, env: Env): Prom
       : undefined;
     if (!handler) return rpcError(id, -32602, `Unknown tool: ${name || "(missing)"}`);
 
+    if (!READ_ONLY_MCP_TOOLS.has(name)) {
+      const quota = await consumeWorkspaceWriteQuota(
+        env,
+        identity.workspace_id || "workspace",
+        utf8Length(JSON.stringify(args)),
+      );
+      if (!quota.ok) {
+        return {
+          ...rpcError(id, RATE_LIMITED_CODE, "Daily workspace write quota exceeded", {
+            status: 429,
+            reason: "quota_exceeded",
+            retry_after_seconds: quota.retryAfter,
+          }),
+          httpStatus: 429,
+          retryAfter: quota.retryAfter,
+        };
+      }
+    }
+
     try {
       const result = await handler(env, identity, args);
       return rpcResult(id, {
@@ -1191,7 +1225,14 @@ export async function handleMcp(c: Context<AppEnv>, identity: Identity): Promise
     );
   }
 
-  const batchRetryAfter = takeRateLimit(c.env, identity.handle, "general", requests.length - 1);
+  const batchRetryAfter = takeRateLimit(
+    c.env,
+    identity.handle,
+    "general",
+    requests.length - 1,
+    Date.now(),
+    identity.workspace_id || "workspace",
+  );
   if (batchRetryAfter !== null) {
     c.header("retry-after", String(batchRetryAfter));
     return c.json(

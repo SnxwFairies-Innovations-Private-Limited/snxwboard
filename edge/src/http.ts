@@ -68,7 +68,10 @@ export async function readStreamCapped(
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel();
+        try {
+          void reader.cancel().catch(() => undefined);
+        } catch {
+        }
         throw new PayloadTooLargeError();
       }
       chunks.push(value);

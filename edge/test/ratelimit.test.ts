@@ -146,6 +146,25 @@ describe("rate limit over HTTP", () => {
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
   });
 
+  it("enforces a shared workspace-wide request limit across many handles", async () => {
+    const { db, env } = createTestContext();
+    env.RATE_LIMIT_PER_MIN = "100";
+    const identities = [];
+    for (let i = 0; i < 4; i += 1) {
+      identities.push(await seedIdentity(db, `@ws${i}`, "builder"));
+    }
+    for (let i = 0; i < 240; i += 1) {
+      const res = await call(app, env, "/v1/cards", { token: identities[i % 3]!.token });
+      expect(res.status, `request ${i + 1}`).toBe(200);
+    }
+    const limited = await call(app, env, "/v1/cards", { token: identities[3]!.token });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await limited.json()).toEqual({
+      error: { code: "rate_limited", message: "Too many requests" },
+    });
+  });
+
   it("does not limit health checks or spend a handle's budget on bad tokens", async () => {
     const { db, env } = createTestContext();
     env.RATE_LIMIT_PER_MIN = "1";

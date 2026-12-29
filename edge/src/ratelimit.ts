@@ -63,6 +63,7 @@ export function takeRateLimit(
   bucket: RateBucket,
   cost = 1,
   now = Date.now(),
+  workspaceId = "workspace",
 ): number | null {
   const general = rateLimitPerMinute(env);
   if (general === 0 || cost < 1) return null;
@@ -78,7 +79,7 @@ export function takeRateLimit(
             : bucket === "device_poll_ip"
               ? Math.min(DEVICE_POLL_IP_LIMIT_PER_MIN, general)
               : general;
-  const key = `${bucket}:${handle.toLowerCase()}`;
+  const key = `${bucket}:${workspaceId}:${handle.toLowerCase()}`;
   const cutoff = now - WINDOW_MS;
   const hits = (windows.get(key) ?? []).filter((at) => at > cutoff);
   const excess = hits.length + cost - limit;
@@ -114,13 +115,25 @@ export function takeFixedRateLimit(
   return null;
 }
 
+export function takeWorkspaceRateLimit(
+  env: Env,
+  workspaceId: string,
+  now = Date.now(),
+): number | null {
+  const general = rateLimitPerMinute(env);
+  if (general === 0) return null;
+  return takeFixedRateLimit(`ws:${workspaceId}`, Math.max(general * 2, 240), 1, now);
+}
+
 export const rateLimit: MiddlewareHandler<AppEnv> = async (c, next) => {
   const identity = c.get("identity");
   if (!identity) return next();
+  const workspaceId = identity.workspace_id || "workspace";
   const retryAfter =
-    takeRateLimit(c.env, identity.handle, "general") ??
+    takeWorkspaceRateLimit(c.env, workspaceId) ??
+    takeRateLimit(c.env, identity.handle, "general", 1, Date.now(), workspaceId) ??
     (c.req.method === "POST" && c.req.path === CLIP_PATH
-      ? takeRateLimit(c.env, identity.handle, "clip")
+      ? takeRateLimit(c.env, identity.handle, "clip", 1, Date.now(), workspaceId)
       : null);
   if (retryAfter !== null) {
     c.header("retry-after", String(retryAfter));

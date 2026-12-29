@@ -20,7 +20,7 @@ async function cookieSession(
   const seeded = await seedIdentity(db, handle, role, undefined, `${handle.slice(1)}@example.com`);
   const row = db.one<{ id: string }>("SELECT id FROM identities WHERE handle = ?", handle)!;
   const exp = Math.floor(Date.now() / 1000) + 3600;
-  const value = await signCookieValue(JSON.stringify({ typ: "session", sub: row.id, exp }), sessionSecret, "session");
+  const value = await signCookieValue(JSON.stringify({ typ: "session", sub: row.id, sv: 1, exp }), sessionSecret, "session");
   return {
     token: seeded.token,
     id: row.id,

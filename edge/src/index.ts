@@ -36,6 +36,7 @@ import {
   messagePayload,
 } from "./core";
 import {
+  PayloadTooLargeError,
   errorBody,
   jsonError,
   newId,
@@ -44,6 +45,7 @@ import {
   nowIso,
   optionalString,
   parsePositiveInt,
+  readCappedBody,
   readJsonObject,
   utf8Length,
 } from "./http";
@@ -121,6 +123,7 @@ import {
   handleUpdateTask,
 } from "./tasks";
 import {
+  closeStreams,
   handleAcceptInvite,
   handleCheckInvite,
   handleCreateSignInLink,
@@ -147,6 +150,7 @@ import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
 import { corsMiddleware, parseAllowedOrigins } from "./cors";
 import { rateLimit } from "./ratelimit";
+import { consumeWorkspaceWriteQuota, parseMaxIdentities } from "./quotas";
 import {
   SNXWBOX_HEADERS,
   SNXWBOX_RESET_PATH,
@@ -302,6 +306,53 @@ app.use("/v1/*", async (c, next) => {
 });
 app.use("/v1/*", cookieCsrfMiddleware);
 app.use("/v1/*", rateLimit, enforceBoardView);
+
+function isWorkspaceWriteRoute(method: string, path: string): boolean {
+  if (method === "POST") {
+    if (
+      path === "/v1/messages" ||
+      path === "/v1/standards" ||
+      path === "/v1/schedules" ||
+      path === "/v1/templates" ||
+      path === "/v1/work-logs" ||
+      path === "/v1/identities" ||
+      path === "/v1/companies" ||
+      path === "/v1/people" ||
+      path === "/v1/ops/digests"
+    ) {
+      return true;
+    }
+    return /^\/v1\/(documents|notes|cards|projects|tasks)(\/|$)/.test(path);
+  }
+  if (method === "PATCH" || method === "PUT") {
+    if (method === "PUT" && path === "/v1/ship/repos") return true;
+    if (method === "PUT" && !/^\/v1\/documents(\/|$)/.test(path)) return false;
+    return /^\/v1\/(documents|notes|cards|projects|tasks)(\/|$)/.test(path);
+  }
+  return false;
+}
+
+app.use("/v1/*", async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  if (!isWorkspaceWriteRoute(method, c.req.path)) return next();
+  const identity = c.get("identity");
+  if (!identity) return next();
+  let bytes: number;
+  try {
+    bytes = (await readCappedBody(c.req.raw.clone() as unknown as Request, 2 * 1024 * 1024)).byteLength;
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      return jsonError(c, 413, "payload_too_large", "Request body exceeds 2 MiB");
+    }
+    throw error;
+  }
+  const quota = await consumeWorkspaceWriteQuota(c.env, identity.workspace_id, bytes);
+  if (!quota.ok) {
+    c.header("retry-after", String(quota.retryAfter));
+    return jsonError(c, 429, "quota_exceeded", "Daily workspace write quota exceeded");
+  }
+  return next();
+});
 app.use("/mcp/*", requireAuth, rateLimit, enforceBoardView, cookieCsrfMiddleware);
 
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
@@ -1337,10 +1388,21 @@ app.post("/v1/identities", async (c) => {
   const normalizedEmail = email ? email.toLowerCase() : null;
   if (
     normalizedEmail &&
-    identity.workspace_id !== "workspace" &&
-    getOwnerEmails(c.env).includes(normalizedEmail)
+    getOwnerEmails(c.env).includes(normalizedEmail) &&
+    (identity.role !== "owner" || identity.workspace_id !== "workspace")
   ) {
     return jsonError(c, 403, "forbidden", "This email address is reserved");
+  }
+  const identityLimit = parseMaxIdentities(c.env.MAX_IDENTITIES_PER_WORKSPACE);
+  if (identityLimit > 0) {
+    const count = await c.env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM identities WHERE workspace_id = ?",
+    )
+      .bind(identity.workspace_id)
+      .first<{ c: number }>();
+    if (Number(count?.c ?? 0) >= identityLimit) {
+      return jsonError(c, 429, "identity_limit_reached", "Workspace identity limit reached");
+    }
   }
   const now = nowIso();
   const id = newId("idn");
@@ -1384,16 +1446,54 @@ app.patch("/v1/identities/:handle", async (c) => {
   const handle = normalizeHandle(c.req.param("handle"));
   if (!handle) return jsonError(c, 400, "invalid_handle", "handle is invalid");
 
-  const existing = await c.env.DB.prepare(
-    "SELECT id, role, email, board_view FROM identities WHERE handle = ? AND workspace_id = ?",
-  )
-    .bind(handle, identity.workspace_id)
-    .first<{ id: string; role: Role; email: string | null; board_view: string }>();
-  if (!existing) return jsonError(c, 404, "not_found", "Identity not found");
-
   const parsed = await readJsonObject(c);
   if (!parsed.ok) return parsed.response;
   const body = parsed.value;
+
+  let requestedRole: Role | null = null;
+  if (body.role !== undefined) {
+    const role = typeof body.role === "string" ? body.role : "";
+    if (!isRole(role)) return jsonError(c, 400, "invalid_role", "role is invalid");
+    requestedRole = role;
+  }
+  let requestedBoardView: "full" | "company" | "mine" | null = null;
+  if (body.board_view !== undefined) {
+    if (body.board_view !== "full" && body.board_view !== "company" && body.board_view !== "mine") {
+      return jsonError(c, 400, "invalid_board_view", "board_view must be full, company, or mine");
+    }
+    requestedBoardView = body.board_view;
+  }
+  let normalizedEmail: string | null | undefined;
+  if (body.email !== undefined) {
+    const email = optionalString(body.email, 320);
+    normalizedEmail = email ? email.toLowerCase() : null;
+    if (
+      normalizedEmail &&
+      getOwnerEmails(c.env).includes(normalizedEmail) &&
+      (identity.role !== "owner" || identity.workspace_id !== "workspace")
+    ) {
+      return jsonError(c, 403, "forbidden", "This email address is reserved");
+    }
+  }
+  let tokenHash: string | null | undefined;
+  if (body.token !== undefined) {
+    const tokenRes = parseTokenField(c, body.token);
+    if (!tokenRes.ok) return tokenRes.response;
+    tokenHash = await sha256Hex(tokenRes.token);
+  }
+
+  const existing = await c.env.DB.prepare(
+    "SELECT id, role, email, email_verified_at, board_view FROM identities WHERE handle = ? AND workspace_id = ?",
+  )
+    .bind(handle, identity.workspace_id)
+    .first<{
+      id: string;
+      role: Role;
+      email: string | null;
+      email_verified_at: string | null;
+      board_view: string;
+    }>();
+  if (!existing) return jsonError(c, 404, "not_found", "Identity not found");
 
   if (handle === identity.handle && (body.role !== undefined || body.token !== undefined)) {
     return jsonError(c, 403, "self_change_forbidden", "Change your own role or token from another owner account");
@@ -1401,9 +1501,8 @@ app.patch("/v1/identities/:handle", async (c) => {
   if (identity.role !== "owner" && (existing.role === "owner" || existing.role === "admin")) {
     return jsonError(c, 403, "forbidden", "Only an owner may modify an owner or admin identity");
   }
-  if (body.role !== undefined && identity.role !== "owner") {
-    const requested = typeof body.role === "string" ? body.role : "";
-    if (requested === "owner" || requested === "admin") {
+  if (requestedRole !== null && identity.role !== "owner") {
+    if (requestedRole === "owner" || requestedRole === "admin") {
       return jsonError(c, 403, "forbidden", "Only an owner may grant owner or admin");
     }
   }
@@ -1412,44 +1511,29 @@ app.patch("/v1/identities/:handle", async (c) => {
   const binds: unknown[] = [];
   const changed: string[] = [];
   const auditDetail: Record<string, unknown> = { changed };
+  const nextRole = requestedRole ?? existing.role;
 
-  if (body.role !== undefined) {
-    const role = typeof body.role === "string" ? body.role : "";
-    if (!isRole(role)) return jsonError(c, 400, "invalid_role", "role is invalid");
+  if (requestedRole !== null) {
     sets.push("role = ?");
-    binds.push(role);
+    binds.push(requestedRole);
     changed.push("role");
-    auditDetail.role = { from: existing.role, to: role };
+    auditDetail.role = { from: existing.role, to: requestedRole };
   }
-  if (body.email !== undefined) {
-    const email = optionalString(body.email, 320);
-    const normalisedEmail = email ? email.toLowerCase() : null;
-    if (
-      identity.workspace_id !== "workspace" &&
-      normalisedEmail &&
-      getOwnerEmails(c.env).includes(normalisedEmail)
-    ) {
-      return jsonError(c, 403, "forbidden", "This email address is reserved");
+  if (normalizedEmail !== undefined && normalizedEmail !== existing.email) {
+    if (handle === identity.handle && existing.email_verified_at !== null) {
+      return jsonError(c, 403, "email_change_unsupported", "A verified email cannot be changed from this account");
     }
     sets.push("email = ?", "email_verified_at = NULL");
-    binds.push(normalisedEmail);
+    binds.push(normalizedEmail);
     changed.push("email", "email_verified_at");
-    auditDetail.email = { from: existing.email, to: normalisedEmail };
+    auditDetail.email = { from: existing.email, to: normalizedEmail };
   }
-  let nextBoardView = existing.board_view;
-  if (body.board_view !== undefined) {
-    if (body.board_view !== "full" && body.board_view !== "company" && body.board_view !== "mine") {
-      return jsonError(c, 400, "invalid_board_view", "board_view must be full, company, or mine");
-    }
-    nextBoardView = body.board_view;
+  const nextBoardView = requestedBoardView ?? existing.board_view;
+  if (requestedBoardView !== null) {
     sets.push("board_view = ?");
-    binds.push(nextBoardView);
+    binds.push(requestedBoardView);
     changed.push("board_view");
-    auditDetail.board_view = { from: existing.board_view, to: nextBoardView };
-  }
-  let nextRole = existing.role;
-  if (body.role !== undefined) {
-    nextRole = typeof body.role === "string" ? body.role as Role : existing.role;
+    auditDetail.board_view = { from: existing.board_view, to: requestedBoardView };
   }
   if (body.display_name !== undefined) {
     sets.push("display_name = ?");
@@ -1461,11 +1545,9 @@ app.patch("/v1/identities/:handle", async (c) => {
     binds.push(optionalString(body.machine_id, 200));
     changed.push("machine_id");
   }
-  if (body.token !== undefined) {
-    const tokenRes = parseTokenField(c, body.token);
-    if (!tokenRes.ok) return tokenRes.response;
+  if (tokenHash !== undefined) {
     sets.push("token_hash = ?");
-    binds.push(await sha256Hex(tokenRes.token));
+    binds.push(tokenHash);
     changed.push("token");
     auditDetail.token_set = true;
   }
@@ -1473,12 +1555,13 @@ app.patch("/v1/identities/:handle", async (c) => {
   if (sets.length === 0) return jsonError(c, 400, "no_changes", "No supported fields were provided");
   sets.push("updated_at = ?");
   binds.push(nowIso());
-  binds.push(handle, identity.workspace_id);
+  binds.push(handle, identity.workspace_id, existing.role);
 
   try {
     const results = await c.env.DB.batch([
       c.env.DB.prepare(
-        `UPDATE identities SET ${sets.join(", ")} WHERE handle = ? AND workspace_id = ?
+        `UPDATE identities SET ${sets.join(", ")}
+          WHERE handle = ? AND workspace_id = ? AND role = ?
          RETURNING id, handle, email, display_name, role, machine_id, workspace_id, created_at, updated_at`,
       ).bind(...binds),
       c.env.DB.prepare(
@@ -1494,17 +1577,18 @@ app.patch("/v1/identities/:handle", async (c) => {
         nowIso(),
       ),
     ]);
-    if (results[0]?.results?.[0]) {
-      const demoted = nextRole === "observer" || nextBoardView !== "full";
-      if (demoted) {
-        const ownedDevices = await c.env.DB.prepare(
-          "SELECT id FROM devices WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL",
-        )
-          .bind(existing.id, identity.workspace_id)
-          .all<{ id: string }>();
-        for (const device of ownedDevices.results ?? []) {
-          await closeDeviceStreams(c.env, identity.workspace_id, device.id);
-        }
+    if (Number(results[0]?.meta?.changes ?? 0) === 0 || !results[0]?.results?.[0]) {
+      return jsonError(c, 409, "conflict", "Identity role changed concurrently; retry");
+    }
+    if (nextRole !== existing.role || nextBoardView !== existing.board_view) {
+      await closeStreams(c.env, handle, identity.workspace_id, null, existing.id);
+      const ownedDevices = await c.env.DB.prepare(
+        "SELECT id FROM devices WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+      )
+        .bind(existing.id, identity.workspace_id)
+        .all<{ id: string }>();
+      for (const device of ownedDevices.results ?? []) {
+        await closeDeviceStreams(c.env, identity.workspace_id, device.id);
       }
     }
     return c.json({ identity: results[0]?.results?.[0] ?? null });
@@ -1650,6 +1734,7 @@ app.get("/v1/inbox/ws", async (c) => {
   const url = new URL("https://workspace-hub/ws");
   url.searchParams.set("handle", handle);
   url.searchParams.set("workspace_id", identity.workspace_id);
+  url.searchParams.set("identity_id", identity.id);
   url.searchParams.set("client_ip", clientIp(c.req.raw));
   if (identity.device_id) url.searchParams.set("device_id", identity.device_id);
   if (identity.board_view !== "full") url.searchParams.set("tasks_only", "1");
@@ -1694,6 +1779,7 @@ app.get("/v1/inbox/stream", async (c) => {
   const url = new URL("https://workspace-hub/stream");
   url.searchParams.set("handle", handle);
   url.searchParams.set("workspace_id", identity.workspace_id);
+  url.searchParams.set("identity_id", identity.id);
   if (identity.device_id) url.searchParams.set("device_id", identity.device_id);
   if (identity.board_view !== "full") url.searchParams.set("tasks_only", "1");
   const queryCursor = c.req.query("lastEventId");

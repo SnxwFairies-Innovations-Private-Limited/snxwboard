@@ -15,6 +15,7 @@ export interface Identity {
   board_view: BoardView;
   person: string | null;
   workspace_id: string;
+  session_version: number;
   device_id?: string | null;
   device_name?: string | null;
   auth_method?: AuthMethod;
@@ -29,6 +30,9 @@ export interface Env {
   SSE_MAX_LIFETIME_MS?: string;
   OPS_DAILY_EVENTS_CAP?: string;
   OPS_DAILY_BYTES_CAP?: string;
+  MAX_IDENTITIES_PER_WORKSPACE?: string;
+  WORKSPACE_DAILY_WRITES_CAP?: string;
+  WORKSPACE_DAILY_BYTES_CAP?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   SANDBOX_DISPATCH_URL?: string;
   SANDBOX_DISPATCH_SECRET?: string;
@@ -116,6 +120,7 @@ export interface OpsEventRow {
   type: string;
   source: string | null;
   payload: string;
+  resolves?: string | null;
   received_at: string;
 }
 

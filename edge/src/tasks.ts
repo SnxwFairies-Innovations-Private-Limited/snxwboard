@@ -3,7 +3,7 @@ import type { D1PreparedStatement } from "@cloudflare/workers-types";
 import type { AppEnv, CompanyRow, CompanyTaskRow, CompanyTaskUpdateRow, Env, Identity, TaskPersonRow } from "./types";
 import { isPrivileged } from "./auth";
 import { auditStmt, broadcast } from "./core";
-import { closeStreams, revokeAccessStmts } from "./team";
+import { revokeIdentityAccess } from "./team";
 import { escapeLike, isRecord, jsonError, newId, nowIso, parsePositiveInt, readJsonObject } from "./http";
 import {
   COMPLIANCE_NOTE,
@@ -929,13 +929,12 @@ export const handleDeletePerson = (c: Context<AppEnv>) =>
       .first();
     if (!removed) throw new TaskError(404, "not_found", "Person not found");
     if (member) {
-      await c.env.DB.batch([
-        ...revokeAccessStmts(c.env, member.id),
-        c.env.DB.prepare(
-          "UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ? AND workspace_id = ?",
-        ).bind(member.id, ws),
-      ]);
-      await closeStreams(c.env, member.handle, ws);
+      await revokeIdentityAccess(c.env, member.id, member.handle, ws);
+      await c.env.DB.prepare(
+        "UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ? AND workspace_id = ?",
+      )
+        .bind(member.id, ws)
+        .run();
     }
     await notify(c.env, ws);
     return { name, deleted: true };

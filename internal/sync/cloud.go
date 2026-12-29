@@ -854,7 +854,7 @@ func (b *Bridge) postBearerJSONStatus(ctx context.Context, path string, v any, a
 
 func (b *Bridge) inboundLoop(ctx context.Context) {
 	backoff := b.cfg.ReconnectInitial
-	wsUnsupported := false
+	sseFallback := false
 	for {
 		if ctx.Err() != nil {
 			return
@@ -863,19 +863,20 @@ func (b *Bridge) inboundLoop(ctx context.Context) {
 			resetBackoff bool
 			err          error
 		)
-		if !wsUnsupported {
+		if !sseFallback {
 			var fallback bool
 			resetBackoff, fallback, err = b.drainInboxWSOnce(ctx)
 			if fallback {
-				wsUnsupported = true
+				sseFallback = true
 				resetBackoff = false
 				err = nil
 			} else if ctx.Err() != nil {
 				return
 			}
 		}
-		if wsUnsupported {
+		if sseFallback {
 			resetBackoff, err = b.drainInboxOnce(ctx)
+			sseFallback = false
 			if ctx.Err() != nil {
 				return
 			}

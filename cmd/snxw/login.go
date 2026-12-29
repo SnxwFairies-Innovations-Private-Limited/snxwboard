@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -164,6 +165,18 @@ func validateApprovalURL(raw string) error {
 	return validateSecureURL(parsed)
 }
 
+func parseRetryAfterSeconds(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	seconds, err := strconv.Atoi(trimmed)
+	if err != nil || seconds < 0 {
+		return 0, false
+	}
+	return seconds, true
+}
+
 func sanitizeTerminalText(value string) string {
 	cleaned := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -292,6 +305,24 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 			transientFailures++
 			if transientFailures > 5 {
 				return fmt.Errorf("read device login response: %w", readErr)
+			}
+			continue
+		}
+		if pollResp.StatusCode == http.StatusTooManyRequests {
+			transientFailures = 0
+			if seconds, ok := parseRetryAfterSeconds(pollResp.Header.Get("Retry-After")); ok {
+				if seconds < 1 {
+					seconds = 1
+				}
+				if seconds > 60 {
+					seconds = 60
+				}
+				interval = time.Duration(seconds) * time.Second
+			} else {
+				interval += 5 * time.Second
+				if interval > 60*time.Second {
+					interval = 60 * time.Second
+				}
 			}
 			continue
 		}

@@ -14,6 +14,7 @@ import (
 )
 
 var wsPingInterval = 45 * time.Second
+var wsDialTimeout = 15 * time.Second
 
 func (b *Bridge) wsEndpoint(lastEventID string) string {
 	base := b.baseURL
@@ -60,10 +61,12 @@ func wsFrameID(raw json.RawMessage) string {
 func (b *Bridge) drainInboxWSOnce(ctx context.Context) (bool, bool, error) {
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+b.cfg.Token)
-	conn, resp, err := websocket.Dial(ctx, b.wsEndpoint(b.LastEventID()), &websocket.DialOptions{
+	dialCtx, cancelDial := context.WithTimeout(ctx, wsDialTimeout)
+	conn, resp, err := websocket.Dial(dialCtx, b.wsEndpoint(b.LastEventID()), &websocket.DialOptions{
 		HTTPClient: b.streamClient,
 		HTTPHeader: headers,
 	})
+	cancelDial()
 	if err != nil {
 		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
 			return false, true, nil

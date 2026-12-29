@@ -493,3 +493,78 @@ func TestLoginRetriesTransientPollFailures(t *testing.T) {
 		t.Fatalf("pollCount = %d, want %d", pollCount, failures+1)
 	}
 }
+
+func TestLoginRecoversFromPoll429WithRetryAfter(t *testing.T) {
+	t.Setenv("SNXW_HOME", t.TempDir())
+	t.Setenv("SSH_CONNECTION", "1 2 3 4")
+	var (
+		mu        sync.Mutex
+		pollCount int
+		waits     []time.Duration
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/auth/device/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":               "device-code",
+				"user_code":                 "SNXW-2345-6789",
+				"verification_uri":          "https://board.example.com/device",
+				"verification_uri_complete": "https://board.example.com/device?code=SNXW-2345-6789",
+				"expires_in":                600,
+				"interval":                  1,
+			})
+		case "/v1/auth/device/poll":
+			mu.Lock()
+			pollCount++
+			current := pollCount
+			mu.Unlock()
+			if current == 1 {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "rate_limited", "message": "Too many requests"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloud_url":    "http://" + r.Host,
+				"cloud_token":  "snxd_retry_after",
+				"ops_secret":   "ops",
+				"handle":       "@laptop",
+				"machine_id":   "m1",
+				"device_id":    "dev_1",
+				"workspace_id": "ws_1",
+			})
+		case "/v1/auth/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"handle": "@laptop", "workspace_id": "ws_1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	originalWait := loginPollWait
+	loginPollWait = func(ctx context.Context, d time.Duration) error {
+		mu.Lock()
+		waits = append(waits, d)
+		mu.Unlock()
+		return nil
+	}
+	defer func() { loginPollWait = originalWait }()
+	if err := loginWithContext(context.Background(), loginOptions{
+		url:       server.URL,
+		name:      "test",
+		noBrowser: true,
+		noConnect: true,
+	}); err != nil {
+		t.Fatalf("loginWithContext retry after 429: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pollCount != 2 {
+		t.Fatalf("pollCount = %d, want 2", pollCount)
+	}
+	if len(waits) < 2 || waits[0] != time.Second || waits[1] != 2*time.Second {
+		t.Fatalf("waits = %v, want [1s 2s]", waits)
+	}
+}

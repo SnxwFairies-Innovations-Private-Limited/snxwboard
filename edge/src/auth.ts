@@ -49,6 +49,7 @@ interface IdentityRow {
   board_view: BoardView;
   person: string | null;
   workspace_id?: string | null;
+  session_version?: number;
   token_hash?: string | null;
   device_id?: string | null;
   device_name?: string | null;
@@ -57,7 +58,7 @@ interface IdentityRow {
   device_workspace_id?: string | null;
 }
 
-const IDENTITY_COLUMNS = ["id", "handle", "email", "role", "machine_id", "board_view", "person", "workspace_id"]
+const IDENTITY_COLUMNS = ["id", "handle", "email", "role", "machine_id", "board_view", "person", "workspace_id", "session_version"]
   .map((column) => `i.${column}`)
   .join(", ");
 
@@ -73,6 +74,7 @@ function toIdentity(row: IdentityRow | null, authMethod?: Identity["auth_method"
     board_view: row.board_view,
     person: row.person,
     workspace_id: row.workspace_id?.trim() || "workspace",
+    session_version: Number(row.session_version ?? 1),
     ...(authMethod ? { auth_method: authMethod } : {}),
   };
 }
@@ -115,6 +117,7 @@ function toDeviceIdentity(row: DeviceIdentityRow | null): Identity | null {
     board_view: "full",
     person: row.person,
     workspace_id: row.workspace_id || "workspace",
+    session_version: 1,
     device_id: row.device_id,
     device_name: row.device_name,
     auth_method: "device",
@@ -329,9 +332,9 @@ export function clearSessionCookieHeader(sameSite: "Lax" | "None" = "None"): str
 async function identityForCookie(db: D1Database, token: string, secret: string): Promise<Identity | null> {
   const payloadText = await verifyCookieValue(token, secret, "session");
   if (!payloadText) return null;
-  let payload: { typ?: unknown; sub?: unknown; exp?: unknown };
+  let payload: { typ?: unknown; sub?: unknown; exp?: unknown; sv?: unknown };
   try {
-    payload = JSON.parse(payloadText) as { typ?: unknown; sub?: unknown; exp?: unknown };
+    payload = JSON.parse(payloadText) as { typ?: unknown; sub?: unknown; exp?: unknown; sv?: unknown };
   } catch {
     return null;
   }
@@ -340,10 +343,12 @@ async function identityForCookie(db: D1Database, token: string, secret: string):
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) {
     return null;
   }
+  if (typeof payload.sv !== "number" || !Number.isInteger(payload.sv)) return null;
   const row = await db
     .prepare(`SELECT ${IDENTITY_COLUMNS} FROM identities i WHERE i.id = ?`)
     .bind(payload.sub)
     .first<IdentityRow>();
+  if (!row || Number(row.session_version ?? 1) !== payload.sv) return null;
   return toIdentity(row, "cookie");
 }
 

@@ -61,7 +61,13 @@ export class FakeStatement {
   execute(): { results: unknown[]; success: true; meta: ReturnType<typeof meta> } {
     const statement = this.db.prepare(this.sql);
     if (returnsRows(this.sql)) {
-      return { results: statement.all(...this.params), success: true, meta: meta(0, 0) };
+      const rows = statement.all(...this.params);
+      const readOnly = /^\s*(select|with|pragma)\b/i.test(this.sql);
+      const changeRow = readOnly
+        ? null
+        : (this.db.prepare("SELECT changes() AS c").get() as { c?: number } | undefined);
+      const changes = readOnly ? 0 : Number(changeRow?.c ?? rows.length);
+      return { results: rows, success: true, meta: meta(changes, 0) };
     }
     const result = statement.run(...this.params);
     return {
