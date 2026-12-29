@@ -168,37 +168,61 @@ function presentTask(row: CompanyTaskRow) {
   return { ...task, steps: Array.isArray(steps) ? steps : [] };
 }
 
-async function assertCompany(env: Env, companyId: string | null | undefined): Promise<void> {
+async function assertCompany(
+  env: Env,
+  companyId: string | null | undefined,
+  workspaceId: string,
+): Promise<void> {
   if (!companyId) return;
-  const found = await env.DB.prepare("SELECT id FROM companies WHERE id = ?").bind(companyId).first();
+  const found = await env.DB.prepare(
+    "SELECT id FROM companies WHERE id = ? AND workspace_id = ?",
+  )
+    .bind(companyId, workspaceId)
+    .first();
   if (!found) throw invalid("invalid_company_id", "company_id does not match a company");
 }
 
 async function getTask(env: Env, identity: Identity, id: string): Promise<CompanyTaskRow> {
-  const row = await env.DB.prepare("SELECT * FROM company_tasks WHERE id = ? AND deleted_at IS NULL")
-    .bind(id)
+  const row = await env.DB.prepare(
+    "SELECT * FROM company_tasks WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+  )
+    .bind(id, identity.workspace_id)
     .first<CompanyTaskRow>();
   const hidden = identity.board_view === "mine" && (!identity.person || row?.owner !== identity.person);
   if (!row || hidden) throw new TaskError(404, "not_found", "Task not found");
   return row;
 }
 
-function notify(env: Env): Promise<void> {
-  return broadcast(env, "company_tasks", {});
+function notify(env: Env, workspaceId: string): Promise<void> {
+  return broadcast(env, "company_tasks", {}, workspaceId);
 }
 
-function updateStmt(env: Env, taskId: string, actor: string, body: string, now: string): D1PreparedStatement {
+function updateStmt(
+  env: Env,
+  taskId: string,
+  actor: string,
+  body: string,
+  now: string,
+  workspaceId: string,
+): D1PreparedStatement {
   return env.DB.prepare(
-    "INSERT INTO company_task_updates (id, task_id, actor, body, created_at) VALUES (?, ?, ?, ?, ?)",
-  ).bind(newId("upd"), taskId, actor, body, now);
+    "INSERT INTO company_task_updates (id, workspace_id, task_id, actor, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).bind(newId("upd"), workspaceId, taskId, actor, body, now);
 }
 
-function insertTaskStmt(env: Env, id: string, task: EditableTask, actor: string, now: string): D1PreparedStatement {
+function insertTaskStmt(
+  env: Env,
+  id: string,
+  task: EditableTask,
+  actor: string,
+  now: string,
+  workspaceId: string,
+): D1PreparedStatement {
   return env.DB.prepare(
     `INSERT INTO company_tasks
-       (id, title, company_id, category, kind, link, owner, stage, priority, due_date, due_day, repeat_rule, note, proof, steps,
+       (id, workspace_id, title, company_id, category, kind, link, owner, stage, priority, due_date, due_day, repeat_rule, note, proof, steps,
         done_at, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        title = excluded.title, company_id = excluded.company_id, category = excluded.category,
        kind = excluded.kind, link = excluded.link,
@@ -208,10 +232,11 @@ function insertTaskStmt(env: Env, id: string, task: EditableTask, actor: string,
        last_update = NULL, last_update_by = NULL, last_update_at = NULL, done_at = excluded.done_at,
        created_by = excluded.created_by, created_at = excluded.created_at, updated_at = excluded.updated_at,
        deleted_at = NULL
-     WHERE company_tasks.deleted_at IS NOT NULL
+     WHERE company_tasks.deleted_at IS NOT NULL AND company_tasks.workspace_id = excluded.workspace_id
      RETURNING *`,
   ).bind(
     id,
+    workspaceId,
     task.title,
     task.company_id,
     task.category,
@@ -241,8 +266,12 @@ function nextOccurrence(task: Pick<CompanyTaskRow, "id" | "due_date" | "due_day"
   return { due, id: id === task.id ? `${id}~2` : id };
 }
 
-export async function listCompanies(env: Env): Promise<CompanyRow[]> {
-  const rows = await env.DB.prepare("SELECT * FROM companies ORDER BY created_at, name").all<CompanyRow>();
+export async function listCompanies(env: Env, workspaceId = "workspace"): Promise<CompanyRow[]> {
+  const rows = await env.DB.prepare(
+    "SELECT * FROM companies WHERE workspace_id = ? ORDER BY created_at, name",
+  )
+    .bind(workspaceId)
+    .all<CompanyRow>();
   return rows.results ?? [];
 }
 
@@ -250,17 +279,20 @@ async function loadBoard(env: Env, identity: Identity) {
   const mine = identity.board_view === "mine";
   const scope = mine ? "AND owner = ?" : "";
   const scopeBinds = mine ? [identity.person ?? ""] : [];
+  const ws = identity.workspace_id;
   const [open, done, companies, people] = await Promise.all([
     env.DB.prepare(
-      `SELECT * FROM company_tasks WHERE deleted_at IS NULL AND stage <> 'done' ${scope}
+      `SELECT * FROM company_tasks WHERE workspace_id = ? AND deleted_at IS NULL AND stage <> 'done' ${scope}
         ORDER BY COALESCE(due_date, '9999'), created_at LIMIT ?`,
-    ).bind(...scopeBinds, MAX_OPEN_TASKS).all<CompanyTaskRow>(),
+    ).bind(ws, ...scopeBinds, MAX_OPEN_TASKS).all<CompanyTaskRow>(),
     env.DB.prepare(
-      `SELECT * FROM company_tasks WHERE deleted_at IS NULL AND stage = 'done' ${scope}
+      `SELECT * FROM company_tasks WHERE workspace_id = ? AND deleted_at IS NULL AND stage = 'done' ${scope}
         ORDER BY done_at DESC LIMIT ?`,
-    ).bind(...scopeBinds, MAX_DONE_TASKS).all<CompanyTaskRow>(),
-    listCompanies(env),
-    env.DB.prepare("SELECT * FROM task_people ORDER BY created_at, name").all<TaskPersonRow>(),
+    ).bind(ws, ...scopeBinds, MAX_DONE_TASKS).all<CompanyTaskRow>(),
+    listCompanies(env, ws),
+    env.DB.prepare("SELECT * FROM task_people WHERE workspace_id = ? ORDER BY created_at, name")
+      .bind(ws)
+      .all<TaskPersonRow>(),
   ]);
   const tasks = [...(open.results ?? []), ...(done.results ?? [])].map(presentTask);
   const names = (people.results ?? []).map((person) => person.name);
@@ -292,14 +324,19 @@ export async function createCompanyTask(env: Env, identity: Identity, body: Reco
     steps: "[]",
     ...parseTaskFields(body),
   };
-  await assertCompany(env, task.company_id);
+  await assertCompany(env, task.company_id, identity.workspace_id);
   const id = newId("task");
   const now = nowIso();
   const results = await env.DB.batch<CompanyTaskRow>([
-    insertTaskStmt(env, id, task, identity.handle, now),
-    auditStmt(env.DB, { actor: identity.handle, action: "company_task.create", subject: id }),
+    insertTaskStmt(env, id, task, identity.handle, now, identity.workspace_id),
+    auditStmt(env.DB, {
+      actor: identity.handle,
+      action: "company_task.create",
+      subject: id,
+      workspace_id: identity.workspace_id,
+    }),
   ]);
-  await notify(env);
+  await notify(env, identity.workspace_id);
   return { task: presentTask(results[0].results[0]) };
 }
 
@@ -311,7 +348,7 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
   if (identity.board_view === "mine" && fields.some(([name]) => !OWN_TASK_FIELDS.has(name))) requireManager(identity);
   const posted = body.update === undefined ? null : requiredText(body.update, "update", 1000);
   if (fields.length === 0 && posted === null) throw invalid("no_changes", "No supported fields provided");
-  await assertCompany(env, patch.company_id);
+  await assertCompany(env, patch.company_id, identity.workspace_id);
 
   const now = nowIso();
   const stageChanged = patch.stage !== undefined && patch.stage !== current.stage;
@@ -328,23 +365,27 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
 
   const statements: D1PreparedStatement[] = [
     env.DB.prepare(
-      `UPDATE company_tasks SET ${sets.join(", ")}, updated_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING *`,
-    ).bind(...binds, now, id),
+      `UPDATE company_tasks SET ${sets.join(", ")}, updated_at = ?
+        WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL RETURNING *`,
+    ).bind(...binds, now, id, identity.workspace_id),
     auditStmt(env.DB, {
       actor: identity.handle,
       action: "company_task.update",
       subject: id,
       detail: { fields: fields.map(([name]) => name) },
+      workspace_id: identity.workspace_id,
     }),
   ];
   if (stageChanged) {
     const line = `Stage: ${STAGE_LABELS[current.stage]} → ${STAGE_LABELS[patch.stage!]}`;
-    statements.push(updateStmt(env, id, identity.handle, line, now));
+    statements.push(updateStmt(env, id, identity.handle, line, now, identity.workspace_id));
   }
   if (patch.owner !== undefined && patch.owner !== current.owner) {
-    statements.push(updateStmt(env, id, identity.handle, `Assigned to: ${patch.owner ?? "Unassigned"}`, now));
+    statements.push(
+      updateStmt(env, id, identity.handle, `Assigned to: ${patch.owner ?? "Unassigned"}`, now, identity.workspace_id),
+    );
   }
-  if (posted !== null) statements.push(updateStmt(env, id, identity.handle, posted, now));
+  if (posted !== null) statements.push(updateStmt(env, id, identity.handle, posted, now, identity.workspace_id));
 
   const merged: CompanyTaskRow = { ...current, ...patch };
   const completing = stageChanged && patch.stage === "done";
@@ -360,6 +401,7 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
         { ...merged, stage: "todo", due_date: next.due, proof: "", steps: JSON.stringify(steps) },
         identity.handle,
         now,
+        identity.workspace_id,
       ),
     );
   } else if (reopening) {
@@ -367,10 +409,10 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
     statements.push(
       env.DB.prepare(
         `UPDATE company_tasks SET deleted_at = ?, updated_at = ?
-          WHERE substr(id, 1, ?) = ? AND id <> ? AND created_at = ?
+          WHERE workspace_id = ? AND substr(id, 1, ?) = ? AND id <> ? AND created_at = ?
             AND deleted_at IS NULL AND stage = 'todo' AND updated_at = created_at
         RETURNING *`,
-      ).bind(now, now, series.length, series, id, current.done_at),
+      ).bind(now, now, identity.workspace_id, series.length, series, id, current.done_at),
     );
   }
 
@@ -378,7 +420,7 @@ export async function updateCompanyTask(env: Env, identity: Identity, id: string
   const updated = results[0].results[0];
   if (!updated) throw new TaskError(404, "not_found", "Task not found");
   const affected = results[nextIndex]?.results[0];
-  await notify(env);
+  await notify(env, identity.workspace_id);
   return {
     task: presentTask(updated),
     next_task: completing && affected ? presentTask(affected) : null,
@@ -391,17 +433,18 @@ async function setDeleted(env: Env, identity: Identity, id: string, deleted: boo
   const now = nowIso();
   const row = await env.DB.prepare(
     `UPDATE company_tasks SET deleted_at = ?, updated_at = ?
-      WHERE id = ? AND deleted_at IS ${deleted ? "NULL" : "NOT NULL"} RETURNING *`,
+      WHERE id = ? AND workspace_id = ? AND deleted_at IS ${deleted ? "NULL" : "NOT NULL"} RETURNING *`,
   )
-    .bind(deleted ? now : null, now, id)
+    .bind(deleted ? now : null, now, id, identity.workspace_id)
     .first<CompanyTaskRow>();
   if (!row) throw new TaskError(404, "not_found", "Task not found");
   await auditStmt(env.DB, {
     actor: identity.handle,
     action: deleted ? "company_task.delete" : "company_task.restore",
     subject: id,
+    workspace_id: identity.workspace_id,
   }).run();
-  await notify(env);
+  await notify(env, identity.workspace_id);
   return row;
 }
 
@@ -413,13 +456,13 @@ export async function addTaskUpdate(env: Env, identity: Identity, id: string, ra
   const results = await env.DB.batch([
     env.DB.prepare(
       `UPDATE company_tasks SET last_update = ?, last_update_by = ?, last_update_at = ?, updated_at = ?
-        WHERE id = ? AND deleted_at IS NULL RETURNING *`,
-    ).bind(text.slice(0, 160), identity.handle, now, now, id),
-    updateStmt(env, id, identity.handle, text, now),
+        WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL RETURNING *`,
+    ).bind(text.slice(0, 160), identity.handle, now, now, id, identity.workspace_id),
+    updateStmt(env, id, identity.handle, text, now, identity.workspace_id),
   ]);
   const task = results[0].results[0] as CompanyTaskRow | undefined;
   if (!task) throw new TaskError(404, "not_found", "Task not found");
-  await notify(env);
+  await notify(env, identity.workspace_id);
   return { task: presentTask(task) };
 }
 
@@ -444,11 +487,11 @@ async function addPresets(env: Env, identity: Identity, body: Record<string, unk
     company_id: body.company_id ?? null,
     owner: body.owner ?? null,
   });
-  await assertCompany(env, companyId);
+  await assertCompany(env, companyId, identity.workspace_id);
   const existing = await env.DB.prepare(
-    "SELECT title FROM company_tasks WHERE deleted_at IS NULL AND stage <> 'done' AND company_id IS ?",
+    "SELECT title FROM company_tasks WHERE workspace_id = ? AND deleted_at IS NULL AND stage <> 'done' AND company_id IS ?",
   )
-    .bind(companyId)
+    .bind(identity.workspace_id, companyId)
     .all<{ title: string }>();
   const taken = new Set((existing.results ?? []).map((row) => row.title));
   const wanted = presets.filter((preset) => !taken.has(preset.label));
@@ -479,6 +522,7 @@ async function addPresets(env: Env, identity: Identity, body: Record<string, unk
           },
           identity.handle,
           now,
+          identity.workspace_id,
         );
       }),
       auditStmt(env.DB, {
@@ -486,16 +530,21 @@ async function addPresets(env: Env, identity: Identity, body: Record<string, unk
         action: "company_task.presets",
         subject: companyId,
         detail: { presets: wanted.map((preset) => preset.key) },
+        workspace_id: identity.workspace_id,
       }),
     ]);
-    await notify(env);
+    await notify(env, identity.workspace_id);
   }
   return { added: wanted.length, skipped: presets.length - wanted.length };
 }
 
-export async function queryCompanyTasks(env: Env, args: Record<string, unknown>) {
-  const conditions = ["t.deleted_at IS NULL"];
-  const binds: unknown[] = [];
+export async function queryCompanyTasks(
+  env: Env,
+  args: Record<string, unknown>,
+  workspaceId = "workspace",
+) {
+  const conditions = ["t.workspace_id = ?", "t.deleted_at IS NULL"];
+  const binds: unknown[] = [workspaceId];
   if (args.stage !== undefined) {
     conditions.push("t.stage = ?");
     binds.push(oneOf(args.stage, TASK_STAGES, "stage"));
@@ -529,7 +578,7 @@ export async function queryCompanyTasks(env: Env, args: Record<string, unknown>)
   )
     .bind(...binds, parsePositiveInt(args.limit, 50, 1, 200))
     .all<CompanyTaskRow>();
-  return { tasks: (rows.results ?? []).map(presentTask), companies: await listCompanies(env) };
+  return { tasks: (rows.results ?? []).map(presentTask), companies: await listCompanies(env, workspaceId) };
 }
 
 function parseTimestamp(value: unknown, fallback: string | null): string | null {
@@ -555,9 +604,10 @@ function selectColumns(columns: readonly string[]): string {
   return columns.map((column) => `json_extract(value, '$.${column}')`).join(", ");
 }
 
-const COMPANY_COLUMNS = ["id", "name", "full_name", "created_by", "created_at", "updated_at"] as const;
+const COMPANY_COLUMNS = ["id", "workspace_id", "name", "full_name", "created_by", "created_at", "updated_at"] as const;
 const TASK_COLUMNS = [
   "id",
+  "workspace_id",
   "title",
   "category",
   "kind",
@@ -585,9 +635,11 @@ async function importBackup(env: Env, identity: Identity, body: Record<string, u
     throw new TaskError(403, "forbidden", "Only owner or admin may restore a backup");
   }
   const now = nowIso();
+  const workspaceId = identity.workspace_id;
   const author = (value: unknown) => (typeof value === "string" ? value.slice(0, 80) : identity.handle);
   const companies = importList(body.companies, "companies").map((row) => ({
     id: importId(row.id),
+    workspace_id: workspaceId,
     name: requiredText(row.name, "name", 60),
     full_name: textField(row.full_name ?? null, "full_name", 200) || null,
     created_by: author(row.created_by),
@@ -619,6 +671,7 @@ async function importBackup(env: Env, identity: Identity, body: Record<string, u
           ? Number(row.due_day)
           : (fields.due_day ?? null),
       id: importId(row.id),
+      workspace_id: workspaceId,
       last_update: textField(row.last_update ?? null, "last_update", 160) || null,
       last_update_by: row.last_update ? author(row.last_update_by) : null,
       last_update_at: parseTimestamp(row.last_update_at, null),
@@ -637,42 +690,54 @@ async function importBackup(env: Env, identity: Identity, body: Record<string, u
   }));
 
   const overwrite = (columns: readonly string[]) =>
-    columns.filter((column) => column !== "id").map((column) => `${column} = excluded.${column}`).join(", ");
+    columns.filter((column) => column !== "id" && column !== "workspace_id").map((column) => `${column} = excluded.${column}`).join(", ");
   const results = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO companies (${COMPANY_COLUMNS.join(", ")})
        SELECT ${selectColumns(COMPANY_COLUMNS)} FROM json_each(?) WHERE true
        ON CONFLICT(id) DO UPDATE SET ${overwrite(COMPANY_COLUMNS)}
-       WHERE excluded.updated_at > companies.updated_at`,
+       WHERE excluded.updated_at > companies.updated_at AND companies.workspace_id = excluded.workspace_id`,
     ).bind(JSON.stringify(companies)),
     env.DB.prepare(
-      `INSERT INTO task_people (name, created_by, created_at)
-       SELECT value, ?, ? FROM json_each(?) WHERE true ON CONFLICT(name) DO NOTHING`,
-    ).bind(identity.handle, now, JSON.stringify(people)),
+      `INSERT INTO task_people (workspace_id, name, created_by, created_at)
+       SELECT ?, value, ?, ? FROM json_each(?) WHERE true
+       ON CONFLICT(workspace_id, name) DO NOTHING`,
+    ).bind(workspaceId, identity.handle, now, JSON.stringify(people)),
     env.DB.prepare(
       `INSERT INTO company_tasks (${TASK_COLUMNS.join(", ")}, company_id, deleted_at)
        SELECT ${selectColumns(TASK_COLUMNS)},
-              (SELECT c.id FROM companies c WHERE c.id = json_extract(value, '$.company_id')), NULL
+              (SELECT c.id FROM companies c
+                WHERE c.id = json_extract(value, '$.company_id')
+                  AND c.workspace_id = json_extract(value, '$.workspace_id')), NULL
          FROM json_each(?) WHERE true
        ON CONFLICT(id) DO UPDATE SET ${overwrite([...TASK_COLUMNS, "company_id", "deleted_at"])}
-       WHERE excluded.updated_at > company_tasks.updated_at OR company_tasks.deleted_at IS NOT NULL`,
+       WHERE (excluded.updated_at > company_tasks.updated_at OR company_tasks.deleted_at IS NOT NULL)
+         AND company_tasks.workspace_id = excluded.workspace_id`,
     ).bind(JSON.stringify(tasks)),
     env.DB.prepare(
-      `INSERT INTO company_task_updates (id, task_id, actor, body, created_at)
-       SELECT json_extract(value, '$.id'), json_extract(value, '$.task_id'), json_extract(value, '$.actor'),
+      `INSERT INTO company_task_updates (id, workspace_id, task_id, actor, body, created_at)
+       SELECT json_extract(value, '$.id'), ?, json_extract(value, '$.task_id'), json_extract(value, '$.actor'),
               json_extract(value, '$.body'), json_extract(value, '$.created_at')
          FROM json_each(?)
-        WHERE EXISTS (SELECT 1 FROM company_tasks t WHERE t.id = json_extract(value, '$.task_id'))
+        WHERE EXISTS (
+          SELECT 1 FROM company_tasks t
+           WHERE t.id = json_extract(value, '$.task_id') AND t.workspace_id = ?
+        )
        ON CONFLICT(id) DO NOTHING`,
-    ).bind(JSON.stringify(updates)),
+    ).bind(workspaceId, JSON.stringify(updates), workspaceId),
     auditStmt(env.DB, {
       actor: identity.handle,
       action: "company_task.import",
       detail: { companies: companies.length, tasks: tasks.length, updates: updates.length },
+      workspace_id: workspaceId,
     }),
   ]);
-  await notify(env);
-  return { restored_tasks: Number(results[2].meta?.changes ?? 0) };
+  await notify(env, workspaceId);
+  const restoredTasks = Number(results[2].meta?.changes ?? 0);
+  return {
+    restored_tasks: restoredTasks,
+    skipped: Math.max(0, tasks.length - restoredTasks),
+  };
 }
 
 export async function respond(c: Context<AppEnv>, run: () => Promise<object>): Promise<Response> {
@@ -714,11 +779,12 @@ export const handleRestoreTask = (c: Context<AppEnv>) =>
 
 export const handleListTaskUpdates = (c: Context<AppEnv>) =>
   respond(c, async () => {
-    await getTask(c.env, c.get("identity"), c.req.param("id") ?? "");
+    const identity = c.get("identity");
+    await getTask(c.env, identity, c.req.param("id") ?? "");
     const rows = await c.env.DB.prepare(
-      "SELECT * FROM company_task_updates WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 200",
+      "SELECT * FROM company_task_updates WHERE workspace_id = ? AND task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 200",
     )
-      .bind(c.req.param("id"))
+      .bind(identity.workspace_id, c.req.param("id"))
       .all<CompanyTaskUpdateRow>();
     return { updates: rows.results ?? [] };
   });
@@ -734,15 +800,24 @@ export const handleAddPresets = (c: Context<AppEnv>) =>
 
 export const handleExportTasks = (c: Context<AppEnv>) =>
   respond(c, async () => {
-    if (c.get("identity").board_view === "mine") requireManager(c.get("identity"));
+    const identity = c.get("identity");
+    if (identity.board_view === "mine") requireManager(identity);
+    const ws = identity.workspace_id;
     const [tasks, updates, companies, people] = await Promise.all([
-      c.env.DB.prepare("SELECT * FROM company_tasks WHERE deleted_at IS NULL ORDER BY created_at").all<CompanyTaskRow>(),
+      c.env.DB.prepare("SELECT * FROM company_tasks WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at")
+        .bind(ws)
+        .all<CompanyTaskRow>(),
       c.env.DB.prepare(
         `SELECT u.* FROM company_task_updates u
-           JOIN company_tasks t ON t.id = u.task_id AND t.deleted_at IS NULL ORDER BY u.created_at`,
-      ).all<CompanyTaskUpdateRow>(),
-      listCompanies(c.env),
-      c.env.DB.prepare("SELECT name FROM task_people ORDER BY created_at, name").all<{ name: string }>(),
+           JOIN company_tasks t ON t.id = u.task_id AND t.deleted_at IS NULL AND t.workspace_id = ?
+          WHERE u.workspace_id = ? ORDER BY u.created_at`,
+      )
+        .bind(ws, ws)
+        .all<CompanyTaskUpdateRow>(),
+      listCompanies(c.env, ws),
+      c.env.DB.prepare("SELECT name FROM task_people WHERE workspace_id = ? ORDER BY created_at, name")
+        .bind(ws)
+        .all<{ name: string }>(),
     ]);
     return {
       format: "snxwboard-company-tasks",
@@ -766,35 +841,55 @@ export const handleCreateCompany = (c: Context<AppEnv>) =>
     const fullName = textField(body.full_name ?? null, "full_name", 200) || null;
     const now = nowIso();
     const company = await c.env.DB.prepare(
-      `INSERT INTO companies (id, name, full_name, created_by, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM companies WHERE lower(name) = lower(?))
+      `INSERT INTO companies (id, workspace_id, name, full_name, created_by, created_at, updated_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM companies WHERE workspace_id = ? AND lower(name) = lower(?)
+        )
        RETURNING *`,
     )
-      .bind(newId("co"), name, fullName, identity.handle, now, now, name)
+      .bind(
+        newId("co"),
+        identity.workspace_id,
+        name,
+        fullName,
+        identity.handle,
+        now,
+        now,
+        identity.workspace_id,
+        name,
+      )
       .first<CompanyRow>();
     if (!company) throw new TaskError(409, "conflict", "A company with that name already exists");
-    await notify(c.env);
+    await notify(c.env, identity.workspace_id);
     return { company };
   });
 
 export const handleDeleteCompany = (c: Context<AppEnv>) =>
   respond(c, async () => {
-    requireManager(c.get("identity"));
+    const identity = c.get("identity");
+    requireManager(identity);
+    const ws = identity.workspace_id;
     const id = c.req.param("id") ?? "";
     const removed = await c.env.DB.prepare(
-      `DELETE FROM companies WHERE id = ?
-        AND NOT EXISTS (SELECT 1 FROM company_tasks WHERE company_id = companies.id AND deleted_at IS NULL)
+      `DELETE FROM companies WHERE id = ? AND workspace_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM company_tasks
+           WHERE company_id = companies.id AND workspace_id = companies.workspace_id AND deleted_at IS NULL
+        )
        RETURNING id`,
     )
-      .bind(id)
+      .bind(id, ws)
       .first();
     if (!removed) {
-      const exists = await c.env.DB.prepare("SELECT id FROM companies WHERE id = ?").bind(id).first();
+      const exists = await c.env.DB.prepare("SELECT id FROM companies WHERE id = ? AND workspace_id = ?")
+        .bind(id, ws)
+        .first();
       throw exists
         ? new TaskError(409, "company_in_use", "Move or delete this company's tasks first")
         : new TaskError(404, "not_found", "Company not found");
     }
-    await notify(c.env);
+    await notify(c.env, ws);
     return { id, deleted: true };
   });
 
@@ -804,11 +899,12 @@ export const handleCreatePerson = (c: Context<AppEnv>) =>
     requireManager(identity);
     const name = requiredText(body.name, "name", 40);
     await c.env.DB.prepare(
-      "INSERT INTO task_people (name, created_by, created_at) VALUES (?, ?, ?) ON CONFLICT(name) DO NOTHING",
+      `INSERT INTO task_people (workspace_id, name, created_by, created_at)
+       VALUES (?, ?, ?, ?) ON CONFLICT(workspace_id, name) DO NOTHING`,
     )
-      .bind(name, identity.handle, nowIso())
+      .bind(identity.workspace_id, name, identity.handle, nowIso())
       .run();
-    await notify(c.env);
+    await notify(c.env, identity.workspace_id);
     return { name };
   });
 
@@ -816,22 +912,31 @@ export const handleDeletePerson = (c: Context<AppEnv>) =>
   respond(c, async () => {
     const identity = c.get("identity");
     requireManager(identity);
+    const ws = identity.workspace_id;
     const name = c.req.param("name") ?? "";
-    const member = await c.env.DB.prepare("SELECT id, handle FROM identities WHERE person = ?")
-      .bind(name)
+    const member = await c.env.DB.prepare(
+      "SELECT id, handle FROM identities WHERE person = ? AND workspace_id = ?",
+    )
+      .bind(name, ws)
       .first<{ id: string; handle: string }>();
     if (member && !isPrivileged(identity)) {
       throw new TaskError(403, "forbidden", "Only owner or admin may remove someone who can sign in");
     }
-    const removed = await c.env.DB.prepare("DELETE FROM task_people WHERE name = ? RETURNING name").bind(name).first();
+    const removed = await c.env.DB.prepare(
+      "DELETE FROM task_people WHERE workspace_id = ? AND name = ? RETURNING name",
+    )
+      .bind(ws, name)
+      .first();
     if (!removed) throw new TaskError(404, "not_found", "Person not found");
     if (member) {
       await c.env.DB.batch([
         ...revokeAccessStmts(c.env, member.id),
-        c.env.DB.prepare("UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ?").bind(member.id),
+        c.env.DB.prepare(
+          "UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ? AND workspace_id = ?",
+        ).bind(member.id, ws),
       ]);
-      await closeStreams(c.env, member.handle);
+      await closeStreams(c.env, member.handle, ws);
     }
-    await notify(c.env);
+    await notify(c.env, ws);
     return { name, deleted: true };
   });

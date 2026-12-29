@@ -61,7 +61,7 @@ export function SignInScreen({ apiUrl, checking, notice, isStaging, onTokenSubmi
               Connect to your board
             </h1>
             <p className="text-ink-secondary text-sm leading-relaxed">
-              Sign in to open the live board, shared agent documents and workspace streams.
+              Sign in with Google or GitHub to open your instant hosted workspace — no self-hosting required.
             </p>
           </div>
 
@@ -96,7 +96,7 @@ export function SignInScreen({ apiUrl, checking, notice, isStaging, onTokenSubmi
           ) : (
             <p className="text-ink-muted mt-5 flex items-center justify-center gap-1.5 text-center text-[11px]">
               <ShieldCheck className="h-3.5 w-3.5" />
-              Access is limited to approved owner and team emails.
+              Your workspace is isolated to your account. Team access stays invite-only.
             </p>
           )}
 

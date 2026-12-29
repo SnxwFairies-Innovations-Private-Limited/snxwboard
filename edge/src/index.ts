@@ -4,6 +4,7 @@ import type {
   CardRow,
   CardStatus,
   Env,
+  Identity,
   MessageRow,
   Role,
   ScheduleRow,
@@ -11,7 +12,18 @@ import type {
 } from "./types";
 import { CARD_PRIORITIES, CARD_STATUSES, PRESENCE_STATUSES, ROLES } from "./types";
 import type { CardPriority } from "./types";
-import { canActFor, enforceBoardView, isPrivileged, requireAuth, sha256Hex } from "./auth";
+import {
+  authenticateRequest,
+  canActFor,
+  enforceBoardView,
+  identityForDeviceId,
+  identityForId,
+  isPrivileged,
+  requireAuth,
+  sha256Hex,
+  signCookieValue,
+  verifyCookieValue,
+} from "./auth";
 import {
   auditStmt,
   broadcast,
@@ -57,7 +69,9 @@ import {
   handleGithubCallback,
   handleGithubStart,
   handleGoogleCallback,
+  getOwnerEmails,
   handleGoogleStart,
+  webAppOrigin,
 } from "./oauth";
 import { handleGithubWebhook } from "./github";
 import {
@@ -116,9 +130,22 @@ import {
   handleSignOut,
 } from "./team";
 import { handleMcp } from "./mcp";
+import {
+  handleDeviceApprove,
+  handleDeviceDeny,
+  handleDeviceInfo,
+  handleDevicePoll,
+  handleDeviceStart,
+  handleListDevices,
+  handleRevokeDevice,
+  handleSelfRevokeDevice,
+  closeDeviceStreams,
+  clientIp,
+  recordDeviceHeartbeat,
+} from "./device_auth";
 import { isValidCron, nextRun, runDueSchedules } from "./schedules";
 import { WorkspaceHub } from "./hub";
-import { corsMiddleware } from "./cors";
+import { corsMiddleware, parseAllowedOrigins } from "./cors";
 import { rateLimit } from "./ratelimit";
 import {
   SNXWBOX_HEADERS,
@@ -188,6 +215,7 @@ const DECISION_STATUS: Record<"approve" | "revise" | "revert", CardStatus> = {
 
 app.use("*", async (c, next) => {
   await next();
+  if (c.res.status === 101) return;
   c.header("x-content-type-options", "nosniff");
   c.header("referrer-policy", "no-referrer");
   if (!c.res.headers.has("cache-control")) c.header("cache-control", "no-store");
@@ -215,7 +243,50 @@ const PUBLIC_AUTH_PATHS = new Set([
   "/v1/auth/github/start",
   "/v1/auth/github/callback",
   "/v1/auth/logout",
+  "/v1/auth/device/start",
+  "/v1/auth/device/poll",
 ]);
+
+const CSRF_SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+async function cookieCsrfMiddleware(c: Context<AppEnv>, next: () => Promise<void>): Promise<Response | void> {
+  const method = c.req.method.toUpperCase();
+  if (CSRF_SAFE_METHODS.has(method)) return next();
+  let identity = c.get("identity") as Identity | undefined;
+  if (!identity && c.req.path === "/v1/auth/logout" && method === "POST") {
+    identity = (await authenticateRequest(c.req.raw, c.env)) ?? undefined;
+  }
+  if (!identity) return next();
+  const origin = c.req.header("origin")?.trim();
+  const hasCookie = Boolean(c.req.header("cookie")?.trim());
+  const originAllowed =
+    Boolean(origin) &&
+    (origin === webAppOrigin(c.env) || parseAllowedOrigins(c.env.CORS_ALLOWED_ORIGINS).has(origin ?? ""));
+  let enforce = false;
+  if (identity.auth_method === "cookie") {
+    enforce = true;
+  } else if (identity.auth_method === "access") {
+    if (origin && !originAllowed) {
+      return jsonError(c, 403, "csrf_origin_mismatch", "Request origin is not allowed");
+    }
+    if (hasCookie) enforce = true;
+  }
+  if (!enforce) return next();
+  if (!originAllowed) {
+    return jsonError(c, 403, "csrf_origin_mismatch", "Request origin is not allowed");
+  }
+  if (c.req.header("x-snxw-csrf") !== "1") {
+    return jsonError(c, 403, "csrf_header_required", "X-Snxw-Csrf: 1 is required");
+  }
+  const hasBody = c.req.raw.body !== null || Number(c.req.header("content-length") ?? "0") > 0;
+  if (hasBody) {
+    const contentType = (c.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+    if (contentType !== "application/json") {
+      return jsonError(c, 415, "unsupported_media_type", "Content-Type: application/json is required");
+    }
+  }
+  return next();
+}
 
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/events") return next();
@@ -225,11 +296,13 @@ app.use("/v1/*", async (c, next) => {
   if (c.req.method === "POST" && c.req.path === "/v1/ops/digests" && c.req.header("x-ops-signature")) {
     return next();
   }
+  if (c.req.method === "GET" && c.req.path === "/v1/inbox/ws") return next();
   if (PUBLIC_AUTH_PATHS.has(c.req.path)) return next();
   return requireAuth(c, next);
 });
+app.use("/v1/*", cookieCsrfMiddleware);
 app.use("/v1/*", rateLimit, enforceBoardView);
-app.use("/mcp/*", requireAuth, rateLimit, enforceBoardView);
+app.use("/mcp/*", requireAuth, rateLimit, enforceBoardView, cookieCsrfMiddleware);
 
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
 app.get("/robots.txt", (c) =>
@@ -334,6 +407,7 @@ app.post("/v1/messages", async (c) => {
     thread_id: optionalString(body.thread_id, 200),
     card_id: optionalString(body.card_id, 200),
     command: optionalString(body.command, 200),
+    workspace_id: identity.workspace_id,
   });
   return c.json(result);
 });
@@ -348,12 +422,11 @@ app.post("/v1/messages/:id/ack", async (c) => {
     return jsonError(c, 400, "invalid_status", 'status must be "claimed" or "done"');
   }
 
-  const message = await c.env.DB.prepare("SELECT * FROM messages WHERE id = ?")
-    .bind(id)
+  const identity = c.get("identity");
+  const message = await c.env.DB.prepare("SELECT * FROM messages WHERE id = ? AND workspace_id = ?")
+    .bind(id, identity.workspace_id)
     .first<MessageRow>();
   if (!message) return jsonError(c, 404, "not_found", "Message not found");
-
-  const identity = c.get("identity");
   const denied = rejectObserver(c);
   if (denied) return denied;
   if (!canActFor(identity, message.to_handle)) {
@@ -364,9 +437,9 @@ app.post("/v1/messages/:id/ack", async (c) => {
   }
 
   const updated = await c.env.DB.prepare(
-    "UPDATE messages SET status = ?, updated_at = ? WHERE id = ? AND (? = 'done' OR status <> 'done')",
+    "UPDATE messages SET status = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND (? = 'done' OR status <> 'done')",
   )
-    .bind(status, nowIso(), id, status)
+    .bind(status, nowIso(), id, identity.workspace_id, status)
     .run();
   if (Number(updated.meta?.changes ?? 0) === 0) {
     return jsonError(c, 409, "invalid_transition", "A completed message cannot be reopened");
@@ -393,7 +466,16 @@ app.post("/v1/presence", async (c) => {
     optionalString(body.machine_id, 200) ?? identity.machine_id ?? null;
   if (!machineId) return jsonError(c, 400, "invalid_machine_id", "machine_id is required");
 
-  const response = await hubStub(c.env).fetch("https://workspace-hub/presence", {
+  const connectedAgents = Array.isArray(body.connected_agents)
+    ? body.connected_agents
+        .filter((value): value is string => typeof value === "string")
+        .map((value) => value.trim().toLowerCase())
+        .filter((value) => /^[a-z0-9][a-z0-9._-]{0,39}$/.test(value))
+        .filter((value, index, list) => list.indexOf(value) === index)
+        .slice(0, 16)
+    : undefined;
+
+  const response = await hubStub(c.env, identity.workspace_id).fetch("https://workspace-hub/presence", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -403,8 +485,10 @@ app.post("/v1/presence", async (c) => {
       repo: optionalString(body.repo, 500),
       branch: optionalString(body.branch, 500),
       active_card_id: optionalString(body.active_card_id, 200),
+      ...(connectedAgents ? { connected_agents: connectedAgents } : {}),
     }),
   });
+  await recordDeviceHeartbeat(c.env, identity, connectedAgents);
   return copyResponse(response as unknown as Response);
 });
 
@@ -416,7 +500,7 @@ app.get("/v1/presence", async (c) => {
   }
   const url = new URL("https://workspace-hub/presence");
   if (handle) url.searchParams.set("handle", handle);
-  const response = await hubStub(c.env).fetch(url.toString());
+  const response = await hubStub(c.env, c.get("identity").workspace_id).fetch(url.toString());
   return copyResponse(response as unknown as Response);
 });
 
@@ -425,8 +509,9 @@ function isCardStatus(value: string): value is CardStatus {
 }
 
 app.get("/v1/cards", async (c) => {
-  const conditions: string[] = [];
-  const binds: unknown[] = [];
+  const identity = c.get("identity");
+  const conditions: string[] = ["workspace_id = ?"];
+  const binds: unknown[] = [identity.workspace_id];
 
   const status = c.req.query("status");
   if (status !== undefined) {
@@ -437,7 +522,7 @@ app.get("/v1/cards", async (c) => {
 
   if (c.req.query("ready") === "true") {
     conditions.push(
-      "status = 'ready' AND NOT EXISTS (SELECT 1 FROM card_dependencies d JOIN cards b ON b.id = d.blocker_id WHERE d.blocked_id = cards.id AND b.status <> 'done')",
+      "status = 'ready' AND NOT EXISTS (SELECT 1 FROM card_dependencies d JOIN cards b ON b.id = d.blocker_id WHERE d.blocked_id = cards.id AND b.workspace_id = cards.workspace_id AND b.status <> 'done')",
     );
   }
 
@@ -465,12 +550,13 @@ app.get("/v1/cards", async (c) => {
   const blockersByCard = await getOpenBlockersByCard(
     c.env.DB,
     cardRows.map((row) => row.id),
+    identity.workspace_id,
   );
   const cards = cardRows.map((row) => ({
     ...row,
     blocked_by: blockersByCard.get(row.id) ?? [],
   }));
-  const wipCap = await getWipCapState(c.env);
+  const wipCap = await getWipCapState(c.env, undefined, identity.workspace_id);
 
   return c.json({ cards, wip_cap: wipCap });
 });
@@ -527,9 +613,9 @@ app.post("/v1/cards", async (c) => {
   if (blockerIds.length > 0) {
     const placeholders = blockerIds.map(() => "?").join(", ");
     const existing = await c.env.DB.prepare(
-      `SELECT id, status FROM cards WHERE id IN (${placeholders})`,
+      `SELECT id, status FROM cards WHERE workspace_id = ? AND id IN (${placeholders})`,
     )
-      .bind(...blockerIds)
+      .bind(identity.workspace_id, ...blockerIds)
       .all<{ id: string; status: CardStatus }>();
     const foundMap = new Map((existing.results ?? []).map((row) => [row.id, row.status]));
     if (foundMap.size !== blockerIds.length) {
@@ -556,11 +642,12 @@ app.post("/v1/cards", async (c) => {
   const statements = [
     c.env.DB.prepare(
       `INSERT INTO cards
-         (id, title, description, status, assignee, lease_agent, lease_expires_at, snoozed_until, revision_token, version, created_by, created_at, updated_at, project_id, priority, labels, due_date, estimated_minutes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+         (id, workspace_id, title, description, status, assignee, lease_agent, lease_expires_at, snoozed_until, revision_token, version, created_by, created_at, updated_at, project_id, priority, labels, due_date, estimated_minutes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING *`,
     ).bind(
       cardId,
+      identity.workspace_id,
       title,
       optionalString(body.description, 20_000),
       status,
@@ -585,6 +672,7 @@ app.post("/v1/cards", async (c) => {
         action: "card.lease_create",
         subject: cardId,
         detail: { lease_agent: leaseAgent },
+        workspace_id: identity.workspace_id,
       }),
     );
   }
@@ -602,7 +690,7 @@ app.post("/v1/cards", async (c) => {
   if (!card) throw new Error("card insert returned no row");
 
   const cardWithDeps = { ...card, blocked_by: openBlockerIds };
-  await broadcast(c.env, "card", cardWithDeps);
+  await broadcast(c.env, "card", cardWithDeps, identity.workspace_id);
 
   return c.json({ card: cardWithDeps });
 });
@@ -616,8 +704,8 @@ app.patch("/v1/cards/:id", async (c) => {
   if (!parsed.ok) return parsed.response;
   const body = parsed.value;
 
-  const existing = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ?")
-    .bind(cardId)
+  const existing = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ? AND workspace_id = ?")
+    .bind(cardId, identity.workspace_id)
     .first<CardRow>();
   if (!existing) return jsonError(c, 404, "not_found", "Card not found");
 
@@ -692,23 +780,25 @@ app.patch("/v1/cards/:id", async (c) => {
   const rev = newId("rev");
   const nextVersion = existing.version + 1;
   sets.push("revision_token = ?", "version = version + 1", "updated_at = ?");
-  binds.push(rev, now, cardId, existing.version);
+  binds.push(rev, now);
 
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
-      `UPDATE cards SET ${sets.join(", ")} WHERE id = ? AND version = ? RETURNING *`,
-    ).bind(...binds),
+      `UPDATE cards SET ${sets.join(", ")} WHERE id = ? AND workspace_id = ? AND version = ? RETURNING *`,
+    ).bind(...binds, cardId, identity.workspace_id, existing.version),
     c.env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'card.update', ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)`,
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'card.update', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?)`,
     ).bind(
+      identity.workspace_id,
       newId("aud"),
       identity.handle,
       cardId,
       JSON.stringify({ fields: Object.keys(body) }),
       now,
       cardId,
+      identity.workspace_id,
       rev,
       nextVersion,
     ),
@@ -716,9 +806,9 @@ app.patch("/v1/cards/:id", async (c) => {
 
   const updated = (results[0]?.results?.[0] ?? null) as CardRow | null;
   if (!updated) return jsonError(c, 409, "version_conflict", "Card changed while updating");
-  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id);
+  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id, identity.workspace_id);
   const cardWithDeps = { ...updated, blocked_by: blockedBy };
-  await broadcast(c.env, "card", cardWithDeps);
+  await broadcast(c.env, "card", cardWithDeps, identity.workspace_id);
   return c.json({ card: cardWithDeps });
 });
 
@@ -734,8 +824,8 @@ app.post("/v1/cards/:id/decision", async (c) => {
     return jsonError(c, 400, "invalid_action", 'action must be "approve", "revise" or "revert"');
   }
 
-  const card = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ?")
-    .bind(cardId)
+  const card = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ? AND workspace_id = ?")
+    .bind(cardId, identity.workspace_id)
     .first<CardRow>();
   if (!card) return jsonError(c, 404, "not_found", "Card not found");
 
@@ -769,14 +859,15 @@ app.post("/v1/cards/:id/decision", async (c) => {
       `UPDATE cards
           SET status = ?, lease_agent = NULL, lease_expires_at = NULL, snoozed_until = NULL,
               revision_token = ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND version = ?
+        WHERE id = ? AND workspace_id = ? AND version = ?
         RETURNING *`,
-    ).bind(status, revision, now, cardId, card.version),
+    ).bind(status, revision, now, cardId, identity.workspace_id, card.version),
     c.env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'card.decision', ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)`,
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'card.decision', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?)`,
     ).bind(
+      identity.workspace_id,
       newId("aud"),
       identity.handle,
       cardId,
@@ -789,6 +880,7 @@ app.post("/v1/cards/:id/decision", async (c) => {
       }),
       now,
       cardId,
+      identity.workspace_id,
       revision,
       nextVersion,
     ),
@@ -798,9 +890,10 @@ app.post("/v1/cards/:id/decision", async (c) => {
     statements.push(
       c.env.DB.prepare(
         `INSERT INTO messages
-           (id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at)
-         SELECT ?, NULL, ?, ?, ?, 'decision:revise', ?, 'unread', ?, ?
-          WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)
+           (workspace_id, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at)
+         SELECT workspace_id, ?, NULL, ?, ?, ?, 'decision:revise', ?, 'unread', ?, ?
+          FROM cards
+          WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?
          RETURNING seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at`,
       ).bind(
         newId("msg"),
@@ -811,6 +904,7 @@ app.post("/v1/cards/:id/decision", async (c) => {
         now,
         now,
         cardId,
+        identity.workspace_id,
         revision,
         nextVersion,
       ),
@@ -820,9 +914,10 @@ app.post("/v1/cards/:id/decision", async (c) => {
   if (promote) {
     statements.push(
       c.env.DB.prepare(
-        `INSERT INTO standards (id, title, body, tags, status, created_by, created_at, updated_at)
-         SELECT ?, ?, ?, ?, 'active', ?, ?, ?
-          WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)
+        `INSERT INTO standards (workspace_id, id, title, body, tags, status, created_by, created_at, updated_at)
+         SELECT workspace_id, ?, ?, ?, ?, 'active', ?, ?, ?
+          FROM cards
+          WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?
          RETURNING *`,
       ).bind(
         newId("std"),
@@ -833,6 +928,7 @@ app.post("/v1/cards/:id/decision", async (c) => {
         now,
         now,
         cardId,
+        identity.workspace_id,
         revision,
         nextVersion,
       ),
@@ -850,12 +946,12 @@ app.post("/v1/cards/:id/decision", async (c) => {
     ? ((results[action === "revise" ? 3 : 2]?.results?.[0] ?? null) as StandardRow | null)
     : null;
 
-  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id);
+  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id, identity.workspace_id);
   const updatedWithDeps = { ...updated, blocked_by: blockedBy };
 
-  await broadcast(c.env, "card", updatedWithDeps);
+  await broadcast(c.env, "card", updatedWithDeps, identity.workspace_id);
   if (message) {
-    await broadcast(c.env, "message", messagePayload(message));
+    await broadcast(c.env, "message", messagePayload(message), identity.workspace_id);
   }
 
   return c.json({
@@ -876,8 +972,8 @@ app.post("/v1/cards/:id/snooze", async (c) => {
   if (!parsed.ok) return parsed.response;
   const body = parsed.value;
 
-  const card = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ?")
-    .bind(cardId)
+  const card = await c.env.DB.prepare("SELECT * FROM cards WHERE id = ? AND workspace_id = ?")
+    .bind(cardId, identity.workspace_id)
     .first<CardRow>();
   if (!card) return jsonError(c, 404, "not_found", "Card not found");
 
@@ -916,20 +1012,22 @@ app.post("/v1/cards/:id/snooze", async (c) => {
     c.env.DB.prepare(
       `UPDATE cards
           SET snoozed_until = ?, revision_token = ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND version = ?
+        WHERE id = ? AND workspace_id = ? AND version = ?
         RETURNING *`,
-    ).bind(snoozedUntil, revision, now, cardId, card.version),
+    ).bind(snoozedUntil, revision, now, cardId, identity.workspace_id, card.version),
     c.env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'card.snooze', ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND revision_token = ? AND version = ?)`,
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'card.snooze', ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM cards WHERE id = ? AND workspace_id = ? AND revision_token = ? AND version = ?)`,
     ).bind(
+      identity.workspace_id,
       newId("aud"),
       identity.handle,
       cardId,
       JSON.stringify({ snoozed_until: snoozedUntil }),
       now,
       cardId,
+      identity.workspace_id,
       revision,
       nextVersion,
     ),
@@ -940,9 +1038,9 @@ app.post("/v1/cards/:id/snooze", async (c) => {
     return jsonError(c, 409, "version_conflict", "Card changed while applying snooze");
   }
 
-  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id);
+  const blockedBy = await getOpenBlockersForCard(c.env.DB, updated.id, identity.workspace_id);
   const updatedWithDeps = { ...updated, blocked_by: blockedBy };
-  await broadcast(c.env, "card", updatedWithDeps);
+  await broadcast(c.env, "card", updatedWithDeps, identity.workspace_id);
 
   return c.json({ card: updatedWithDeps });
 });
@@ -963,17 +1061,19 @@ app.post("/v1/cards/:id/dependencies", async (c) => {
     return jsonError(c, 400, "self_dependency", "A card cannot block itself");
   }
 
-  const existing = await c.env.DB.prepare("SELECT id FROM cards WHERE id IN (?, ?)")
-    .bind(cardId, blockerId)
+  const existing = await c.env.DB.prepare("SELECT id FROM cards WHERE workspace_id = ? AND id IN (?, ?)")
+    .bind(identity.workspace_id, cardId, blockerId)
     .all<{ id: string }>();
   if ((existing.results ?? []).length < 2) {
     return jsonError(c, 404, "not_found", "Card or blocker card not found");
   }
 
   const reverse = await c.env.DB.prepare(
-    "SELECT 1 AS ok FROM card_dependencies WHERE blocker_id = ? AND blocked_id = ?",
+    `SELECT 1 AS ok FROM card_dependencies d
+      JOIN cards c ON c.id = d.blocked_id
+     WHERE d.blocker_id = ? AND d.blocked_id = ? AND c.workspace_id = ?`,
   )
-    .bind(cardId, blockerId)
+    .bind(cardId, blockerId, identity.workspace_id)
     .first<{ ok: number }>();
   if (reverse) {
     return jsonError(c, 409, "dependency_cycle", "Dependency would create a cycle");
@@ -990,6 +1090,7 @@ app.post("/v1/cards/:id/dependencies", async (c) => {
       action: "card.dependency_add",
       subject: cardId,
       detail: { blocker_id: blockerId },
+      workspace_id: identity.workspace_id,
     }),
   ]);
 
@@ -1004,15 +1105,17 @@ app.delete("/v1/cards/:id/dependencies/:blockerId", async (c) => {
   const cardId = c.req.param("id");
   const blockerId = c.req.param("blockerId");
   const results = await c.env.DB.batch([
-    c.env.DB.prepare("DELETE FROM card_dependencies WHERE blocker_id = ? AND blocked_id = ?").bind(
-      blockerId,
-      cardId,
-    ),
     c.env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'card.dependency_remove', ?, ?, ?
+      `DELETE FROM card_dependencies
+        WHERE blocker_id = ? AND blocked_id = ?
+          AND EXISTS (SELECT 1 FROM cards WHERE id = ? AND workspace_id = ?)`,
+    ).bind(blockerId, cardId, cardId, identity.workspace_id),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'card.dependency_remove', ?, ?, ?
         WHERE changes() > 0`,
     ).bind(
+      identity.workspace_id,
       newId("aud"),
       identity.handle,
       cardId,
@@ -1028,7 +1131,9 @@ app.delete("/v1/cards/:id/dependencies/:blockerId", async (c) => {
 app.get("/v1/standards", async (c) => {
   const query = c.req.query("q");
   const limit = parsePositiveInt(c.req.query("limit"), 100, 1, 200);
-  return c.json({ standards: await listActiveStandards(c.env.DB, query, limit) });
+  return c.json({
+    standards: await listActiveStandards(c.env.DB, query, limit, c.get("identity").workspace_id),
+  });
 });
 
 app.post("/v1/standards", async (c) => {
@@ -1060,15 +1165,16 @@ app.post("/v1/standards", async (c) => {
 
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
-      `INSERT INTO standards (id, title, body, tags, status, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO standards (workspace_id, id, title, body, tags, status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING *`,
-    ).bind(standardId, title, text, JSON.stringify(tags), status, identity.handle, now, now),
+    ).bind(identity.workspace_id, standardId, title, text, JSON.stringify(tags), status, identity.handle, now, now),
     auditStmt(c.env.DB, {
       actor: identity.handle,
       action: "standard.create",
       subject: standardId,
       detail: { title, tags },
+      workspace_id: identity.workspace_id,
     }),
   ]);
 
@@ -1078,8 +1184,10 @@ app.post("/v1/standards", async (c) => {
 
 app.get("/v1/schedules", async (c) => {
   const rows = await c.env.DB.prepare(
-    "SELECT * FROM schedules ORDER BY created_at DESC LIMIT 200",
-  ).all<ScheduleRow>();
+    "SELECT * FROM schedules WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 200",
+  )
+    .bind(c.get("identity").workspace_id)
+    .all<ScheduleRow>();
   return c.json({ schedules: rows.results ?? [] });
 });
 
@@ -1098,8 +1206,10 @@ app.post("/v1/schedules", async (c) => {
 
   const to = normalizeHandle(body.to_handle);
   if (!to) return jsonError(c, 400, "invalid_handle", "to_handle is invalid");
-  const target = await c.env.DB.prepare("SELECT 1 AS ok FROM identities WHERE handle = ?")
-    .bind(to)
+  const target = await c.env.DB.prepare(
+    "SELECT 1 AS ok FROM identities WHERE handle = ? AND workspace_id = ?",
+  )
+    .bind(to, identity.workspace_id)
     .first<{ ok: number }>();
   if (!target) return jsonError(c, 400, "unknown_handle", "to_handle is not a registered identity");
 
@@ -1113,8 +1223,10 @@ app.post("/v1/schedules", async (c) => {
   if (!textRes.ok) return textRes.response;
   const text = textRes.text;
 
-  const owned = await c.env.DB.prepare("SELECT COUNT(*) AS c FROM schedules WHERE created_by = ?")
-    .bind(identity.handle)
+  const owned = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM schedules WHERE workspace_id = ? AND created_by = ?",
+  )
+    .bind(identity.workspace_id, identity.handle)
     .first<{ c: number }>();
   if (Number(owned?.c ?? 0) >= 50) {
     return jsonError(c, 429, "schedule_limit", "At most 50 schedules may be created per identity");
@@ -1132,10 +1244,11 @@ app.post("/v1/schedules", async (c) => {
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
       `INSERT INTO schedules
-         (id, name, cron, from_handle, to_handle, command, body, enabled, next_run_at, last_run_at, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, ?, ?, ?)
+         (workspace_id, id, name, cron, from_handle, to_handle, command, body, enabled, next_run_at, last_run_at, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, ?, ?, ?)
        RETURNING *`,
     ).bind(
+      identity.workspace_id,
       scheduleId,
       optionalString(body.name, 200),
       cron,
@@ -1153,6 +1266,7 @@ app.post("/v1/schedules", async (c) => {
       action: "schedule.create",
       subject: scheduleId,
       detail: { cron, from_handle: from, to_handle: to },
+      workspace_id: identity.workspace_id,
     }),
   ]);
 
@@ -1165,8 +1279,10 @@ app.delete("/v1/schedules/:id", async (c) => {
   const denied = rejectObserver(c);
   if (denied) return denied;
   const identity = c.get("identity");
-  const schedule = await c.env.DB.prepare("SELECT created_by FROM schedules WHERE id = ?")
-    .bind(id)
+  const schedule = await c.env.DB.prepare(
+    "SELECT created_by FROM schedules WHERE id = ? AND workspace_id = ?",
+  )
+    .bind(id, identity.workspace_id)
     .first<{ created_by: string | null }>();
   if (!schedule) return jsonError(c, 404, "not_found", "Schedule not found");
   if (!isPrivileged(identity) && schedule.created_by !== identity.handle) {
@@ -1174,12 +1290,15 @@ app.delete("/v1/schedules/:id", async (c) => {
   }
 
   const results = await c.env.DB.batch([
-    c.env.DB.prepare("DELETE FROM schedules WHERE id = ?").bind(id),
+    c.env.DB.prepare("DELETE FROM schedules WHERE id = ? AND workspace_id = ?").bind(
+      id,
+      identity.workspace_id,
+    ),
     c.env.DB.prepare(
-      `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-       SELECT ?, ?, 'schedule.delete', ?, '{}', ?
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'schedule.delete', ?, '{}', ?
         WHERE changes() > 0`,
-    ).bind(newId("aud"), identity.handle, id, nowIso()),
+    ).bind(identity.workspace_id, newId("aud"), identity.handle, id, nowIso()),
   ]);
   if (Number(results[0]?.meta?.changes ?? 0) === 0) {
     return jsonError(c, 404, "not_found", "Schedule not found");
@@ -1215,23 +1334,32 @@ app.post("/v1/identities", async (c) => {
   }
   const tokenHash = token ? await sha256Hex(token) : null;
   const email = optionalString(body.email, 320);
+  const normalizedEmail = email ? email.toLowerCase() : null;
+  if (
+    normalizedEmail &&
+    identity.workspace_id !== "workspace" &&
+    getOwnerEmails(c.env).includes(normalizedEmail)
+  ) {
+    return jsonError(c, 403, "forbidden", "This email address is reserved");
+  }
   const now = nowIso();
   const id = newId("idn");
 
   try {
     const results = await c.env.DB.batch([
       c.env.DB.prepare(
-        `INSERT INTO identities (id, handle, email, display_name, role, token_hash, machine_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         RETURNING id, handle, email, display_name, role, machine_id, created_at, updated_at`,
+        `INSERT INTO identities (id, handle, email, display_name, role, token_hash, machine_id, workspace_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id, handle, email, display_name, role, machine_id, workspace_id, created_at, updated_at`,
       ).bind(
         id,
         handle,
-        email ? email.toLowerCase() : null,
+        normalizedEmail,
         optionalString(body.display_name, 200),
         role,
         tokenHash,
         optionalString(body.machine_id, 200),
+        identity.workspace_id,
         now,
         now,
       ),
@@ -1239,7 +1367,8 @@ app.post("/v1/identities", async (c) => {
         actor: identity.handle,
         action: "identity.create",
         subject: handle,
-        detail: { role, token_set: token !== null, email },
+        detail: { role, token_set: token !== null, email: normalizedEmail },
+        workspace_id: identity.workspace_id,
       }),
     ]);
     return c.json({ identity: results[0]?.results?.[0] ?? null });
@@ -1255,9 +1384,11 @@ app.patch("/v1/identities/:handle", async (c) => {
   const handle = normalizeHandle(c.req.param("handle"));
   if (!handle) return jsonError(c, 400, "invalid_handle", "handle is invalid");
 
-  const existing = await c.env.DB.prepare("SELECT id, role, email FROM identities WHERE handle = ?")
-    .bind(handle)
-    .first<{ id: string; role: Role; email: string | null }>();
+  const existing = await c.env.DB.prepare(
+    "SELECT id, role, email, board_view FROM identities WHERE handle = ? AND workspace_id = ?",
+  )
+    .bind(handle, identity.workspace_id)
+    .first<{ id: string; role: Role; email: string | null; board_view: string }>();
   if (!existing) return jsonError(c, 404, "not_found", "Identity not found");
 
   const parsed = await readJsonObject(c);
@@ -1293,10 +1424,32 @@ app.patch("/v1/identities/:handle", async (c) => {
   if (body.email !== undefined) {
     const email = optionalString(body.email, 320);
     const normalisedEmail = email ? email.toLowerCase() : null;
-    sets.push("email = ?");
+    if (
+      identity.workspace_id !== "workspace" &&
+      normalisedEmail &&
+      getOwnerEmails(c.env).includes(normalisedEmail)
+    ) {
+      return jsonError(c, 403, "forbidden", "This email address is reserved");
+    }
+    sets.push("email = ?", "email_verified_at = NULL");
     binds.push(normalisedEmail);
-    changed.push("email");
+    changed.push("email", "email_verified_at");
     auditDetail.email = { from: existing.email, to: normalisedEmail };
+  }
+  let nextBoardView = existing.board_view;
+  if (body.board_view !== undefined) {
+    if (body.board_view !== "full" && body.board_view !== "company" && body.board_view !== "mine") {
+      return jsonError(c, 400, "invalid_board_view", "board_view must be full, company, or mine");
+    }
+    nextBoardView = body.board_view;
+    sets.push("board_view = ?");
+    binds.push(nextBoardView);
+    changed.push("board_view");
+    auditDetail.board_view = { from: existing.board_view, to: nextBoardView };
+  }
+  let nextRole = existing.role;
+  if (body.role !== undefined) {
+    nextRole = typeof body.role === "string" ? body.role as Role : existing.role;
   }
   if (body.display_name !== undefined) {
     sets.push("display_name = ?");
@@ -1320,19 +1473,20 @@ app.patch("/v1/identities/:handle", async (c) => {
   if (sets.length === 0) return jsonError(c, 400, "no_changes", "No supported fields were provided");
   sets.push("updated_at = ?");
   binds.push(nowIso());
-  binds.push(handle);
+  binds.push(handle, identity.workspace_id);
 
   try {
     const results = await c.env.DB.batch([
       c.env.DB.prepare(
-        `UPDATE identities SET ${sets.join(", ")} WHERE handle = ?
-         RETURNING id, handle, email, display_name, role, machine_id, created_at, updated_at`,
+        `UPDATE identities SET ${sets.join(", ")} WHERE handle = ? AND workspace_id = ?
+         RETURNING id, handle, email, display_name, role, machine_id, workspace_id, created_at, updated_at`,
       ).bind(...binds),
       c.env.DB.prepare(
-        `INSERT INTO audit_events (id, actor, action, subject, detail, created_at)
-         SELECT ?, ?, 'identity.update', ?, ?, ?
+        `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+         SELECT ?, ?, ?, 'identity.update', ?, ?, ?
           WHERE changes() > 0`,
       ).bind(
+        identity.workspace_id,
         newId("aud"),
         identity.handle,
         handle,
@@ -1340,11 +1494,190 @@ app.patch("/v1/identities/:handle", async (c) => {
         nowIso(),
       ),
     ]);
+    if (results[0]?.results?.[0]) {
+      const demoted = nextRole === "observer" || nextBoardView !== "full";
+      if (demoted) {
+        const ownedDevices = await c.env.DB.prepare(
+          "SELECT id FROM devices WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+        )
+          .bind(existing.id, identity.workspace_id)
+          .all<{ id: string }>();
+        for (const device of ownedDevices.results ?? []) {
+          await closeDeviceStreams(c.env, identity.workspace_id, device.id);
+        }
+      }
+    }
     return c.json({ identity: results[0]?.results?.[0] ?? null });
   } catch {
     return jsonError(c, 409, "conflict", "email or token is already in use");
   }
 });
+
+const WS_TICKET_TTL_SECONDS = 30;
+
+function wsSecret(env: Env): string | null {
+  return env.SESSION_SECRET?.trim() || null;
+}
+
+function randomHexBytes(bytes: number): string {
+  const buf = crypto.getRandomValues(new Uint8Array(bytes));
+  return [...buf].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+app.post("/v1/inbox/ws-ticket", async (c) => {
+  const identity = c.get("identity");
+  const secret = wsSecret(c.env);
+  if (!secret) {
+    return jsonError(c, 503, "ws_not_configured", "WebSocket tickets are not configured");
+  }
+  const exp = Math.floor(Date.now() / 1000) + WS_TICKET_TTL_SECONDS;
+  const jti = randomHexBytes(16);
+  const payload = identity.device_id
+    ? {
+        typ: "ws-ticket",
+        jti,
+        kind: "device",
+        sub: identity.device_id,
+        did: identity.device_id,
+        wid: identity.workspace_id,
+        handle: identity.handle,
+        bv: identity.board_view,
+        exp,
+      }
+    : {
+        typ: "ws-ticket",
+        jti,
+        kind: "identity",
+        sub: identity.id,
+        did: null,
+        wid: identity.workspace_id,
+        handle: identity.handle,
+        bv: identity.board_view,
+        exp,
+      };
+  const ticket = await signCookieValue(JSON.stringify(payload), secret, "ws-ticket");
+  return c.json({ ticket, expires_in: WS_TICKET_TTL_SECONDS });
+});
+
+function originAllowedForWs(c: Context<AppEnv>): boolean {
+  const origin = c.req.header("origin")?.trim();
+  if (!origin) return false;
+  if (origin === webAppOrigin(c.env)) return true;
+  return parseAllowedOrigins(c.env.CORS_ALLOWED_ORIGINS).has(origin);
+}
+
+interface VerifiedWsTicket {
+  identity: Identity;
+  jti: string;
+  exp: number;
+}
+
+async function wsTicketIdentity(c: Context<AppEnv>, ticket: string): Promise<VerifiedWsTicket | null> {
+  const secret = wsSecret(c.env);
+  if (!secret) return null;
+  const text = await verifyCookieValue(ticket, secret, "ws-ticket");
+  if (!text) return null;
+  let payload: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!isRecordForWs(parsed)) return null;
+    payload = parsed;
+  } catch {
+    return null;
+  }
+  if (payload.typ !== "ws-ticket") return null;
+  if (typeof payload.jti !== "string" || payload.jti.length < 16) return null;
+  if (typeof payload.exp !== "number" || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+  if (typeof payload.wid !== "string" || typeof payload.handle !== "string") return null;
+  const did = typeof payload.did === "string" && payload.did ? payload.did : null;
+  if (payload.kind === "device" || did) {
+    if (payload.kind !== "device" || !did || payload.sub !== did) return null;
+    const identity = await identityForDeviceId(c.env.DB, did);
+    if (!identity) return null;
+    if (identity.workspace_id !== payload.wid || identity.handle !== payload.handle) return null;
+    return { identity, jti: payload.jti, exp: payload.exp };
+  }
+  if (payload.kind !== "identity" || typeof payload.sub !== "string") return null;
+  const identity = await identityForId(c.env.DB, payload.sub);
+  if (!identity) return null;
+  if (identity.workspace_id !== payload.wid || identity.handle !== payload.handle) return null;
+  return {
+    identity: {
+      ...identity,
+      board_view: payload.bv === "mine" || payload.bv === "company" ? payload.bv : identity.board_view,
+    },
+    jti: payload.jti,
+    exp: payload.exp,
+  };
+}
+
+function isRecordForWs(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+app.get("/v1/inbox/ws", async (c) => {
+  if ((c.req.header("upgrade") ?? "").trim().toLowerCase() !== "websocket") {
+    return jsonError(c, 400, "upgrade_required", "WebSocket upgrade required");
+  }
+  const ticket = c.req.query("ticket");
+  const ticketMeta: { jti?: string; exp?: number } = {};
+  let identity: Identity | null;
+  if (ticket) {
+    if (!wsSecret(c.env)) {
+      return jsonError(c, 503, "ws_not_configured", "WebSocket tickets are not configured");
+    }
+    const verified = await wsTicketIdentity(c, ticket);
+    if (!verified) return jsonError(c, 401, "unauthorized", "WebSocket ticket is invalid or expired");
+    identity = verified.identity;
+    ticketMeta.jti = verified.jti;
+    ticketMeta.exp = verified.exp;
+  } else {
+    identity = await authenticateRequest(c.req.raw, c.env);
+    if (!identity) return jsonError(c, 401, "unauthorized", "Authentication is required");
+    if ((identity.auth_method === "cookie" || identity.auth_method === "access") && !originAllowedForWs(c)) {
+      return jsonError(c, 403, "csrf_origin_mismatch", "WebSocket origin is not allowed");
+    }
+  }
+
+  const rawHandle = c.req.query("handle");
+  const handle =
+    rawHandle === undefined || rawHandle.trim() === "" ? identity.handle : normalizeHandle(rawHandle);
+  if (!handle) return jsonError(c, 400, "invalid_handle", "handle is invalid");
+  if (!canActFor(identity, handle)) {
+    return jsonError(c, 403, "forbidden", "Caller may not read another handle's inbox");
+  }
+
+  const url = new URL("https://workspace-hub/ws");
+  url.searchParams.set("handle", handle);
+  url.searchParams.set("workspace_id", identity.workspace_id);
+  url.searchParams.set("client_ip", clientIp(c.req.raw));
+  if (identity.device_id) url.searchParams.set("device_id", identity.device_id);
+  if (identity.board_view !== "full") url.searchParams.set("tasks_only", "1");
+  if (ticketMeta.jti && ticketMeta.exp) {
+    url.searchParams.set("jti", ticketMeta.jti);
+    url.searchParams.set("exp", String(ticketMeta.exp));
+  }
+  const queryCursor = c.req.query("lastEventId");
+  if (queryCursor) url.searchParams.set("lastEventId", queryCursor);
+  const headerCursor = c.req.header("last-event-id");
+  const headers: Record<string, string> = { upgrade: "websocket" };
+  if (headerCursor) headers["last-event-id"] = headerCursor;
+  const upstream = await hubStub(c.env, identity.workspace_id).fetch(url.toString(), {
+    method: "GET",
+    headers,
+  });
+  return upstream as unknown as Response;
+});
+
+app.get("/v1/devices", handleListDevices);
+app.post("/v1/devices/self/revoke", handleSelfRevokeDevice);
+app.delete("/v1/devices/:id", handleRevokeDevice);
+app.post("/v1/devices/:id/revoke", handleRevokeDevice);
+app.post("/v1/auth/device/start", handleDeviceStart);
+app.post("/v1/auth/device/poll", handleDevicePoll);
+app.get("/v1/auth/device/info", handleDeviceInfo);
+app.post("/v1/auth/device/approve", handleDeviceApprove);
+app.post("/v1/auth/device/deny", handleDeviceDeny);
 
 app.get("/v1/inbox/stream", async (c) => {
   const identity = c.get("identity");
@@ -1360,13 +1693,18 @@ app.get("/v1/inbox/stream", async (c) => {
 
   const url = new URL("https://workspace-hub/stream");
   url.searchParams.set("handle", handle);
+  url.searchParams.set("workspace_id", identity.workspace_id);
+  if (identity.device_id) url.searchParams.set("device_id", identity.device_id);
   if (identity.board_view !== "full") url.searchParams.set("tasks_only", "1");
   const queryCursor = c.req.query("lastEventId");
   if (queryCursor) url.searchParams.set("lastEventId", queryCursor);
 
   const lastEventId = c.req.header("last-event-id");
   const requestHeaders: Record<string, string> = lastEventId ? { "last-event-id": lastEventId } : {};
-  const upstream = await hubStub(c.env).fetch(url.toString(), { method: "GET", headers: requestHeaders });
+  const upstream = await hubStub(c.env, identity.workspace_id).fetch(url.toString(), {
+    method: "GET",
+    headers: requestHeaders,
+  });
   return copyResponse(upstream as unknown as Response);
 });
 
@@ -1386,6 +1724,25 @@ async function scheduled(event: ScheduledController, env: Env, _ctx: ExecutionCo
       ? new Date(event.scheduledTime)
       : new Date();
   await runDueSchedules(env, now);
+  if (now.getUTCMinutes() < 5) {
+    await env.DB.prepare("DELETE FROM device_auth_requests WHERE expires_at <= ?")
+      .bind(now.toISOString())
+      .run();
+    const retentionCutoff = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+    for (let batch = 0; batch < 25; batch += 1) {
+      const result = await env.DB.prepare(
+        `DELETE FROM ops_events
+          WHERE seq IN (SELECT seq FROM ops_events WHERE received_at < ? LIMIT 1000)`,
+      )
+        .bind(retentionCutoff)
+        .run();
+      if (Number(result.meta?.changes ?? 0) < 1000) break;
+    }
+    const quotaCutoff = new Date(now.getTime() - 7 * 86_400_000).toISOString().slice(0, 10);
+    await env.DB.prepare("DELETE FROM workspace_daily_quotas WHERE day < ?")
+      .bind(quotaCutoff)
+      .run();
+  }
 }
 
 export default {

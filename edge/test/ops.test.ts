@@ -44,7 +44,14 @@ async function gzip(body: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuff
 async function postOps(
   env: Env,
   body: Uint8Array<ArrayBuffer>,
-  options: { timestamp?: string; signature?: string; encoding?: string; mode?: "prefixed" | "raw" } = {},
+  options: {
+    timestamp?: string;
+    signature?: string;
+    encoding?: string;
+    mode?: "prefixed" | "raw";
+    ip?: string;
+    authorization?: string;
+  } = {},
 ): Promise<Response> {
   const timestamp = options.timestamp ?? String(Math.floor(Date.now() / 1000));
   const signature =
@@ -56,6 +63,8 @@ async function postOps(
     "x-ops-signature": `sha256=${signature}`,
   };
   if (options.encoding) headers["content-encoding"] = options.encoding;
+  if (options.ip) headers["cf-connecting-ip"] = options.ip;
+  if (options.authorization) headers.authorization = options.authorization;
   return app.request(
     "/v1/ops/events",
     { method: "POST", headers, body },
@@ -83,12 +92,11 @@ describe("ops ingest", () => {
     expect(JSON.parse(row!.payload)).toEqual({ ok: true });
   });
 
-  it("accepts the contract's raw-body signature as well as the timestamp-prefixed form", async () => {
+  it("rejects a raw-body signature and requires the timestamp-prefixed HMAC", async () => {
     const { env } = createTestContext();
     const body = encoder.encode(JSON.stringify({ id: "evt_raw", type: "raw-signed" }));
     const response = await postOps(env, body, { mode: "raw" });
-    expect(response.status).toBe(200);
-    expect(((await response.json()) as { accepted: number }).accepted).toBe(1);
+    expect(response.status).toBe(401);
   });
 
   it("is idempotent without an explicit id when the same body is re-sent", async () => {
@@ -222,6 +230,66 @@ describe("ops ingest", () => {
       env,
     );
     expect(response.status).toBe(413);
+  });
+
+  it("enforces durable daily per-workspace event and byte quotas", async () => {
+    const { env: baseEnv, db } = createTestContext();
+    const env = { ...baseEnv, OPS_DAILY_EVENTS_CAP: "2", OPS_DAILY_BYTES_CAP: "1000000" } as Env;
+    const twoEvents = bytesOf(
+      JSON.stringify({ events: [{ id: "quota_1", type: "deploy" }, { id: "quota_2", type: "deploy" }] }),
+    );
+    expect((await postOps(env, twoEvents, { ip: "198.51.100.51" })).status).toBe(200);
+    const oneEvent = bytesOf(JSON.stringify({ events: [{ id: "quota_3", type: "deploy" }] }));
+    const limited = await postOps(env, oneEvent, { ip: "198.51.100.52" });
+    expect(limited.status).toBe(429);
+    expect(((await limited.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+    expect(db.one<{ ops_events: number }>("SELECT ops_events FROM workspace_daily_quotas WHERE workspace_id = 'workspace'")?.ops_events).toBe(2);
+
+    const { env: byteBase, db: byteDb } = createTestContext();
+    const byteEnv = { ...byteBase, OPS_DAILY_EVENTS_CAP: "0", OPS_DAILY_BYTES_CAP: "12" } as Env;
+    const oversized = bytesOf(JSON.stringify({ events: [{ id: "quota_b1", type: "deploy" }] }));
+    const byteLimited = await postOps(byteEnv, oversized, { ip: "198.51.100.53" });
+    expect(byteLimited.status).toBe(429);
+    expect(((await byteLimited.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+    expect(byteDb.query("SELECT * FROM workspace_daily_quotas")).toHaveLength(0);
+  });
+
+  it("does not count cached quota rejections against events when quota is disabled", async () => {
+    const { env: baseEnv } = createTestContext();
+    const env = {
+      ...baseEnv,
+      OPS_DAILY_EVENTS_CAP: "0",
+      OPS_DAILY_BYTES_CAP: "0",
+    } as Env;
+    const body = bytesOf(JSON.stringify({ events: [{ id: "quota_disabled_1", type: "deploy" }] }));
+    const res = await postOps(env, body, { ip: "198.51.100.54" });
+    expect(res.status).toBe(200);
+  });
+
+  it("falls back to global ops secret for a non-device bearer header", async () => {
+    const { env, db } = createTestContext();
+    const body = bytesOf(JSON.stringify({ events: [{ id: "evt_legacy_bearer", type: "deploy" }] }));
+    const response = await postOps(env, body, {
+      authorization: "Bearer legacy-agent-token-not-a-device",
+    });
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { accepted: number }).accepted).toBe(1);
+    expect(db.one<{ workspace_id: string }>("SELECT workspace_id FROM ops_events WHERE id = 'evt_legacy_bearer'")?.workspace_id).toBe("workspace");
+  });
+
+  it("rate limits global-secret ops ingest per IP", async () => {
+    const { env } = createTestContext();
+    const body = bytesOf(JSON.stringify({ events: [] }));
+    const ip = "198.51.100.23";
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = await sign(timestamp, body);
+    for (let i = 0; i < 60; i += 1) {
+      const res = await postOps(env, body, { timestamp, signature, ip });
+      expect(res.status, `request ${i + 1}`).toBe(200);
+    }
+    const limited = await postOps(env, body, { timestamp, signature, ip });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeTruthy();
   });
 
   it("lists ops events with unresolved filtering and computes factory summary and digests", async () => {

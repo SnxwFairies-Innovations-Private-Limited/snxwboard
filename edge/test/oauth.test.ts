@@ -124,7 +124,14 @@ describe("OAuth cookie sessions", () => {
     const ownerSse = await readSse(ownerStream, (text) => text.includes(":ok"));
     await closeSse(ownerSse.reader);
 
-    const logout = await call(app, configured, "/v1/auth/logout", { method: "POST", headers: { cookie: sessionCookie! } });
+    const logout = await call(app, configured, "/v1/auth/logout", {
+      method: "POST",
+      headers: {
+        cookie: sessionCookie!,
+        origin: "https://board.example.com",
+        "x-snxw-csrf": "1",
+      },
+    });
     expect(logout.status).toBe(200);
     expect(logout.headers.get("set-cookie")).toContain("Max-Age=0");
     expect(db.query("SELECT action FROM audit_events WHERE action = 'auth.oauth_login'")).toHaveLength(1);

@@ -267,6 +267,7 @@ export async function handleGithubWebhook(c: Context<AppEnv>): Promise<Response>
   const defaultBranch = safeStr(repoObj.default_branch, 120) ?? "main";
   const mapped = mapGithubPayload(eventType, parsed, repo);
   const now = nowIso();
+  const workspaceId = "workspace";
 
   const payloadOut = {
     kind: mapped.kind,
@@ -281,10 +282,10 @@ export async function handleGithubWebhook(c: Context<AppEnv>): Promise<Response>
   };
 
   const insertRes = await c.env.DB.prepare(
-    `INSERT OR IGNORE INTO ops_events (id, type, source, payload, received_at)
-     VALUES (?, ?, 'github', ?, ?)`,
+    `INSERT OR IGNORE INTO ops_events (workspace_id, id, type, source, payload, received_at)
+     VALUES (?, ?, ?, 'github', ?, ?)`,
   )
-    .bind(eventId, mapped.kind, JSON.stringify(payloadOut), now)
+    .bind(workspaceId, eventId, mapped.kind, JSON.stringify(payloadOut), now)
     .run();
 
   const inserted = Number(insertRes.meta?.changes ?? 0) > 0;
@@ -294,9 +295,9 @@ export async function handleGithubWebhook(c: Context<AppEnv>): Promise<Response>
 
   const shipRow = await c.env.DB.prepare(
     `INSERT INTO repo_ship_status
-       (repo, default_branch, last_event_at, last_event_type, last_error, open_prs, failing_checks, updated_at)
-     VALUES (?, ?, ?, ?, ?, MAX(0, ?), MAX(0, ?), ?)
-     ON CONFLICT(repo) DO UPDATE SET
+       (workspace_id, repo, default_branch, last_event_at, last_event_type, last_error, open_prs, failing_checks, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, MAX(0, ?), MAX(0, ?), ?)
+     ON CONFLICT(workspace_id, repo) DO UPDATE SET
        default_branch = excluded.default_branch,
        last_event_at = excluded.last_event_at,
        last_event_type = excluded.last_event_type,
@@ -311,6 +312,7 @@ export async function handleGithubWebhook(c: Context<AppEnv>): Promise<Response>
      RETURNING *`,
   )
     .bind(
+      workspaceId,
       repo,
       defaultBranch,
       now,
@@ -326,11 +328,14 @@ export async function handleGithubWebhook(c: Context<AppEnv>): Promise<Response>
     )
     .first();
 
-  await broadcast(c.env, "ops", {
-    events: [{ id: eventId, type: mapped.kind, source: "github", payload: payloadOut, received_at: now }],
-  });
+  await broadcast(
+    c.env,
+    "ops",
+    { events: [{ id: eventId, type: mapped.kind, source: "github", payload: payloadOut, received_at: now }] },
+    workspaceId,
+  );
   if (shipRow) {
-    await broadcast(c.env, "ship_update", { repo: shipRow });
+    await broadcast(c.env, "ship_update", { repo: shipRow }, workspaceId);
   }
 
   let transitionedCards = 0;
@@ -338,11 +343,11 @@ export async function handleGithubWebhook(c: Context<AppEnv>): Promise<Response>
     const branchNeedle = mapped.branch;
     const candidateRows = await c.env.DB.prepare(
       `SELECT * FROM cards
-        WHERE status IN ('running', 'review')
+        WHERE workspace_id = ? AND status IN ('running', 'review')
           AND (revision_token = ? OR description LIKE ? ESCAPE '\\')
         LIMIT 20`,
     )
-      .bind(branchNeedle, `%${branchNeedle.replace(/[\\%_]/g, "\\$&")}%`)
+      .bind(workspaceId, branchNeedle, `%${branchNeedle.replace(/[\\%_]/g, "\\$&")}%`)
       .all<CardRow>();
 
     for (const card of candidateRows.results ?? []) {
@@ -360,20 +365,21 @@ export async function handleGithubWebhook(c: Context<AppEnv>): Promise<Response>
                   lease_agent = CASE WHEN ? = 'done' THEN NULL ELSE lease_agent END,
                   lease_expires_at = CASE WHEN ? = 'done' THEN NULL ELSE lease_expires_at END,
                   updated_at = ?
-            WHERE id = ? AND version = ?
+            WHERE id = ? AND workspace_id = ? AND version = ?
             RETURNING *`,
-        ).bind(nextStatus, rev, nextStatus, nextStatus, now, card.id, card.version),
+        ).bind(nextStatus, rev, nextStatus, nextStatus, now, card.id, workspaceId, card.version),
         auditStmt(c.env.DB, {
           actor: "github-webhook",
           action: "card.github_transition",
           subject: card.id,
           detail: { repo, branch: branchNeedle, from: card.status, to: nextStatus, delivery_id: deliveryId || null },
+          workspace_id: workspaceId,
         }),
       ]);
       const updated = (batchRes[0]?.results?.[0] ?? null) as CardRow | null;
       if (updated) {
         transitionedCards += 1;
-        await broadcast(c.env, "card", updated);
+        await broadcast(c.env, "card", updated, workspaceId);
       }
     }
   }

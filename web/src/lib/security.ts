@@ -4,7 +4,7 @@ export const PRODUCTION_CSP_META = [
   "style-src 'self'",
   "img-src 'self' data:",
   "font-src 'self'",
-  "connect-src 'self' https: http://localhost:* http://127.0.0.1:*",
+  "connect-src 'self' https: wss: http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:*",
   "base-uri 'none'",
   "form-action 'self'",
   "object-src 'none'",

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/snxwfairies/snxwboard/internal/config"
 	"github.com/snxwfairies/snxwboard/internal/fold"
 	"github.com/snxwfairies/snxwboard/internal/redact"
 	"github.com/snxwfairies/snxwboard/internal/store"
@@ -32,7 +34,7 @@ const (
 	maxOpsBatchEvents = 500
 	maxOpsBodyBytes   = 1024 * 1024
 
-	defaultHeartbeatInterval = 15 * time.Second
+	defaultHeartbeatInterval = 45 * time.Second
 	defaultFlushInterval     = 2 * time.Second
 	defaultMaxBatchSize      = 50
 	defaultQueueSize         = 512
@@ -70,6 +72,55 @@ func ConfigFromEnv() Config {
 	}
 }
 
+func validateCloudURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("cloud URL is empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return errors.New("cloud URL is invalid")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(strings.Trim(parsed.Hostname(), "[]"))
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return nil
+		}
+	}
+	return errors.New("cloud URL must use https:// (or loopback http://)")
+}
+
+func LoadConfig(dir string) Config {
+	var cfg Config
+	fromEnv := ConfigFromEnv()
+	if fromEnv.CloudURL != "" || fromEnv.Token != "" || fromEnv.OpsSecret != "" ||
+		fromEnv.Handle != "" || fromEnv.MachineID != "" {
+		cfg = fromEnv
+	} else {
+		if dir == "" {
+			return Config{}
+		}
+		env, err := config.LoadCloudEnv(dir)
+		if err != nil {
+			return Config{}
+		}
+		cfg = Config{
+			CloudURL:  strings.TrimSpace(env.CloudURL),
+			Token:     strings.TrimSpace(env.CloudToken),
+			OpsSecret: strings.TrimSpace(env.OpsSecret),
+			Handle:    strings.TrimSpace(env.Handle),
+			MachineID: strings.TrimSpace(env.MachineID),
+		}
+	}
+	if cfg.CloudURL != "" && validateCloudURL(cfg.CloudURL) != nil {
+		return Config{}
+	}
+	return cfg
+}
+
 func (c Config) Enabled() bool {
 	return strings.TrimSpace(c.CloudURL) != "" &&
 		strings.TrimSpace(c.Token) != "" &&
@@ -79,12 +130,13 @@ func (c Config) Enabled() bool {
 }
 
 type Options struct {
-	Sessions     func(ctx context.Context) ([]fold.Session, error)
-	Ingest       func(ctx context.Context, ev store.Event) error
-	HTTPClient   *http.Client
-	StreamClient *http.Client
-	Logger       *slog.Logger
-	Now          func() time.Time
+	Sessions        func(ctx context.Context) ([]fold.Session, error)
+	Ingest          func(ctx context.Context, ev store.Event) error
+	ConnectedAgents func() []string
+	HTTPClient      *http.Client
+	StreamClient    *http.Client
+	Logger          *slog.Logger
+	Now             func() time.Time
 }
 
 type OutboundItem struct {
@@ -104,12 +156,13 @@ type OpsEvent struct {
 }
 
 type PresencePayload struct {
-	Handle       string `json:"handle"`
-	MachineID    string `json:"machine_id"`
-	Status       string `json:"status"`
-	Repo         string `json:"repo,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	ActiveCardID string `json:"active_card_id,omitempty"`
+	Handle          string   `json:"handle"`
+	MachineID       string   `json:"machine_id"`
+	Status          string   `json:"status"`
+	Repo            string   `json:"repo,omitempty"`
+	Branch          string   `json:"branch,omitempty"`
+	ActiveCardID    string   `json:"active_card_id,omitempty"`
+	ConnectedAgents []string `json:"connected_agents,omitempty"`
 }
 
 type InboxMessage struct {
@@ -133,16 +186,17 @@ type InboxMessage struct {
 }
 
 type Bridge struct {
-	cfg          Config
-	baseURL      string
-	handle       string
-	machineID    string
-	sessionsFn   func(ctx context.Context) ([]fold.Session, error)
-	ingestFn     func(ctx context.Context, ev store.Event) error
-	httpClient   *http.Client
-	streamClient *http.Client
-	log          *slog.Logger
-	now          func() time.Time
+	cfg               Config
+	baseURL           string
+	handle            string
+	machineID         string
+	sessionsFn        func(ctx context.Context) ([]fold.Session, error)
+	ingestFn          func(ctx context.Context, ev store.Event) error
+	connectedAgentsFn func() []string
+	httpClient        *http.Client
+	streamClient      *http.Client
+	log               *slog.Logger
+	now               func() time.Time
 
 	outbox    chan OutboundItem
 	startOnce sync.Once
@@ -202,6 +256,9 @@ func New(cfg Config, opts Options) *Bridge {
 	if !cfg.Enabled() {
 		return nil
 	}
+	if err := validateCloudURL(cfg.CloudURL); err != nil {
+		return nil
+	}
 	applyConfigDefaults(&cfg)
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
@@ -217,17 +274,18 @@ func New(cfg Config, opts Options) *Bridge {
 	}
 
 	return &Bridge{
-		cfg:          cfg,
-		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.CloudURL), "/"),
-		handle:       normalizeHandle(cfg.Handle),
-		machineID:    clipLen(strings.TrimSpace(cfg.MachineID), 200),
-		sessionsFn:   opts.Sessions,
-		ingestFn:     opts.Ingest,
-		httpClient:   opts.HTTPClient,
-		streamClient: opts.StreamClient,
-		log:          opts.Logger,
-		now:          opts.Now,
-		outbox:       make(chan OutboundItem, cfg.QueueSize),
+		cfg:               cfg,
+		baseURL:           strings.TrimRight(strings.TrimSpace(cfg.CloudURL), "/"),
+		handle:            normalizeHandle(cfg.Handle),
+		machineID:         clipLen(strings.TrimSpace(cfg.MachineID), 200),
+		sessionsFn:        opts.Sessions,
+		ingestFn:          opts.Ingest,
+		connectedAgentsFn: opts.ConnectedAgents,
+		httpClient:        opts.HTTPClient,
+		streamClient:      opts.StreamClient,
+		log:               opts.Logger,
+		now:               opts.Now,
+		outbox:            make(chan OutboundItem, cfg.QueueSize),
 	}
 }
 
@@ -386,11 +444,15 @@ func (b *Bridge) sendPresence(ctx context.Context) error {
 			sessions = s
 		}
 	}
-	payload := derivePresence(b.handle, b.machineID, sessions)
+	var agents []string
+	if b.connectedAgentsFn != nil {
+		agents = b.connectedAgentsFn()
+	}
+	payload := derivePresence(b.handle, b.machineID, sessions, agents)
 	return b.postBearerJSON(ctx, "/v1/presence", payload)
 }
 
-func derivePresence(handle, machineID string, sessions []fold.Session) PresencePayload {
+func derivePresence(handle, machineID string, sessions []fold.Session, connectedAgents []string) PresencePayload {
 	status := "online"
 	var primary *fold.Session
 	for i := range sessions {
@@ -408,9 +470,10 @@ func derivePresence(handle, machineID string, sessions []fold.Session) PresenceP
 		}
 	}
 	p := PresencePayload{
-		Handle:    handle,
-		MachineID: machineID,
-		Status:    status,
+		Handle:          handle,
+		MachineID:       machineID,
+		Status:          status,
+		ConnectedAgents: connectedAgents,
 	}
 	if primary != nil {
 		p.Repo = clipLen(strings.TrimSpace(primary.Repo), 500)
@@ -485,6 +548,35 @@ type pendingOpsEvent struct {
 	attempts int
 }
 
+type rateLimitError struct {
+	retryAfter time.Duration
+	message    string
+}
+
+func (e *rateLimitError) Error() string { return e.message }
+
+type unauthorizedError struct {
+	message string
+}
+
+func (e *unauthorizedError) Error() string { return e.message }
+
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(trimmed); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(trimmed); err == nil {
+		if wait := at.Sub(now); wait > 0 {
+			return wait
+		}
+	}
+	return 0
+}
+
 func (b *Bridge) outboundLoop(ctx context.Context) {
 	ticker := time.NewTicker(b.cfg.FlushInterval)
 	defer ticker.Stop()
@@ -518,8 +610,32 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 
 			unsent, err := b.sendPendingOpsEvents(ctx, chunk)
 			if err != nil {
+				var limited *rateLimitError
+				if errors.As(err, &limited) {
+					if ctx.Err() == nil {
+						b.log.Warn("cloud ops events rate limited", "count", len(unsent), "retry_after", limited.retryAfter)
+					}
+					rebuilt := make([]pendingOpsEvent, 0, len(unsent)+len(rest))
+					rebuilt = append(rebuilt, unsent...)
+					rebuilt = append(rebuilt, rest...)
+					pending = rebuilt
+					trimPending()
+					backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
+					wait := limited.retryAfter
+					if wait <= 0 {
+						wait = backoff
+					}
+					nextAllowed = b.now().Add(wait)
+					return
+				}
+				var unauthorized *unauthorizedError
+				isUnauthorized := errors.As(err, &unauthorized)
 				if ctx.Err() == nil {
-					b.log.Warn("cloud ops events post failed", "count", len(unsent), "err", err)
+					if isUnauthorized {
+						b.log.Error("cloud token rejected; run snxw login to re-authenticate", "count", len(unsent))
+					} else {
+						b.log.Warn("cloud ops events post failed", "count", len(unsent), "err", err)
+					}
 				}
 				kept := make([]pendingOpsEvent, 0, len(unsent))
 				exhausted := 0
@@ -540,6 +656,9 @@ func (b *Bridge) outboundLoop(ctx context.Context) {
 				trimPending()
 
 				backoff = nextBackoff(backoff, b.cfg.ReconnectInitial, b.cfg.ReconnectMax)
+				if isUnauthorized && len(chunk) > 0 && chunk[len(chunk)-1].attempts >= 2 {
+					backoff = b.cfg.ReconnectMax
+				}
 				nextAllowed = b.now().Add(backoff)
 				return
 			}
@@ -631,6 +750,9 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
+	if token := strings.TrimSpace(b.cfg.Token); strings.HasPrefix(token, "snxd_") {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set(HeaderOpsTimestamp, ts)
 	req.Header.Set(HeaderOpsSignature, "sha256="+sig)
 
@@ -647,10 +769,19 @@ func (b *Bridge) sendPendingOpsEvents(ctx context.Context, items []pendingOpsEve
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		return b.dropOrSplit(ctx, items, "http_413")
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return items, &rateLimitError{
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), b.now()),
+			message:    "POST /v1/ops/events: rate limited (429)",
+		}
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return bumpAttempts(items), &unauthorizedError{
+			message: "POST /v1/ops/events: unauthorized (401) — run snxw login to re-authenticate",
+		}
+	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
-		resp.StatusCode != http.StatusRequestTimeout &&
-		resp.StatusCode != http.StatusTooManyRequests &&
-		resp.StatusCode != http.StatusUnauthorized {
+		resp.StatusCode != http.StatusRequestTimeout {
 		b.recordDropped(len(items), fmt.Sprintf("http_%d", resp.StatusCode))
 		return nil, nil
 	}
@@ -723,13 +854,31 @@ func (b *Bridge) postBearerJSONStatus(ctx context.Context, path string, v any, a
 
 func (b *Bridge) inboundLoop(ctx context.Context) {
 	backoff := b.cfg.ReconnectInitial
+	wsUnsupported := false
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		resetBackoff, err := b.drainInboxOnce(ctx)
-		if ctx.Err() != nil {
-			return
+		var (
+			resetBackoff bool
+			err          error
+		)
+		if !wsUnsupported {
+			var fallback bool
+			resetBackoff, fallback, err = b.drainInboxWSOnce(ctx)
+			if fallback {
+				wsUnsupported = true
+				resetBackoff = false
+				err = nil
+			} else if ctx.Err() != nil {
+				return
+			}
+		}
+		if wsUnsupported {
+			resetBackoff, err = b.drainInboxOnce(ctx)
+			if ctx.Err() != nil {
+				return
+			}
 		}
 		if resetBackoff {
 			backoff = b.cfg.ReconnectInitial

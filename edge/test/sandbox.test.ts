@@ -13,6 +13,7 @@ afterEach(() => {
 describe("sandbox dispatch and callbacks", () => {
   it("enforces RBAC, configuration, dependency blockers, and WIP cap", async () => {
     const { env, db } = createTestContext();
+    env.SANDBOX_ENABLED = "true";
     const owner = await seedIdentity(db, "@owner", "owner");
     const builder = await seedIdentity(db, "@builder", "builder");
 
@@ -81,6 +82,7 @@ describe("sandbox dispatch and callbacks", () => {
 
   it("dispatches heavy 8 vCPU / 24 GiB / 40 GB sandbox, verifies callback HMAC, and handles stop", async () => {
     const { env, db } = createTestContext();
+    env.SANDBOX_ENABLED = "true";
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
     env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
@@ -207,6 +209,7 @@ describe("sandbox dispatch and callbacks", () => {
 
   it("exposes dispatch_card, list_runs, and stop_run over MCP", async () => {
     const { env, db } = createTestContext();
+    env.SANDBOX_ENABLED = "true";
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
     env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
@@ -258,6 +261,7 @@ describe("sandbox dispatch and callbacks", () => {
 
   it("rejects unsafe repos and branches and never takes a callback address from the caller", async () => {
     const { env, db } = createTestContext();
+    env.SANDBOX_ENABLED = "true";
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
     env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
@@ -306,6 +310,7 @@ describe("sandbox dispatch and callbacks", () => {
 
   it("keeps the first terminal status when a callback lands during a stop", async () => {
     const { env, db } = createTestContext();
+    env.SANDBOX_ENABLED = "true";
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
     env.SANDBOX_CALLBACK_URL = CALLBACK_URL;
@@ -349,6 +354,7 @@ describe("sandbox dispatch and callbacks", () => {
 
   it("stops the container when the card changed while it was being dispatched", async () => {
     const { env, db } = createTestContext();
+    env.SANDBOX_ENABLED = "true";
     env.SANDBOX_DISPATCH_URL = "https://sandbox.example.com";
     env.SANDBOX_DISPATCH_SECRET = SANDBOX_SECRET;
     env.SANDBOX_CALLBACK_URL = CALLBACK_URL;

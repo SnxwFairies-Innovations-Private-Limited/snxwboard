@@ -13,6 +13,10 @@ export const SNXWBOX_HEADERS: Readonly<Record<string, string>> = {
 };
 
 export const SNXWBOX_TABLES = [
+  "workspace_daily_quotas",
+  "device_auth_requests",
+  "devices",
+  "workspaces",
   "identity_sessions",
   "identity_invites",
   "company_task_updates",

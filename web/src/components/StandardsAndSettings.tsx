@@ -14,6 +14,7 @@ import { isStreamDisconnected, SnxwBoardClient } from '../lib/api';
 import { sanitizeApiBaseUrl } from '../lib/security';
 import { defaultApiUrl, resolveApiTransportUrl } from '../lib/snxwbox';
 import { SafeText } from './SafeText';
+import { DevicesPanel } from './DevicesPanel';
 import type {
   AppStreamStatus,
   AuthMode,
@@ -32,6 +33,7 @@ export interface StandardsAndSettingsProps {
   onCreateStandard: (payload: CreateStandardPayload) => Promise<void>;
   onSaveConfig: (next: ConnectionConfig, newToken?: string) => void;
   onClearToken: () => void;
+  client?: SnxwBoardClient;
 }
 
 function escapeCsvCell(value: string): string {
@@ -79,6 +81,7 @@ export function StandardsAndSettings({
   onCreateStandard,
   onSaveConfig,
   onClearToken,
+  client,
 }: StandardsAndSettingsProps) {
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState('delivery');
@@ -495,6 +498,8 @@ export function StandardsAndSettings({
             </button>
           </div>
         </form>
+
+        <DevicesPanel client={client} apiUrl={draftConfig.apiUrl} authMode={draftConfig.authMode} />
       </div>
     </section>
   );

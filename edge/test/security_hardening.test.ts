@@ -1,0 +1,865 @@
+import { afterEach, describe, expect, it } from "vitest";
+import worker, { app } from "../src/index";
+import {
+  SESSION_COOKIE_NAME,
+  identityForDeviceId,
+  signCookieValue,
+  verifyCookieValue,
+} from "../src/auth";
+import { deviceAuthServerKey } from "../src/device_auth";
+import type { Env } from "../src/types";
+import {
+  call,
+  createTestContext,
+  installFakeWebSocketPair,
+  seedIdentity,
+  type FakeWebSocket,
+  type TestContext,
+} from "./harness";
+
+const origin = "https://board.example.com";
+const sessionSecret = "test-session-secret-security-hardening";
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+function deviceEnv(env: Env): Env {
+  return { ...env, SESSION_SECRET: sessionSecret, WEB_APP_URL: origin };
+}
+
+function csrfHeaders(cookie: string, extra: Record<string, string> = {}): Record<string, string> {
+  return { cookie, origin, "x-snxw-csrf": "1", ...extra };
+}
+
+async function cookieOwner(
+  ctx: TestContext,
+  env: Env,
+  handle = "@owner",
+): Promise<{ token: string; cookie: string; id: string }> {
+  const seeded = await seedIdentity(ctx.db, handle, "owner", undefined, `${handle.slice(1)}@example.com`);
+  const row = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = ?", handle)!;
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const value = await signCookieValue(
+    JSON.stringify({ typ: "session", sub: row.id, exp }),
+    env.SESSION_SECRET!,
+    "session",
+  );
+  return {
+    token: seeded.token,
+    id: row.id,
+    cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+  };
+}
+
+async function startDevice(
+  env: Env,
+  body: Record<string, unknown> = {},
+): Promise<{ device_code: string; user_code: string }> {
+  const res = await call(app, env, "/v1/auth/device/start", {
+    method: "POST",
+    headers: typeof body.cfIp === "string" ? { "cf-connecting-ip": body.cfIp } : undefined,
+    body: {
+      device_name: "Workstation",
+      machine_id: "machine-1",
+      os: "linux",
+      arch: "amd64",
+      ...body,
+    },
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as { device_code: string; user_code: string };
+}
+
+async function createDevice(
+  env: Env,
+  ownerCookie: string,
+  deviceName = "Workstation",
+  machineId = "machine-1",
+): Promise<{
+  device: { id: string; handle: string; device_name: string };
+  grant: { cloud_token: string; ops_secret: string; device_id: string; handle: string };
+  start: { device_code: string; user_code: string };
+}> {
+  const start = await startDevice(env, { device_name: deviceName, machine_id: machineId });
+  const approve = await call(app, env, "/v1/auth/device/approve", {
+    method: "POST",
+    headers: csrfHeaders(ownerCookie),
+    body: { code: start.user_code },
+  });
+  expect(approve.status).toBe(200);
+  const approved = (await approve.json()) as {
+    device: { id: string; handle: string; device_name: string };
+  };
+  const poll = await call(app, env, "/v1/auth/device/poll", {
+    method: "POST",
+    body: { device_code: start.device_code },
+  });
+  expect(poll.status).toBe(200);
+  const grant = (await poll.json()) as {
+    cloud_token: string;
+    ops_secret: string;
+    device_id: string;
+    handle: string;
+  };
+  return { device: approved.device, grant, start };
+}
+
+function googleIdToken(email: string, aud: string): string {
+  const b64 = (value: string) => btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return `${b64(JSON.stringify({ alg: "RS256", typ: "JWT" }))}.${b64(
+    JSON.stringify({
+      iss: "https://accounts.google.com",
+      aud,
+      email,
+      email_verified: true,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    }),
+  )}.signature`;
+}
+
+function cookiePair(setCookie: string | null, name: string): string | null {
+  if (!setCookie) return null;
+  for (const part of setCookie.split(/,(?=[^;,]+=)/)) {
+    const pair = part.split(";")[0]?.trim() ?? "";
+    if (pair.startsWith(`${name}=`)) return pair;
+  }
+  return null;
+}
+
+async function oauthSignIn(env: Env, email: string): Promise<string> {
+  const start = await call(app, env, "/v1/auth/google/start?next=/");
+  expect(start.status).toBe(302);
+  const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
+  const stateCookie = cookiePair(start.headers.get("set-cookie"), "snxw_oauth_state")!;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://oauth2.googleapis.com/token") {
+      return Response.json({
+        access_token: "google-token",
+        id_token: googleIdToken(email, env.GOOGLE_CLIENT_ID ?? "google-client-id"),
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+  const callback = await call(
+    app,
+    env,
+    `/v1/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`,
+    { headers: { cookie: stateCookie } },
+  );
+  expect(callback.status).toBe(302);
+  const session = cookiePair(callback.headers.get("set-cookie"), SESSION_COOKIE_NAME);
+  expect(session).toBeTruthy();
+  return session!;
+}
+
+describe("security hardening regressions", () => {
+  it("prevents cross-purpose cookies and device WS tickets from escalating or being reused", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await cookieOwner(ctx, env);
+      const { device, grant } = await createDevice(env, owner.cookie);
+
+      const ticketRes = await call(app, env, "/v1/inbox/ws-ticket", {
+        method: "POST",
+        token: grant.cloud_token,
+      });
+      expect(ticketRes.status).toBe(200);
+      const { ticket } = (await ticketRes.json()) as { ticket: string };
+      expect(await verifyCookieValue(ticket, sessionSecret, "ws-ticket")).not.toBeNull();
+      expect(await verifyCookieValue(ticket, sessionSecret, "session")).toBeNull();
+      expect(await verifyCookieValue(ticket, sessionSecret, "oauth-state")).toBeNull();
+
+      const cookieEscalation = await call(app, env, "/v1/inbox/ws", {
+        headers: {
+          upgrade: "websocket",
+          cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(ticket)}`,
+          origin,
+          "x-snxw-csrf": "1",
+        },
+      });
+      expect(cookieEscalation.status).toBe(401);
+
+      const ownerHandleEscalation = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent("@owner")}&ticket=${encodeURIComponent(ticket)}`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(ownerHandleEscalation.status).toBe(403);
+
+      const deviceSocketRes = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(device.handle)}&ticket=${encodeURIComponent(ticket)}`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(deviceSocketRes.status).toBe(101);
+      const socket = ctx.state.sockets[ctx.state.sockets.length - 1] as FakeWebSocket;
+      expect(socket.attachment).toMatchObject({ deviceId: device.id, handle: device.handle });
+      const rebuilt = await identityForDeviceId(ctx.db as never, device.id);
+      expect(rebuilt).toMatchObject({
+        role: "builder",
+        handle: device.handle,
+        device_id: device.id,
+        auth_method: "device",
+      });
+
+      const replay = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(device.handle)}&ticket=${encodeURIComponent(ticket)}`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(replay.status).toBe(401);
+      expect(((await replay.json()) as { error: { code: string } }).error.code).toBe("ticket_reused");
+
+      const unconfigured = { ...env, SESSION_SECRET: undefined } as Env;
+      expect(deviceAuthServerKey({ ...ctx.env, SESSION_SECRET: undefined, OPS_INGEST_SECRET: "opaque" } as Env)).toBeNull();
+      const startWithoutSession = await call(app, unconfigured, "/v1/auth/device/start", {
+        method: "POST",
+        body: { machine_id: "machine-x" },
+      });
+      expect(startWithoutSession.status).toBe(503);
+      expect(((await startWithoutSession.json()) as { error: { code: string } }).error.code).toBe(
+        "device_auth_not_configured",
+      );
+      const pollWithoutSession = await call(app, unconfigured, "/v1/auth/device/poll", {
+        method: "POST",
+        body: { device_code: "x" },
+      });
+      expect(pollWithoutSession.status).toBe(503);
+      const ticketWithoutSession = await call(app, unconfigured, "/v1/inbox/ws-ticket", {
+        method: "POST",
+        token: owner.token,
+      });
+      expect(ticketWithoutSession.status).toBe(503);
+      expect(((await ticketWithoutSession.json()) as { error: { code: string } }).error.code).toBe(
+        "ws_not_configured",
+      );
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("rejects device tokens once the owner is demoted or loses full board view", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await cookieOwner(ctx, env);
+    const { grant } = await createDevice(env, owner.cookie);
+
+    expect((await call(app, env, "/v1/cards", { token: grant.cloud_token })).status).toBe(200);
+    ctx.db.db.prepare("UPDATE identities SET role = 'observer' WHERE handle = '@owner'").run();
+    expect((await call(app, env, "/v1/cards", { token: grant.cloud_token })).status).toBe(401);
+    ctx.db.db.prepare("UPDATE identities SET role = 'owner', board_view = 'mine' WHERE handle = '@owner'").run();
+    expect((await call(app, env, "/v1/cards", { token: grant.cloud_token })).status).toBe(401);
+    expect(await identityForDeviceId(ctx.db as never, grant.device_id)).toBeNull();
+  });
+
+  it("prevents unverified admin-created identities from capturing OAuth accounts or owner email", async () => {
+    const ctx = createTestContext();
+    const env = {
+      ...deviceEnv(ctx.env),
+      HOSTED_MULTI_TENANT: "true",
+      OWNER_EMAILS: "owner@example.com",
+      GOOGLE_CLIENT_ID: "google-client-id",
+      GOOGLE_CLIENT_SECRET: "google-client-secret",
+    } as Env;
+    const attackerCookie = await oauthSignIn(env, "attacker@example.com");
+    const attackerRow = ctx.db.one<{ workspace_id: string }>(
+      "SELECT workspace_id FROM identities WHERE email = 'attacker@example.com'",
+    )!;
+    expect(attackerRow.workspace_id).toMatch(/^ws_/);
+
+    const spoofVictim = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(attackerCookie),
+      body: {
+        handle: "@spoof-victim",
+        email: "victim@corp.com",
+        role: "builder",
+        email_verified_at: new Date().toISOString(),
+      },
+    });
+    expect(spoofVictim.status).toBe(200);
+    const spoofOwner = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(attackerCookie),
+      body: { handle: "@spoof-owner", email: "owner@example.com", role: "builder" },
+    });
+    expect(spoofOwner.status).toBe(403);
+    expect(((await spoofOwner.json()) as { error: { message: string } }).error.message).toContain(
+      "reserved",
+    );
+    const spoofRow = ctx.db.one<{ email_verified_at: string | null; workspace_id: string }>(
+      "SELECT email_verified_at, workspace_id FROM identities WHERE handle = '@spoof-victim'",
+    )!;
+    expect(spoofRow.email_verified_at).toBeNull();
+    expect(spoofRow.workspace_id).toBe(attackerRow.workspace_id);
+    expect(
+      ctx.db.one("SELECT id FROM identities WHERE handle = '@spoof-owner'"),
+    ).toBeUndefined();
+
+    const victimCookie = await oauthSignIn(env, "victim@corp.com");
+    const victim = ctx.db.one<{
+      id: string;
+      role: string;
+      workspace_id: string;
+      email_verified_at: string | null;
+      handle: string;
+    }>(
+      "SELECT id, role, workspace_id, email_verified_at, handle FROM identities WHERE email = 'victim@corp.com' AND email_verified_at IS NOT NULL",
+    )!;
+    expect(victim.role).toBe("owner");
+    expect(victim.workspace_id).toMatch(/^ws_/);
+    expect(victim.workspace_id).not.toBe(attackerRow.workspace_id);
+    expect(victim.email_verified_at).not.toBeNull();
+    expect(
+      ctx.db.one<{ owner_identity_id: string; sandbox_enabled: number }>(
+        "SELECT owner_identity_id, sandbox_enabled FROM workspaces WHERE id = ?",
+        victim.workspace_id,
+      ),
+    ).toMatchObject({ owner_identity_id: victim.id, sandbox_enabled: 0 });
+    const victimMe = await call(app, env, "/v1/auth/me", { headers: { cookie: victimCookie } });
+    expect(await victimMe.json()).toMatchObject({
+      handle: victim.handle,
+      workspace_id: victim.workspace_id,
+      role: "owner",
+    });
+
+    const ownerCookie = await oauthSignIn(env, "owner@example.com");
+    const ownerIdentity = ctx.db.one<{ role: string; workspace_id: string; handle: string; email_verified_at: string | null }>(
+      "SELECT role, workspace_id, handle, email_verified_at FROM identities WHERE email = 'owner@example.com' AND email_verified_at IS NOT NULL",
+    )!;
+    expect(ownerIdentity.role).toBe("owner");
+    expect(ownerIdentity.workspace_id).toBe("workspace");
+    expect(ownerIdentity.email_verified_at).not.toBeNull();
+    const ownerMe = await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } });
+    expect(await ownerMe.json()).toMatchObject({
+      handle: ownerIdentity.handle,
+      workspace_id: "workspace",
+      role: "owner",
+    });
+  });
+
+  it("nulls email_verified_at on PATCH and keeps owner email reserved outside default workspace", async () => {
+    const ctx = createTestContext();
+    const env = {
+      ...deviceEnv(ctx.env),
+      HOSTED_MULTI_TENANT: "true",
+      OWNER_EMAILS: "owner@example.com",
+      GOOGLE_CLIENT_ID: "google-client-id",
+      GOOGLE_CLIENT_SECRET: "google-client-secret",
+    } as Env;
+    const aliceCookie = await oauthSignIn(env, "alice@example.com");
+    const aliceRow = ctx.db.one<{ id: string; workspace_id: string; handle: string }>(
+      "SELECT id, workspace_id, handle FROM identities WHERE email = 'alice@example.com'",
+    )!;
+    expect(aliceRow.workspace_id).not.toBe("workspace");
+
+    const patchEmail = await call(app, env, `/v1/identities/${encodeURIComponent(aliceRow.handle)}`, {
+      method: "PATCH",
+      headers: csrfHeaders(aliceCookie),
+      body: { email: "victim@corp.com" },
+    });
+    expect(patchEmail.status).toBe(200);
+    const patched = ctx.db.one<{ email: string; email_verified_at: string | null; workspace_id: string }>(
+      "SELECT email, email_verified_at, workspace_id FROM identities WHERE id = ?",
+      aliceRow.id,
+    )!;
+    expect(patched.email).toBe("victim@corp.com");
+    expect(patched.email_verified_at).toBeNull();
+    expect(patched.workspace_id).toBe(aliceRow.workspace_id);
+
+    const victimCookie = await oauthSignIn(env, "victim@corp.com");
+    const victimRow = ctx.db.one<{ workspace_id: string; email_verified_at: string | null }>(
+      "SELECT workspace_id, email_verified_at FROM identities WHERE email = 'victim@corp.com' AND email_verified_at IS NOT NULL",
+    )!;
+    expect(victimRow.workspace_id).toMatch(/^ws_/);
+    expect(victimRow.workspace_id).not.toBe(aliceRow.workspace_id);
+    expect((await call(app, env, "/v1/auth/me", { headers: { cookie: victimCookie } })).status).toBe(200);
+
+    const teammate = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(aliceCookie),
+      body: { handle: "@teammate", email: "teammate@example.com", role: "builder" },
+    });
+    expect(teammate.status).toBe(200);
+    const patchReserved = await call(app, env, "/v1/identities/@teammate", {
+      method: "PATCH",
+      headers: csrfHeaders(aliceCookie),
+      body: { email: "owner@example.com" },
+    });
+    expect(patchReserved.status).toBe(403);
+    expect(((await patchReserved.json()) as { error: { message: string } }).error.message).toContain(
+      "reserved",
+    );
+
+    const ownerCookie = await oauthSignIn(env, "owner@example.com");
+    const ownerMe = await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } });
+    expect(await ownerMe.json()).toMatchObject({ workspace_id: "workspace", role: "owner" });
+  });
+
+  it("clears pre-seeded owner token, sessions, and invites on first verified owner login", async () => {
+    const ctx = createTestContext();
+    const env = {
+      ...deviceEnv(ctx.env),
+      HOSTED_MULTI_TENANT: "true",
+      OWNER_EMAILS: "owner@example.com",
+      GOOGLE_CLIENT_ID: "google-client-id",
+      GOOGLE_CLIENT_SECRET: "google-client-secret",
+    } as Env;
+    const admin = await seedIdentity(ctx.db, "@admin", "owner", undefined, "admin@example.com");
+    const oldToken = "known-admin-created-builder-token-123456";
+    const created = await call(app, env, "/v1/identities", {
+      method: "POST",
+      token: admin.token,
+      body: {
+        handle: "@preowner",
+        email: "owner@example.com",
+        role: "builder",
+        token: oldToken,
+      },
+    });
+    expect(created.status).toBe(200);
+    const pre = ctx.db.one<{ id: string; token_hash: string | null; email_verified_at: string | null }>(
+      "SELECT id, token_hash, email_verified_at FROM identities WHERE handle = '@preowner'",
+    )!;
+    expect(pre.token_hash).toBeTruthy();
+    expect(pre.email_verified_at).toBeNull();
+    const now = new Date().toISOString();
+    ctx.db.db
+      .prepare("INSERT INTO identity_sessions (token_hash, identity_id, created_at, expires_at) VALUES ('sess_pre', ?, ?, ?)")
+      .run(pre.id, now, new Date(Date.now() + 86_400_000).toISOString());
+    ctx.db.db
+      .prepare("INSERT INTO identity_invites (code_hash, identity_id, created_by, created_at, expires_at) VALUES ('inv_pre', ?, '@admin', ?, ?)")
+      .run(pre.id, now, new Date(Date.now() + 86_400_000).toISOString());
+    expect((await call(app, env, "/v1/cards", { token: oldToken })).status).toBe(200);
+
+    const ownerCookie = await oauthSignIn(env, "owner@example.com");
+    const ownerRow = ctx.db.one<{ role: string; workspace_id: string; token_hash: string | null; email_verified_at: string | null }>(
+      "SELECT role, workspace_id, token_hash, email_verified_at FROM identities WHERE email = 'owner@example.com' AND email_verified_at IS NOT NULL",
+    )!;
+    expect(ownerRow.role).toBe("owner");
+    expect(ownerRow.workspace_id).toBe("workspace");
+    expect(ownerRow.token_hash).toBeNull();
+    expect(ownerRow.email_verified_at).not.toBeNull();
+    expect(
+      ctx.db.query("SELECT token_hash FROM identity_sessions WHERE identity_id = ?", pre.id),
+    ).toHaveLength(0);
+    expect(
+      ctx.db.query("SELECT code_hash FROM identity_invites WHERE identity_id = ?", pre.id),
+    ).toHaveLength(0);
+    expect((await call(app, env, "/v1/cards", { token: oldToken })).status).toBe(401);
+    expect((await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } })).status).toBe(200);
+  });
+
+  it("enforces global CSRF on cookie-authenticated mutations including logout and MCP", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await cookieOwner(ctx, env);
+
+    const evilOrigin = await app.request(
+      "/v1/identities",
+      {
+        method: "POST",
+        headers: {
+          cookie: owner.cookie,
+          origin: "https://evil.example.com",
+          "content-type": "text/plain",
+        },
+        body: JSON.stringify({ handle: "@x", role: "builder" }),
+      },
+      env,
+    );
+    expect(evilOrigin.status).toBe(403);
+    expect(((await evilOrigin.json()) as { error: { code: string } }).error.code).toBe(
+      "csrf_origin_mismatch",
+    );
+
+    const missingHeader = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: { cookie: owner.cookie, origin },
+      body: { handle: "@x", role: "builder" },
+    });
+    expect(missingHeader.status).toBe(403);
+    expect(((await missingHeader.json()) as { error: { code: string } }).error.code).toBe(
+      "csrf_header_required",
+    );
+
+    const textPlain = await app.request(
+      "/v1/identities",
+      {
+        method: "POST",
+        headers: {
+          cookie: owner.cookie,
+          origin,
+          "x-snxw-csrf": "1",
+          "content-type": "text/plain",
+        },
+        body: JSON.stringify({ handle: "@x", role: "builder" }),
+      },
+      env,
+    );
+    expect(textPlain.status).toBe(415);
+
+    const valid = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(owner.cookie),
+      body: { handle: "@x", role: "builder" },
+    });
+    expect(valid.status).toBe(200);
+
+    const logoutNoCsrf = await call(app, env, "/v1/auth/logout", {
+      method: "POST",
+      headers: { cookie: owner.cookie, origin },
+    });
+    expect(logoutNoCsrf.status).toBe(403);
+    const logoutEvil = await call(app, env, "/v1/auth/logout", {
+      method: "POST",
+      headers: { cookie: owner.cookie, origin: "https://evil.example.com", "x-snxw-csrf": "1" },
+    });
+    expect(logoutEvil.status).toBe(403);
+    const logoutOk = await call(app, env, "/v1/auth/logout", {
+      method: "POST",
+      headers: csrfHeaders(owner.cookie),
+    });
+    expect(logoutOk.status).toBe(200);
+
+    const mcpNoCsrf = await call(app, env, "/mcp", {
+      method: "POST",
+      headers: { cookie: owner.cookie, origin },
+      body: { jsonrpc: "2.0", id: 1, method: "ping" },
+    });
+    expect(mcpNoCsrf.status).toBe(403);
+    const mcpOk = await call(app, env, "/mcp", {
+      method: "POST",
+      headers: csrfHeaders(owner.cookie),
+      body: { jsonrpc: "2.0", id: 1, method: "ping" },
+    });
+    expect(mcpOk.status).toBe(200);
+  });
+
+  it("closes direct device sockets and WS-ticket sockets immediately on device revoke", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await cookieOwner(ctx, env);
+      const { device, grant } = await createDevice(env, owner.cookie);
+
+      const direct = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(device.handle)}`,
+        { headers: { upgrade: "websocket" }, token: grant.cloud_token },
+      );
+      expect(direct.status).toBe(101);
+
+      const ticketRes = await call(app, env, "/v1/inbox/ws-ticket", {
+        method: "POST",
+        token: grant.cloud_token,
+      });
+      const { ticket } = (await ticketRes.json()) as { ticket: string };
+      const viaTicket = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(device.handle)}&ticket=${encodeURIComponent(ticket)}`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(viaTicket.status).toBe(101);
+      expect(ctx.state.sockets).toHaveLength(2);
+
+      const revoked = await call(app, env, `/v1/devices/${device.id}`, {
+        method: "DELETE",
+        headers: csrfHeaders(owner.cookie),
+      });
+      expect(revoked.status).toBe(200);
+      const revokeBody = (await revoked.json()) as { revoked: boolean; streams_closed: number };
+      expect(revokeBody.revoked).toBe(true);
+      expect(revokeBody.streams_closed).toBe(2);
+      for (const socket of ctx.state.sockets as FakeWebSocket[]) {
+        expect(socket.closed).toEqual({ code: 4001, reason: "access changed" });
+      }
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("revokes its own device through POST /v1/devices/self/revoke with a device token", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await cookieOwner(ctx, env);
+    const { grant } = await createDevice(env, owner.cookie);
+    const revoked = await call(app, env, "/v1/devices/self/revoke", {
+      method: "POST",
+      token: grant.cloud_token,
+    });
+    expect(revoked.status).toBe(200);
+    expect(await revoked.json()).toMatchObject({ revoked: true, streams_closed: 0 });
+    expect((await call(app, env, "/v1/cards", { token: grant.cloud_token })).status).toBe(401);
+    const nonDevice = await call(app, env, "/v1/devices/self/revoke", {
+      method: "POST",
+      token: owner.token,
+    });
+    expect(nonDevice.status).toBe(403);
+  });
+
+  it("reuses the handle on re-login, exposes replaces_device, audits replacement, and closes old streams", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await cookieOwner(ctx, env);
+      const first = await createDevice(env, owner.cookie, "Laptop", "machine-replace");
+
+      const ticketRes = await call(app, env, "/v1/inbox/ws-ticket", {
+        method: "POST",
+        token: first.grant.cloud_token,
+      });
+      const { ticket } = (await ticketRes.json()) as { ticket: string };
+      const firstSocketRes = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(first.device.handle)}&ticket=${encodeURIComponent(ticket)}`,
+        { headers: { upgrade: "websocket" } },
+      );
+      expect(firstSocketRes.status).toBe(101);
+      const oldSocket = ctx.state.sockets[0] as FakeWebSocket;
+
+      const replacement = await startDevice(env, { device_name: "Laptop v2", machine_id: "machine-replace" });
+      const info = await call(
+        app,
+        env,
+        `/v1/auth/device/info?code=${encodeURIComponent(replacement.user_code)}`,
+        { headers: { cookie: owner.cookie } },
+      );
+      expect(info.status).toBe(200);
+      expect(await info.json()).toMatchObject({
+        created_at: expect.any(String),
+        replaces_device: {
+          id: first.device.id,
+          device_name: "Laptop",
+          handle: first.device.handle,
+        },
+      });
+
+      const approve = await call(app, env, "/v1/auth/device/approve", {
+        method: "POST",
+        headers: csrfHeaders(owner.cookie),
+        body: { code: replacement.user_code },
+      });
+      expect(approve.status).toBe(200);
+      const approved = (await approve.json()) as {
+        device: { id: string; handle: string };
+        replaces_device: { id: string } | null;
+        streams_closed: number;
+      };
+      expect(approved.device.handle).toBe(first.device.handle);
+      expect(approved.replaces_device?.id).toBe(first.device.id);
+      expect(approved.streams_closed).toBe(1);
+      expect(oldSocket.closed).toEqual({ code: 4001, reason: "access changed" });
+      expect(
+        ctx.db.one("SELECT id FROM audit_events WHERE action = 'device.replaced' AND subject = ?", approved.device.id),
+      ).toBeTruthy();
+      expect((await call(app, env, "/v1/cards", { token: first.grant.cloud_token })).status).toBe(401);
+      const poll = await call(app, env, "/v1/auth/device/poll", {
+        method: "POST",
+        body: { device_code: replacement.device_code },
+      });
+      expect(poll.status).toBe(200);
+      const newGrant = (await poll.json()) as { cloud_token: string };
+      expect((await call(app, env, "/v1/cards", { token: newGrant.cloud_token })).status).toBe(200);
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("normalizes client IPs, ignores x-forwarded-for, and caps pending device requests per IP", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await call(app, env, "/v1/auth/device/start", {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": `2001:db8:abcd:1::${i}`,
+          "x-forwarded-for": `203.0.113.${i}`,
+        },
+        body: { device_name: `Laptop ${i}`, machine_id: `machine-${i}` },
+      });
+      expect(res.status).toBe(200);
+    }
+    const capped = await call(app, env, "/v1/auth/device/start", {
+      method: "POST",
+      headers: {
+        "cf-connecting-ip": "2001:db8:abcd:1::99",
+        "x-forwarded-for": "198.51.100.99",
+      },
+      body: { device_name: "Laptop 6", machine_id: "machine-6" },
+    });
+    expect(capped.status).toBe(429);
+    expect(((await capped.json()) as { error: { code: string } }).error.code).toBe("too_many_pending");
+  });
+
+  it("caps pending device starts per IPv6 /48 bucket across /64 subnets", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    let machine = 0;
+    for (let subnet = 0; subnet < 4; subnet += 1) {
+      for (let host = 1; host <= 5; host += 1) {
+        machine += 1;
+        const res = await call(app, env, "/v1/auth/device/start", {
+          method: "POST",
+          headers: { "cf-connecting-ip": `2001:db8:aaaa:${subnet.toString(16)}::${host}` },
+          body: { device_name: `Laptop ${machine}`, machine_id: `machine-48-${machine}` },
+        });
+        expect(res.status).toBe(200);
+      }
+    }
+    const capped = await call(app, env, "/v1/auth/device/start", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "2001:db8:aaaa:5::1" },
+      body: { device_name: "Laptop 21", machine_id: "machine-48-21" },
+    });
+    expect(capped.status).toBe(429);
+    expect(((await capped.json()) as { error: { code: string } }).error.code).toBe("too_many_pending");
+  });
+
+  it("restricts connected device listing to privileged identities", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const builder = await seedIdentity(ctx.db, "@builder", "builder");
+    const listDevicesBuilder = await call(app, env, "/v1/devices", { token: builder.token });
+    expect(listDevicesBuilder.status).toBe(403);
+  });
+
+  it("scopes company task backup conflicts to the workspace and reports skipped tasks", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const ownerA = await seedIdentity(ctx.db, "@owner-a", "owner");
+    await ctx.db.db
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, sandbox_enabled, created_at, updated_at) VALUES ('ws_b','b','B',0,?,?)",
+      )
+      .run(new Date().toISOString(), new Date().toISOString());
+    const ownerB = await seedIdentity(ctx.db, "@owner-b", "owner");
+    ctx.db.db.prepare("UPDATE identities SET workspace_id = 'ws_b' WHERE handle = '@owner-b'").run();
+    const backup = {
+      companies: [{ id: "co_shared", name: "Acme", created_by: "@owner-a", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" }],
+      tasks: [{ id: "task_shared", title: "Shared task", company_id: "co_shared", created_by: "@owner-a", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" }],
+      updates: [],
+      people: [],
+    };
+    const first = await call(app, env, "/v1/tasks/import", {
+      method: "POST",
+      token: ownerA.token,
+      body: backup,
+    });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ restored_tasks: 1, skipped: 0 });
+    const second = await call(app, env, "/v1/tasks/import", {
+      method: "POST",
+      token: ownerB.token,
+      body: backup,
+    });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({ restored_tasks: 0, skipped: 1 });
+    expect(ctx.db.one<{ title: string; workspace_id: string }>("SELECT title, workspace_id FROM company_tasks WHERE id = 'task_shared'")).toEqual({
+      title: "Shared task",
+      workspace_id: "workspace",
+    });
+    const bTasks = await call(app, env, "/v1/tasks", { token: ownerB.token });
+    expect(((await bTasks.json()) as { tasks: unknown[] }).tasks).toEqual([]);
+  });
+
+  it("catches up ops retention across batches and prunes old daily quotas in scheduled maintenance", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const now = new Date("2026-12-29T10:00:30.000Z");
+    const old = new Date(now.getTime() - 31 * 86_400_000).toISOString();
+    const fresh = now.toISOString();
+    ctx.db.db.exec("BEGIN");
+    const insert = ctx.db.db.prepare(
+      `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
+       VALUES ('workspace', ?, 'deploy', 'test', '{}', ?)`,
+    );
+    for (let i = 0; i < 1205; i += 1) insert.run(`evt_old_${i}`, old);
+    insert.run("evt_fresh", fresh);
+    ctx.db.db.exec("COMMIT");
+    ctx.db.db
+      .prepare(
+        "INSERT INTO workspace_daily_quotas (workspace_id, day, ops_events, ops_bytes, updated_at) VALUES ('workspace','2026-12-01',1,1,?)",
+      )
+      .run(old);
+    ctx.db.db
+      .prepare(
+        "INSERT INTO workspace_daily_quotas (workspace_id, day, ops_events, ops_bytes, updated_at) VALUES ('workspace','2026-12-29',1,1,?)",
+      )
+      .run(fresh);
+    await worker.scheduled(
+      { cron: "*/5 * * * *", scheduledTime: now.getTime(), noRetry() {} } as unknown as ScheduledController,
+      env,
+      { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
+    );
+    expect(ctx.db.query("SELECT id FROM ops_events").map((row) => (row as { id: string }).id)).toEqual(["evt_fresh"]);
+    expect(ctx.db.query("SELECT day FROM workspace_daily_quotas")).toEqual([{ day: "2026-12-29" }]);
+  });
+
+  it("demoting an owner to observer closes device sockets and blocks ops ingest immediately", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await cookieOwner(ctx, env, "@owner");
+      const secondOwner = await cookieOwner(ctx, env, "@owner2");
+      const { device, grant } = await createDevice(env, owner.cookie);
+
+      const opened = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(device.handle)}`,
+        { headers: { upgrade: "websocket" }, token: grant.cloud_token },
+      );
+      expect(opened.status).toBe(101);
+      const socket = ctx.state.sockets[0] as FakeWebSocket;
+
+      const demote = await call(app, env, "/v1/identities/@owner", {
+        method: "PATCH",
+        headers: csrfHeaders(secondOwner.cookie),
+        body: { role: "observer" },
+      });
+      expect(demote.status).toBe(200);
+      expect(socket.closed).toEqual({ code: 4001, reason: "access changed" });
+
+      const body = JSON.stringify({ events: [{ id: "evt_demoted", type: "deploy" }] });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const key = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(grant.ops_secret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const sigBuf = await crypto.subtle.sign(
+        "HMAC",
+        key,
+        new TextEncoder().encode(`${timestamp}.${body}`),
+      );
+      const signature = [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const ops = await call(app, env, "/v1/ops/events", {
+        method: "POST",
+        token: grant.cloud_token,
+        headers: { "x-ops-timestamp": timestamp, "x-ops-signature": `sha256=${signature}` },
+        body: JSON.parse(body),
+      });
+      expect(ops.status).toBe(401);
+      expect((await call(app, env, "/v1/cards", { token: grant.cloud_token })).status).toBe(401);
+    } finally {
+      restorePair();
+    }
+  });
+});

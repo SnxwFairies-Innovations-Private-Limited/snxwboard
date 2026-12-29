@@ -63,8 +63,10 @@ function safeJsonArray(text: string): unknown[] {
 
 export async function handleListShipStatus(c: Context<AppEnv>): Promise<Response> {
   const rows = await c.env.DB.prepare(
-    `SELECT * FROM repo_ship_status ORDER BY COALESCE(last_event_at, updated_at) DESC LIMIT 200`,
-  ).all<RepoShipStatusRow>();
+    `SELECT * FROM repo_ship_status WHERE workspace_id = ? ORDER BY COALESCE(last_event_at, updated_at) DESC LIMIT 200`,
+  )
+    .bind(c.get("identity").workspace_id)
+    .all<RepoShipStatusRow>();
 
   const now = Date.now();
   let ok = 0;
@@ -139,9 +141,9 @@ export async function handleUpsertShipRepo(c: Context<AppEnv>): Promise<Response
 
   const row = await c.env.DB.prepare(
     `INSERT INTO repo_ship_status
-       (repo, product, deploy_target, default_branch, last_error, open_prs, failing_checks, metadata_json, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(repo) DO UPDATE SET
+       (workspace_id, repo, product, deploy_target, default_branch, last_error, open_prs, failing_checks, metadata_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(workspace_id, repo) DO UPDATE SET
        product = COALESCE(excluded.product, repo_ship_status.product),
        deploy_target = COALESCE(excluded.deploy_target, repo_ship_status.deploy_target),
        default_branch = excluded.default_branch,
@@ -153,6 +155,7 @@ export async function handleUpsertShipRepo(c: Context<AppEnv>): Promise<Response
      RETURNING *`,
   )
     .bind(
+      identity.workspace_id,
       repo,
       product,
       deployTarget,
@@ -169,7 +172,7 @@ export async function handleUpsertShipRepo(c: Context<AppEnv>): Promise<Response
     )
     .first<RepoShipStatusRow>();
 
-  await broadcast(c.env, "ship_update", { repo: row });
+  await broadcast(c.env, "ship_update", { repo: row }, identity.workspace_id);
   return c.json({ repo: row });
 }
 
@@ -182,14 +185,20 @@ export async function handleDeleteShipRepo(c: Context<AppEnv>): Promise<Response
   const repo = (rawParam ? decodeURIComponent(rawParam) : c.req.query("repo") ?? "").trim();
   if (!repo) return jsonError(c, 400, "invalid_repo", "repo is required");
 
-  const res = await c.env.DB.prepare("DELETE FROM repo_ship_status WHERE repo = ?").bind(repo).run();
+  const res = await c.env.DB.prepare(
+    "DELETE FROM repo_ship_status WHERE workspace_id = ? AND repo = ?",
+  )
+    .bind(identity.workspace_id, repo)
+    .run();
   return c.json({ repo, deleted: Number(res.meta?.changes ?? 0) > 0 });
 }
 
-export async function listProjectsWithCounts(env: Env) {
+export async function listProjectsWithCounts(env: Env, workspaceId = "workspace") {
   const projectsRes = await env.DB.prepare(
-    `SELECT * FROM projects ORDER BY status ASC, updated_at DESC LIMIT 200`,
-  ).all<ProjectRow>();
+    `SELECT * FROM projects WHERE workspace_id = ? ORDER BY status ASC, updated_at DESC LIMIT 200`,
+  )
+    .bind(workspaceId)
+    .all<ProjectRow>();
 
   const countsRes = await env.DB.prepare(
     `SELECT
@@ -200,9 +209,9 @@ export async function listProjectsWithCounts(env: Env) {
        SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS blocked,
        SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END) AS review
      FROM cards
-     WHERE project_id IS NOT NULL
+     WHERE workspace_id = ? AND project_id IS NOT NULL
      GROUP BY project_id`,
-  ).all<{
+  ).bind(workspaceId).all<{
     project_id: string;
     total: number;
     done: number;
@@ -231,7 +240,7 @@ export async function listProjectsWithCounts(env: Env) {
 }
 
 export async function handleListProjects(c: Context<AppEnv>): Promise<Response> {
-  return c.json({ projects: await listProjectsWithCounts(c.env) });
+  return c.json({ projects: await listProjectsWithCounts(c.env, c.get("identity").workspace_id) });
 }
 
 export async function handleCreateProject(c: Context<AppEnv>): Promise<Response> {
@@ -257,11 +266,12 @@ export async function handleCreateProject(c: Context<AppEnv>): Promise<Response>
   try {
     const res = await c.env.DB.batch([
       c.env.DB.prepare(
-        `INSERT INTO projects (id, slug, name, repo, description, status, color, target_date, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO projects (id, workspace_id, slug, name, repo, description, status, color, target_date, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING *`,
       ).bind(
         id,
+        identity.workspace_id,
         slug,
         name,
         optionalString(body.repo, 200),
@@ -278,6 +288,7 @@ export async function handleCreateProject(c: Context<AppEnv>): Promise<Response>
         action: "project.create",
         subject: id,
         detail: { name, slug },
+        workspace_id: identity.workspace_id,
       }),
     ]);
     const project = res[0]?.results?.[0] ?? null;
@@ -294,6 +305,7 @@ export async function handleCreateProject(c: Context<AppEnv>): Promise<Response>
 export async function handleUpdateProject(c: Context<AppEnv>): Promise<Response> {
   const denied = rejectObserver(c);
   if (denied) return denied;
+  const identity = c.get("identity");
   const id = c.req.param("id");
   const parsed = await readJsonObject(c);
   if (!parsed.ok) return parsed.response;
@@ -339,10 +351,10 @@ export async function handleUpdateProject(c: Context<AppEnv>): Promise<Response>
   if (sets.length === 0) return jsonError(c, 400, "no_changes", "No supported fields provided");
 
   sets.push("updated_at = ?");
-  binds.push(nowIso(), id);
+  binds.push(nowIso(), id, identity.workspace_id);
 
   const row = await c.env.DB.prepare(
-    `UPDATE projects SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
+    `UPDATE projects SET ${sets.join(", ")} WHERE id = ? AND workspace_id = ? RETURNING *`,
   )
     .bind(...binds)
     .first<ProjectRow>();
@@ -357,13 +369,23 @@ export async function handleDeleteProject(c: Context<AppEnv>): Promise<Response>
   const identity = c.get("identity");
 
   const results = await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE cards SET project_id = NULL WHERE project_id = ?").bind(id),
-    c.env.DB.prepare("UPDATE notes SET project_id = NULL WHERE project_id = ?").bind(id),
-    c.env.DB.prepare("DELETE FROM projects WHERE id = ?").bind(id),
+    c.env.DB.prepare("UPDATE cards SET project_id = NULL WHERE workspace_id = ? AND project_id = ?").bind(
+      identity.workspace_id,
+      id,
+    ),
+    c.env.DB.prepare("UPDATE notes SET project_id = NULL WHERE workspace_id = ? AND project_id = ?").bind(
+      identity.workspace_id,
+      id,
+    ),
+    c.env.DB.prepare("DELETE FROM projects WHERE workspace_id = ? AND id = ?").bind(
+      identity.workspace_id,
+      id,
+    ),
     auditStmt(c.env.DB, {
       actor: identity.handle,
       action: "project.delete",
       subject: id,
+      workspace_id: identity.workspace_id,
     }),
   ]);
   if (Number(results[2]?.meta?.changes ?? 0) === 0) {
@@ -373,8 +395,9 @@ export async function handleDeleteProject(c: Context<AppEnv>): Promise<Response>
 }
 
 export async function handleListNotes(c: Context<AppEnv>): Promise<Response> {
-  const conditions: string[] = [];
-  const binds: unknown[] = [];
+  const identity = c.get("identity");
+  const conditions: string[] = ["workspace_id = ?"];
+  const binds: unknown[] = [identity.workspace_id];
 
   const projectId = c.req.query("project_id");
   if (projectId) {
@@ -498,19 +521,19 @@ export async function handleUpdateNote(c: Context<AppEnv>): Promise<Response> {
     binds.push(optionalString(body.source_agent, 120));
   }
   if (sets.length === 0) return jsonError(c, 400, "no_changes", "No supported fields provided");
-
+  const identity = c.get("identity");
   sets.push("updated_at = ?");
-  binds.push(nowIso(), id);
+  binds.push(nowIso(), id, identity.workspace_id);
 
   try {
     const row = await c.env.DB.prepare(
-      `UPDATE notes SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
+      `UPDATE notes SET ${sets.join(", ")} WHERE id = ? AND workspace_id = ? RETURNING *`,
     )
       .bind(...binds)
       .first<NoteRow>();
     if (!row) return jsonError(c, 404, "not_found", "Note not found");
     const note = { ...row, tags_list: safeJsonArray(row.tags) };
-    await broadcast(c.env, "note", note);
+    await broadcast(c.env, "note", note, identity.workspace_id);
     return c.json({ note });
   } catch {
     return jsonError(c, 409, "conflict", "slug or note conflicts with an existing note");
@@ -520,22 +543,27 @@ export async function handleUpdateNote(c: Context<AppEnv>): Promise<Response> {
 export async function handleDeleteNote(c: Context<AppEnv>): Promise<Response> {
   const denied = rejectObserver(c);
   if (denied) return denied;
+  const identity = c.get("identity");
   const id = c.req.param("id");
-  const existing = await c.env.DB.prepare("SELECT * FROM notes WHERE id = ?")
-    .bind(id)
+  const existing = await c.env.DB.prepare("SELECT * FROM notes WHERE id = ? AND workspace_id = ?")
+    .bind(id, identity.workspace_id)
     .first<NoteRow>();
-  const res = await c.env.DB.prepare("DELETE FROM notes WHERE id = ?").bind(id).run();
+  const res = await c.env.DB.prepare("DELETE FROM notes WHERE id = ? AND workspace_id = ?")
+    .bind(id, identity.workspace_id)
+    .run();
   if (Number(res.meta?.changes ?? 0) === 0) return jsonError(c, 404, "not_found", "Note not found");
   if (existing) {
-    await broadcast(c.env, "note_deleted", { id: existing.id, slug: existing.slug });
+    await broadcast(c.env, "note_deleted", { id: existing.id, slug: existing.slug }, identity.workspace_id);
   }
   return c.json({ id, deleted: true });
 }
 
 export async function handleListTemplates(c: Context<AppEnv>): Promise<Response> {
   const rows = await c.env.DB.prepare(
-    `SELECT * FROM templates ORDER BY updated_at DESC LIMIT 200`,
-  ).all<TemplateRow>();
+    `SELECT * FROM templates WHERE workspace_id = ? ORDER BY updated_at DESC LIMIT 200`,
+  )
+    .bind(c.get("identity").workspace_id)
+    .all<TemplateRow>();
   return c.json({
     templates: (rows.results ?? []).map((row) => ({
       ...row,
@@ -576,12 +604,13 @@ export async function handleCreateTemplate(c: Context<AppEnv>): Promise<Response
 
   const row = await c.env.DB.prepare(
     `INSERT INTO templates
-       (id, name, description, default_status, default_priority, default_labels, checklist_json, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (id, workspace_id, name, description, default_status, default_priority, default_labels, checklist_json, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      RETURNING *`,
   )
     .bind(
       id,
+      identity.workspace_id,
       name,
       typeof body.description === "string" ? body.description.slice(0, 10_000) : "",
       statusRaw,
@@ -599,15 +628,19 @@ export async function handleCreateTemplate(c: Context<AppEnv>): Promise<Response
 export async function handleDeleteTemplate(c: Context<AppEnv>): Promise<Response> {
   const denied = rejectObserver(c);
   if (denied) return denied;
+  const identity = c.get("identity");
   const id = c.req.param("id");
-  const res = await c.env.DB.prepare("DELETE FROM templates WHERE id = ?").bind(id).run();
+  const res = await c.env.DB.prepare("DELETE FROM templates WHERE id = ? AND workspace_id = ?")
+    .bind(id, identity.workspace_id)
+    .run();
   if (Number(res.meta?.changes ?? 0) === 0) return jsonError(c, 404, "not_found", "Template not found");
   return c.json({ id, deleted: true });
 }
 
 export async function handleListWorkLogs(c: Context<AppEnv>): Promise<Response> {
-  const conditions: string[] = [];
-  const binds: unknown[] = [];
+  const identity = c.get("identity");
+  const conditions: string[] = ["workspace_id = ?"];
+  const binds: unknown[] = [identity.workspace_id];
 
   const cardId = c.req.query("card_id");
   if (cardId) {
@@ -655,12 +688,13 @@ export async function handleCreateWorkLog(c: Context<AppEnv>): Promise<Response>
   const id = newId("log");
 
   const row = await c.env.DB.prepare(
-    `INSERT INTO work_logs (id, card_id, project_id, actor, started_at, ended_at, duration_sec, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO work_logs (id, workspace_id, card_id, project_id, actor, started_at, ended_at, duration_sec, note, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      RETURNING *`,
   )
     .bind(
       id,
+      identity.workspace_id,
       optionalString(body.card_id, 200),
       optionalString(body.project_id, 200),
       identity.handle,
@@ -679,44 +713,50 @@ export async function handleDeleteWorkLog(c: Context<AppEnv>): Promise<Response>
   if (denied) return denied;
   const id = c.req.param("id");
   const identity = c.get("identity");
-  const existing = await c.env.DB.prepare("SELECT actor FROM work_logs WHERE id = ?")
-    .bind(id)
+  const existing = await c.env.DB.prepare(
+    "SELECT actor FROM work_logs WHERE id = ? AND workspace_id = ?",
+  )
+    .bind(id, identity.workspace_id)
     .first<{ actor: string }>();
   if (!existing) return jsonError(c, 404, "not_found", "Work log not found");
   if (!isPrivileged(identity) && existing.actor !== identity.handle) {
     return jsonError(c, 403, "forbidden", "Only the author or an owner/admin may delete this work log");
   }
-  await c.env.DB.prepare("DELETE FROM work_logs WHERE id = ?").bind(id).run();
+  await c.env.DB.prepare("DELETE FROM work_logs WHERE id = ? AND workspace_id = ?")
+    .bind(id, identity.workspace_id)
+    .run();
   return c.json({ id, deleted: true });
 }
 
 export async function handleStandup(c: Context<AppEnv>): Promise<Response> {
+  const identity = c.get("identity");
+  const ws = identity.workspace_id;
   const windowHours = parsePositiveInt(c.req.query("window_hours"), 24, 1, 168);
   const cutoffIso = new Date(Date.now() - windowHours * 3_600_000).toISOString();
 
   const [shippedRes, inFlightRes, needsYouRes, blockedRes, mergesRes, incidentsRes, logsRes] =
     await Promise.all([
       c.env.DB.prepare(
-        `SELECT id, title, assignee, updated_at FROM cards WHERE status = 'done' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 50`,
-      ).bind(cutoffIso).all<Pick<CardRow, "id" | "title" | "assignee" | "updated_at">>(),
+        `SELECT id, title, assignee, updated_at FROM cards WHERE workspace_id = ? AND status = 'done' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 50`,
+      ).bind(ws, cutoffIso).all<Pick<CardRow, "id" | "title" | "assignee" | "updated_at">>(),
       c.env.DB.prepare(
-        `SELECT id, title, assignee, lease_agent, updated_at FROM cards WHERE status = 'running' ORDER BY updated_at DESC LIMIT 50`,
-      ).all<Pick<CardRow, "id" | "title" | "assignee" | "lease_agent" | "updated_at">>(),
+        `SELECT id, title, assignee, lease_agent, updated_at FROM cards WHERE workspace_id = ? AND status = 'running' ORDER BY updated_at DESC LIMIT 50`,
+      ).bind(ws).all<Pick<CardRow, "id" | "title" | "assignee" | "lease_agent" | "updated_at">>(),
       c.env.DB.prepare(
-        `SELECT id, title, assignee, updated_at FROM cards WHERE status = 'review' ORDER BY updated_at DESC LIMIT 50`,
-      ).all<Pick<CardRow, "id" | "title" | "assignee" | "updated_at">>(),
+        `SELECT id, title, assignee, updated_at FROM cards WHERE workspace_id = ? AND status = 'review' ORDER BY updated_at DESC LIMIT 50`,
+      ).bind(ws).all<Pick<CardRow, "id" | "title" | "assignee" | "updated_at">>(),
       c.env.DB.prepare(
-        `SELECT id, title, assignee, updated_at FROM cards WHERE status = 'blocked' ORDER BY updated_at DESC LIMIT 50`,
-      ).all<Pick<CardRow, "id" | "title" | "assignee" | "updated_at">>(),
+        `SELECT id, title, assignee, updated_at FROM cards WHERE workspace_id = ? AND status = 'blocked' ORDER BY updated_at DESC LIMIT 50`,
+      ).bind(ws).all<Pick<CardRow, "id" | "title" | "assignee" | "updated_at">>(),
       c.env.DB.prepare(
-        `SELECT COUNT(*) AS count FROM ops_events WHERE type = 'merged' AND received_at >= ?`,
-      ).bind(cutoffIso).first<{ count: number }>(),
+        `SELECT COUNT(*) AS count FROM ops_events WHERE workspace_id = ? AND type = 'merged' AND received_at >= ?`,
+      ).bind(ws, cutoffIso).first<{ count: number }>(),
       c.env.DB.prepare(
-        `SELECT COUNT(*) AS count FROM ops_events WHERE type IN ('broken', 'needs_you') AND received_at >= ?`,
-      ).bind(cutoffIso).first<{ count: number }>(),
+        `SELECT COUNT(*) AS count FROM ops_events WHERE workspace_id = ? AND type IN ('broken', 'needs_you') AND received_at >= ?`,
+      ).bind(ws, cutoffIso).first<{ count: number }>(),
       c.env.DB.prepare(
-        `SELECT COALESCE(SUM(duration_sec), 0) AS total FROM work_logs WHERE started_at >= ?`,
-      ).bind(cutoffIso).first<{ total: number }>(),
+        `SELECT COALESCE(SUM(duration_sec), 0) AS total FROM work_logs WHERE workspace_id = ? AND started_at >= ?`,
+      ).bind(ws, cutoffIso).first<{ total: number }>(),
     ]);
 
   const shipped = shippedRes.results ?? [];
@@ -762,7 +802,12 @@ export async function handleStandup(c: Context<AppEnv>): Promise<Response> {
   });
 }
 
-export async function searchWorkspaceData(env: Env, query: string, limit = 15) {
+export async function searchWorkspaceData(
+  env: Env,
+  query: string,
+  limit = 15,
+  workspaceId = "workspace",
+) {
   const trimmed = query.trim();
   if (!trimmed) {
     return { cards: [], ops_events: [], projects: [], notes: [], standards: [], messages: [], company_tasks: [] };
@@ -771,39 +816,39 @@ export async function searchWorkspaceData(env: Env, query: string, limit = 15) {
   const [cards, opsEvents, projects, notes, standards, messages, companyTasks] = await Promise.all([
     env.DB.prepare(
       `SELECT id, title, status, assignee, project_id, updated_at FROM cards
-        WHERE title LIKE ? ESCAPE '\\' OR COALESCE(description, '') LIKE ? ESCAPE '\\'
+        WHERE workspace_id = ? AND (title LIKE ? ESCAPE '\\' OR COALESCE(description, '') LIKE ? ESCAPE '\\')
         ORDER BY updated_at DESC LIMIT ?`,
-    ).bind(like, like, limit).all(),
+    ).bind(workspaceId, like, like, limit).all(),
     env.DB.prepare(
       `SELECT seq, id, type, source, payload, received_at FROM ops_events
-        WHERE type LIKE ? ESCAPE '\\' OR payload LIKE ? ESCAPE '\\'
+        WHERE workspace_id = ? AND (type LIKE ? ESCAPE '\\' OR payload LIKE ? ESCAPE '\\')
         ORDER BY seq DESC LIMIT ?`,
-    ).bind(like, like, limit).all(),
+    ).bind(workspaceId, like, like, limit).all(),
     env.DB.prepare(
       `SELECT id, slug, name, repo, status, color FROM projects
-        WHERE name LIKE ? ESCAPE '\\' OR COALESCE(description, '') LIKE ? ESCAPE '\\' OR COALESCE(repo, '') LIKE ? ESCAPE '\\'
+        WHERE workspace_id = ? AND (name LIKE ? ESCAPE '\\' OR COALESCE(description, '') LIKE ? ESCAPE '\\' OR COALESCE(repo, '') LIKE ? ESCAPE '\\')
         ORDER BY updated_at DESC LIMIT ?`,
-    ).bind(like, like, like, limit).all(),
+    ).bind(workspaceId, like, like, like, limit).all(),
     env.DB.prepare(
       `SELECT id, title, project_id, pinned, slug, category, source_agent, updated_at FROM notes
-        WHERE title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\'
+        WHERE workspace_id = ? AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
         ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
-    ).bind(like, like, limit).all(),
+    ).bind(workspaceId, like, like, limit).all(),
     env.DB.prepare(
       `SELECT id, title, tags, status, updated_at FROM standards
-        WHERE status = 'active' AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
+        WHERE workspace_id = ? AND status = 'active' AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')
         ORDER BY updated_at DESC LIMIT ?`,
-    ).bind(like, like, limit).all(),
+    ).bind(workspaceId, like, like, limit).all(),
     env.DB.prepare(
       `SELECT seq, id, from_handle, to_handle, card_id, body, created_at FROM messages
-        WHERE body LIKE ? ESCAPE '\\'
+        WHERE workspace_id = ? AND body LIKE ? ESCAPE '\\'
         ORDER BY seq DESC LIMIT ?`,
-    ).bind(like, limit).all(),
+    ).bind(workspaceId, like, limit).all(),
     env.DB.prepare(
       `SELECT id, title, company_id, owner, stage, due_date, updated_at FROM company_tasks
-        WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')
+        WHERE workspace_id = ? AND deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')
         ORDER BY updated_at DESC LIMIT ?`,
-    ).bind(like, like, limit).all(),
+    ).bind(workspaceId, like, like, limit).all(),
   ]);
 
   return {
@@ -820,7 +865,10 @@ export async function searchWorkspaceData(env: Env, query: string, limit = 15) {
 export async function handleSearch(c: Context<AppEnv>): Promise<Response> {
   const q = c.req.query("q") ?? "";
   const limit = parsePositiveInt(c.req.query("limit"), 15, 1, 50);
-  return c.json({ query: q.trim(), results: await searchWorkspaceData(c.env, q, limit) });
+  return c.json({
+    query: q.trim(),
+    results: await searchWorkspaceData(c.env, q, limit, c.get("identity").workspace_id),
+  });
 }
 
 export async function handleListAudit(c: Context<AppEnv>): Promise<Response> {
@@ -830,12 +878,13 @@ export async function handleListAudit(c: Context<AppEnv>): Promise<Response> {
   }
   const afterSeq = parsePositiveInt(c.req.query("after_seq"), 0, 0, Number.MAX_SAFE_INTEGER);
   const limit = parsePositiveInt(c.req.query("limit"), 100, 1, 200);
+  const ws = identity.workspace_id;
   const rows = await c.env.DB.prepare(
     afterSeq > 0
-      ? `SELECT * FROM audit_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`
-      : `SELECT * FROM audit_events ORDER BY seq DESC LIMIT ?`,
+      ? `SELECT * FROM audit_events WHERE workspace_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`
+      : `SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY seq DESC LIMIT ?`,
   )
-    .bind(...(afterSeq > 0 ? [afterSeq, limit] : [limit]))
+    .bind(...(afterSeq > 0 ? [ws, afterSeq, limit] : [ws, limit]))
     .all<AuditEventRow>();
   return c.json({ audit_events: rows.results ?? [] });
 }

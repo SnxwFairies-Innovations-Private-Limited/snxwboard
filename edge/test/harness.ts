@@ -35,13 +35,68 @@ class FakeStorage {
   }
 }
 
+export interface FakeSocket {
+  sent: (string | ArrayBuffer)[];
+  closed: { code?: number; reason?: string } | null;
+  attachment: unknown;
+  serializeAttachment(value: unknown): void;
+  deserializeAttachment(): unknown;
+  send(data: string | ArrayBuffer): void;
+  close(code?: number, reason?: string): void;
+  accept(): void;
+}
+
+export class FakeWebSocket implements FakeSocket {
+  sent: (string | ArrayBuffer)[] = [];
+  closed: { code?: number; reason?: string } | null = null;
+  attachment: unknown = undefined;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onopen: (() => void) | null = null;
+  readyState = 0;
+
+  serializeAttachment(value: unknown): void {
+    this.attachment = value;
+  }
+
+  deserializeAttachment(): unknown {
+    return this.attachment;
+  }
+
+  send(data: string | ArrayBuffer): void {
+    this.sent.push(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closed = { code, reason };
+    this.readyState = 3;
+  }
+
+  accept(): void {
+    this.readyState = 1;
+  }
+}
+
 class FakeState {
   readonly storage = new FakeStorage();
+  readonly sockets: FakeSocket[] = [];
+  webSocketAutoResponse: unknown = null;
   waitUntil(promise: Promise<unknown>): void {
     void promise.catch(() => undefined);
   }
   blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T> {
     return fn();
+  }
+  setWebSocketAutoResponse(pair: unknown): void {
+    this.webSocketAutoResponse = pair;
+  }
+  acceptWebSocket(ws: FakeSocket, _tags?: string[]): void {
+    ws.accept();
+    this.sockets.push(ws);
+  }
+  getWebSockets(): FakeSocket[] {
+    return this.sockets.filter((socket) => !socket.closed);
   }
 }
 
@@ -50,6 +105,7 @@ export interface TestContext {
   env: Env;
   hub: WorkspaceHub;
   state: FakeState;
+  hubs: Map<string, { hub: WorkspaceHub; state: FakeState }>;
 }
 
 export function createTestContext(): TestContext {
@@ -66,22 +122,55 @@ export function createTestContext(): TestContext {
   } as Env;
 
   const hub = new WorkspaceHub(state as unknown as DurableObjectState, env);
+  const hubs = new Map<string, { hub: WorkspaceHub; state: FakeState }>();
+  hubs.set("workspace", { hub, state });
+  hubs.set("test", { hub, state });
+
+  const hubFor = (name: string) => {
+    const key = name || "workspace";
+    let entry = hubs.get(key);
+    if (!entry) {
+      const instanceState = new FakeState();
+      entry = { hub: new WorkspaceHub(instanceState as unknown as DurableObjectState, env), state: instanceState };
+      hubs.set(key, entry);
+    }
+    return entry;
+  };
 
   const namespace = {
     idFromName: (name: string) => name,
     idFromString: (id: string) => id,
     newUniqueId: () => crypto.randomUUID(),
-    get: (id: unknown) => ({
-      id,
-      name: String(id),
-      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
-        hub.fetch(new Request(input as RequestInfo, init)),
-    }),
+    get: (id: unknown) => {
+      const name = String(id);
+      return {
+        id,
+        name,
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          hubFor(name).hub.fetch(new Request(input as RequestInfo, init)),
+      };
+    },
     jurisdiction: () => namespace,
   };
 
   env.WORKSPACE_HUB = namespace as unknown as DurableObjectNamespace;
-  return { db, env, hub, state };
+  return { db, env, hub, state, hubs };
+}
+
+export function installFakeWebSocketPair(): () => void {
+  const previous = (globalThis as unknown as { WebSocketPair?: unknown }).WebSocketPair;
+  class Pair {
+    0: FakeWebSocket;
+    1: FakeWebSocket;
+    constructor() {
+      this[0] = new FakeWebSocket();
+      this[1] = new FakeWebSocket();
+    }
+  }
+  (globalThis as unknown as { WebSocketPair?: unknown }).WebSocketPair = Pair;
+  return () => {
+    (globalThis as unknown as { WebSocketPair?: unknown }).WebSocketPair = previous;
+  };
 }
 
 export interface SeededIdentity {
@@ -102,8 +191,9 @@ export async function seedIdentity(
   const now = new Date().toISOString();
   db.db
     .prepare(
-      `INSERT INTO identities (id, handle, email, display_name, role, token_hash, machine_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO identities
+         (id, handle, email, display_name, role, token_hash, machine_id, email_verified_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       `idn_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -113,6 +203,7 @@ export async function seedIdentity(
       role,
       hash,
       null,
+      email ? now : null,
       now,
       now,
     );

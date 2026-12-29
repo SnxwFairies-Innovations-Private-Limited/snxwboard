@@ -10,7 +10,12 @@ const REPLAY_LIMIT = 500;
 const MAX_CLIENTS_PER_HANDLE = 8;
 const MAX_BACKLOG = 512;
 const WRITE_TIMEOUT_MS = 1_000;
-const PRESENCE_STALE_MS = 90_000;
+const PRESENCE_STALE_MS = 120_000;
+const PRESENCE_WRITE_INTERVAL_MS = 60_000;
+const WS_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SSE_MAX_LIFETIME_MS = 5 * 60 * 1000;
+const WS_RATE_WINDOW_MS = 60_000;
+const MAX_WS_CONNECTIONS_PER_WINDOW = 20;
 
 interface QueuedFrame {
   bytes: Uint8Array<ArrayBuffer>;
@@ -21,12 +26,27 @@ interface Client {
   id: string;
   handle: string;
   tasksOnly: boolean;
+  deviceId: string | null;
   writer: WritableStreamDefaultWriter<Uint8Array>;
   ready: boolean;
   pending: QueuedFrame[];
   backlog: number;
   replayedThrough: number;
   dropped: boolean;
+}
+
+interface SocketAttachment {
+  handle: string;
+  tasksOnly: boolean;
+  deviceId: string | null;
+  workspaceId: string;
+  connectedAt: number;
+}
+
+interface ExtendedState {
+  setWebSocketAutoResponse?: (pair: unknown) => void;
+  acceptWebSocket?: (ws: WebSocket, tags?: string[]) => void;
+  getWebSockets?: (tag?: string) => WebSocket[];
 }
 
 function json(data: unknown, status = 200): Response {
@@ -48,29 +68,78 @@ function isPresenceStatus(value: unknown): value is PresenceStatus {
   return typeof value === "string" && (PRESENCE_STATUSES as readonly string[]).includes(value);
 }
 
+function parseLastEventId(raw: string | null): number | null | "invalid" {
+  if (raw === null || raw === "") return null;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) return "invalid";
+  return parsed;
+}
+
 export class WorkspaceHub {
   private clients = new Map<string, Client>();
   private heartbeat: ReturnType<typeof setInterval> | null = null;
+  private readonly stateExt: DurableObjectState & ExtendedState;
+  private readonly presenceWrites = new Map<string, { at: number; signature: string }>();
+  private readonly consumedTickets = new Map<string, number>();
+  private readonly wsConnectionHits = new Map<string, number[]>();
+  private readonly replaying = new Set<unknown>();
+  private readonly replayBuffers = new Map<unknown, Array<{ frame: string; seq?: number }>>();
 
   constructor(
     private readonly state: DurableObjectState,
     private readonly env: Env,
-  ) {}
+  ) {
+    this.stateExt = state as DurableObjectState & ExtendedState;
+    const pairCtor = (
+      globalThis as unknown as { WebSocketRequestResponsePair?: new (request: string, response: string) => unknown }
+    ).WebSocketRequestResponsePair;
+    if (typeof this.stateExt.setWebSocketAutoResponse === "function" && typeof pairCtor === "function") {
+      try {
+        this.stateExt.setWebSocketAutoResponse(new pairCtor("ping", "pong"));
+      } catch {
+      }
+    }
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const upgrade = (request.headers.get("upgrade") ?? "").trim().toLowerCase() === "websocket";
 
     if (request.method === "POST" && url.pathname === "/broadcast") {
       return this.handleBroadcast(request);
+    }
+    if (request.method === "GET" && (url.pathname === "/ws" || (url.pathname === "/stream" && upgrade))) {
+      if (!upgrade) return json({ error: { code: "upgrade_required", message: "WebSocket upgrade required" } }, 400);
+      return this.handleWebSocket(request, url);
     }
     if (request.method === "GET" && url.pathname === "/stream") {
       return this.handleStream(request, url);
     }
     if (request.method === "DELETE" && url.pathname === "/streams") {
       const handle = url.searchParams.get("handle");
-      const matches = [...this.clients.values()].filter((client) => client.handle === handle);
-      for (const client of matches) this.dropClient(client, "access changed");
-      return json({ closed: matches.length });
+      const deviceId = url.searchParams.get("device_id");
+      let closed = 0;
+      const matches = [...this.clients.values()].filter((client) => {
+        if (handle && client.handle !== handle) return false;
+        if (deviceId && client.deviceId !== deviceId) return false;
+        return true;
+      });
+      for (const client of matches) {
+        this.dropClient(client, "access changed");
+        closed += 1;
+      }
+      for (const ws of this.stateExt.getWebSockets?.() ?? []) {
+        const attachment = this.socketAttachment(ws);
+        if (!attachment) continue;
+        if (handle && attachment.handle !== handle) continue;
+        if (deviceId && attachment.deviceId !== deviceId) continue;
+        try {
+          ws.close(4001, "access changed");
+          closed += 1;
+        } catch {
+        }
+      }
+      return json({ closed });
     }
     if (url.pathname === "/presence") {
       if (request.method === "POST") return this.handlePresencePost(request);
@@ -79,11 +148,231 @@ export class WorkspaceHub {
     if (request.method === "GET" && url.pathname === "/status") {
       return json({
         clients: this.clients.size,
+        websockets: this.stateExt.getWebSockets?.().length ?? 0,
         backlog: [...this.clients.values()].reduce((sum, client) => sum + client.backlog, 0),
         heartbeat_ms: this.heartbeatMs(),
       });
     }
     return json({ error: { code: "not_found", message: "Unknown hub route" } }, 404);
+  }
+
+  private socketAttachment(ws: unknown): SocketAttachment | null {
+    const socket = ws as { deserializeAttachment?: () => unknown };
+    if (typeof socket.deserializeAttachment !== "function") return null;
+    try {
+      const value = socket.deserializeAttachment();
+      if (!value || typeof value !== "object") return null;
+      const record = value as Record<string, unknown>;
+      if (typeof record.handle !== "string") return null;
+      return {
+        handle: record.handle,
+        tasksOnly: record.tasksOnly === true,
+        deviceId: typeof record.deviceId === "string" ? record.deviceId : null,
+        workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : "workspace",
+        connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private workspaceFor(url: URL): string {
+    return url.searchParams.get("workspace_id")?.trim() || this.env.WORKSPACE_ID?.trim() || "workspace";
+  }
+
+  private async handleWebSocket(request: Request, url: URL): Promise<Response> {
+    const handle = normalizeHandle(url.searchParams.get("handle"));
+    if (!handle) return json({ error: { code: "invalid_handle", message: "handle is required" } }, 400);
+    const lastEventId = parseLastEventId(
+      request.headers.get("last-event-id") ?? url.searchParams.get("lastEventId"),
+    );
+    if (lastEventId === "invalid") {
+      return json(
+        { error: { code: "invalid_last_event_id", message: "Last-Event-ID must be a non-negative integer" } },
+        400,
+      );
+    }
+    const tasksOnly = url.searchParams.get("tasks_only") === "1";
+    const deviceId = optionalString(url.searchParams.get("device_id"), 120);
+    const workspaceId = this.workspaceFor(url);
+    const nowMs = Date.now();
+    const clientAddress = url.searchParams.get("client_ip")?.trim() || "unknown";
+    const rateKeys = [`handle:${handle}`, `ip:${clientAddress}`];
+    for (const key of rateKeys) {
+      const recent = (this.wsConnectionHits.get(key) ?? []).filter((at) => at > nowMs - WS_RATE_WINDOW_MS);
+      if (recent.length >= MAX_WS_CONNECTIONS_PER_WINDOW) {
+        const retryAfter = Math.max(1, Math.ceil((recent[0]! + WS_RATE_WINDOW_MS - nowMs) / 1000));
+        return new Response(
+          JSON.stringify({ error: { code: "rate_limited", message: "Too many WebSocket connection attempts" } }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+              "retry-after": String(retryAfter),
+            },
+          },
+        );
+      }
+    }
+    for (const key of rateKeys) {
+      const recent = (this.wsConnectionHits.get(key) ?? []).filter((at) => at > nowMs - WS_RATE_WINDOW_MS);
+      recent.push(nowMs);
+      this.wsConnectionHits.set(key, recent);
+    }
+
+    const jti = url.searchParams.get("jti");
+    const expRaw = url.searchParams.get("exp");
+    if (jti || expRaw) {
+      for (const [key, expiresAt] of this.consumedTickets) {
+        if (expiresAt <= nowMs) this.consumedTickets.delete(key);
+      }
+      const expSeconds = expRaw ? Number(expRaw) : NaN;
+      if (!jti || !Number.isInteger(expSeconds) || expSeconds * 1000 <= nowMs) {
+        return json({ error: { code: "ticket_expired", message: "WebSocket ticket is invalid or expired" } }, 401);
+      }
+      if (this.consumedTickets.has(jti)) {
+        return json({ error: { code: "ticket_reused", message: "WebSocket ticket has already been used" } }, 401);
+      }
+      const storedExpiry = await this.state.storage.get<number>(`ws_jti:${jti}`);
+      if (typeof storedExpiry === "number" && storedExpiry > nowMs) {
+        this.consumedTickets.set(jti, storedExpiry);
+        return json({ error: { code: "ticket_reused", message: "WebSocket ticket has already been used" } }, 401);
+      }
+      if (typeof storedExpiry === "number") {
+        await this.state.storage.delete(`ws_jti:${jti}`);
+      }
+      await this.state.storage.put(`ws_jti:${jti}`, expSeconds * 1000);
+      this.consumedTickets.set(jti, expSeconds * 1000);
+      const storedTickets = await this.state.storage.list<number>({ prefix: "ws_jti:" });
+      for (const [key, expiresAt] of storedTickets) {
+        if (expiresAt <= nowMs) await this.state.storage.delete(key);
+      }
+    }
+
+    if (typeof WebSocketPair === "undefined") {
+      return json({ error: { code: "websocket_unavailable", message: "WebSocket runtime unavailable" } }, 503);
+    }
+    const existing = (this.stateExt.getWebSockets?.(`handle:${handle}`) ?? []).length;
+    if (existing >= MAX_CLIENTS_PER_HANDLE) {
+      return json(
+        { error: { code: "too_many_streams", message: "Too many concurrent streams for this handle" } },
+        429,
+      );
+    }
+
+    const pair = new WebSocketPair();
+    const client = pair[0] as unknown as WebSocket;
+    const server = pair[1] as unknown as WebSocket;
+    const tags = [`handle:${handle}`, ...(deviceId ? [`device:${deviceId}`] : []), tasksOnly ? "tasks" : "full"];
+    if (typeof this.stateExt.acceptWebSocket !== "function") {
+      return json({ error: { code: "websocket_unavailable", message: "Hibernatable WebSockets unavailable" } }, 503);
+    }
+    this.stateExt.acceptWebSocket(server, tags);
+    (
+      server as unknown as { serializeAttachment?: (value: unknown) => void }
+    ).serializeAttachment?.({
+      handle,
+      tasksOnly,
+      deviceId,
+      workspaceId,
+      connectedAt: nowMs,
+    } satisfies SocketAttachment);
+
+    let cursor = lastEventId ?? 0;
+    this.replaying.add(server);
+    this.replayBuffers.set(server, []);
+    if (!tasksOnly) {
+      for (;;) {
+        const page =
+          lastEventId === null
+            ? await this.env.DB.prepare(
+                `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
+                   FROM messages
+                  WHERE workspace_id = ? AND to_handle = ? AND status = 'unread' AND seq > ?
+                  ORDER BY seq ASC
+                  LIMIT ?`,
+              )
+                .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
+                .all<MessageRow>()
+            : await this.env.DB.prepare(
+                `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
+                   FROM messages
+                  WHERE workspace_id = ? AND to_handle = ? AND seq > ?
+                  ORDER BY seq ASC
+                  LIMIT ?`,
+              )
+                .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
+                .all<MessageRow>();
+        const rows = page.results ?? [];
+        for (const message of rows) {
+          server.send(
+            JSON.stringify({ event: "message", id: message.seq, data: messagePayload(message) }),
+          );
+          cursor = message.seq;
+        }
+        if (rows.length < REPLAY_LIMIT) break;
+      }
+    }
+    server.send(JSON.stringify({ event: "ready", replayed_through: cursor }));
+    this.replaying.delete(server);
+    const buffered = this.replayBuffers.get(server) ?? [];
+    this.replayBuffers.delete(server);
+    const sentSeqs = new Set<number>();
+    for (const item of buffered) {
+      if (typeof item.seq === "number") {
+        if (item.seq <= cursor || sentSeqs.has(item.seq)) continue;
+        sentSeqs.add(item.seq);
+      }
+      try {
+        server.send(item.frame);
+      } catch {
+      }
+    }
+    try {
+      return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+    } catch {
+      const fallback = {
+        status: 101,
+        ok: false,
+        headers: new Headers(),
+        webSocket: client,
+        body: null,
+      };
+      return fallback as unknown as Response;
+    }
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    const attachment = this.socketAttachment(ws);
+    if (attachment && attachment.connectedAt > 0 && Date.now() - attachment.connectedAt > WS_MAX_LIFETIME_MS) {
+      try {
+        ws.close(4002, "session expired");
+      } catch {
+      }
+      return;
+    }
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    if (text === "ping") {
+      try {
+        ws.send("pong");
+      } catch {
+      }
+    }
+  }
+
+  webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean?: boolean): void {
+    try {
+      ws.close(code, reason);
+    } catch {
+    }
+  }
+
+  webSocketError(ws: WebSocket, _error: unknown): void {
+    try {
+      ws.close(1011, "socket error");
+    } catch {
+    }
   }
 
   private heartbeatMs(): number {
@@ -92,22 +381,26 @@ export class WorkspaceHub {
     return Math.floor(parsed);
   }
 
+  private sseMaxLifetimeMs(): number {
+    const raw = this.env.SSE_MAX_LIFETIME_MS?.trim();
+    if (raw === undefined || raw === "") return DEFAULT_SSE_MAX_LIFETIME_MS;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_SSE_MAX_LIFETIME_MS;
+    return Math.floor(parsed);
+  }
+
   private async handleStream(request: Request, url: URL): Promise<Response> {
     const handle = normalizeHandle(url.searchParams.get("handle"));
     if (!handle) return json({ error: { code: "invalid_handle", message: "handle is required" } }, 400);
 
-    const lastEventIdRaw =
-      request.headers.get("last-event-id") ?? url.searchParams.get("lastEventId");
-    let lastEventId: number | null = null;
-    if (lastEventIdRaw !== null && lastEventIdRaw !== "") {
-      const parsed = Number(lastEventIdRaw);
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        return json(
-          { error: { code: "invalid_last_event_id", message: "Last-Event-ID must be a non-negative integer" } },
-          400,
-        );
-      }
-      lastEventId = parsed;
+    const lastEventId = parseLastEventId(
+      request.headers.get("last-event-id") ?? url.searchParams.get("lastEventId"),
+    );
+    if (lastEventId === "invalid") {
+      return json(
+        { error: { code: "invalid_last_event_id", message: "Last-Event-ID must be a non-negative integer" } },
+        400,
+      );
     }
 
     let sameHandle = 0;
@@ -127,6 +420,7 @@ export class WorkspaceHub {
       id: crypto.randomUUID(),
       handle,
       tasksOnly: url.searchParams.get("tasks_only") === "1",
+      deviceId: optionalString(url.searchParams.get("device_id"), 120),
       writer,
       ready: false,
       pending: [],
@@ -137,7 +431,12 @@ export class WorkspaceHub {
     this.clients.set(client.id, client);
     this.ensureHeartbeat();
 
+    let lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
+      if (lifetimeTimer !== undefined) {
+        clearTimeout(lifetimeTimer);
+        lifetimeTimer = undefined;
+      }
       if (client.dropped) return;
       client.dropped = true;
       this.clients.delete(client.id);
@@ -150,8 +449,10 @@ export class WorkspaceHub {
 
     request.signal.addEventListener("abort", cleanup);
     void writer.closed.then(cleanup, cleanup);
+    lifetimeTimer = setTimeout(cleanup, this.sseMaxLifetimeMs());
 
-    this.state.waitUntil(this.replayAndAttach(client, handle, lastEventId));
+    const workspaceId = this.workspaceFor(url);
+    this.state.waitUntil(this.replayAndAttach(client, handle, lastEventId, workspaceId));
 
     return new Response(readable, {
       status: 200,
@@ -168,6 +469,7 @@ export class WorkspaceHub {
     client: Client,
     handle: string,
     lastEventId: number | null,
+    workspaceId: string,
   ): Promise<void> {
     try {
       this.queueWrite(client, encoder.encode("retry: 3000\n\n"));
@@ -180,20 +482,20 @@ export class WorkspaceHub {
             ? await this.env.DB.prepare(
                 `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
                    FROM messages
-                  WHERE to_handle = ? AND status = 'unread' AND seq > ?
+                  WHERE workspace_id = ? AND to_handle = ? AND status = 'unread' AND seq > ?
                   ORDER BY seq ASC
                   LIMIT ?`,
               )
-                .bind(handle, cursor, REPLAY_LIMIT)
+                .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
                 .all<MessageRow>()
             : await this.env.DB.prepare(
                 `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
                    FROM messages
-                  WHERE to_handle = ? AND seq > ?
+                  WHERE workspace_id = ? AND to_handle = ? AND seq > ?
                   ORDER BY seq ASC
                   LIMIT ?`,
               )
-                .bind(handle, cursor, REPLAY_LIMIT)
+                .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
                 .all<MessageRow>();
 
         const rows = page.results ?? [];
@@ -273,6 +575,43 @@ export class WorkspaceHub {
     if (this.clients.size === 0) this.stopHeartbeat();
   }
 
+  private sendToWebSockets(event: string, data: unknown, seq?: number): number {
+    const frame = JSON.stringify({
+      event,
+      ...(seq === undefined ? {} : { id: seq }),
+      data,
+    });
+    let delivered = 0;
+    const nowMs = Date.now();
+    for (const ws of this.stateExt.getWebSockets?.() ?? []) {
+      const attachment = this.socketAttachment(ws);
+      if (!attachment) continue;
+      if (attachment.connectedAt > 0 && nowMs - attachment.connectedAt > WS_MAX_LIFETIME_MS) {
+        try {
+          ws.close(4002, "session expired");
+        } catch {
+        }
+        continue;
+      }
+      if (attachment.tasksOnly && event !== "company_tasks") continue;
+      if (event === "message") {
+        const to = (data as { to_handle?: unknown } | null)?.to_handle;
+        if (typeof to !== "string" || to !== attachment.handle) continue;
+      }
+      if (this.replaying.has(ws)) {
+        const buffer = this.replayBuffers.get(ws);
+        if (buffer) buffer.push({ frame, seq });
+        continue;
+      }
+      try {
+        ws.send(frame);
+        delivered += 1;
+      } catch {
+      }
+    }
+    return delivered;
+  }
+
   private async handleBroadcast(request: Request): Promise<Response> {
     const parsed = await readCappedJsonRecord(request, 2 * 1024 * 1024);
     if (!parsed.ok) {
@@ -291,7 +630,7 @@ export class WorkspaceHub {
         : undefined;
     const bytes = sseFrame(event, data, seq);
 
-    let delivered = 0;
+    let delivered = this.sendToWebSockets(event, data, seq);
     for (const client of [...this.clients.values()]) {
       if (client.tasksOnly && event !== "company_tasks") continue;
       if (event === "message") {
@@ -332,9 +671,16 @@ export class WorkspaceHub {
       return json({ error: { code: "invalid_status", message: "status is not a known presence state" } }, 400);
     }
     const machineId = optionalString(body.machine_id, 200);
-    if (!machineId) {
-      return json({ error: { code: "invalid_machine_id", message: "machine_id is required" } }, 400);
-    }
+    if (!machineId) return json({ error: { code: "invalid_machine_id", message: "machine_id is required" } }, 400);
+
+    const connectedAgents = Array.isArray(body.connected_agents)
+      ? body.connected_agents
+          .filter((value): value is string => typeof value === "string")
+          .map((value) => value.trim().toLowerCase())
+          .filter((value) => /^[a-z0-9][a-z0-9._-]{0,39}$/.test(value))
+          .filter((value, index, list) => list.indexOf(value) === index)
+          .slice(0, 16)
+      : undefined;
 
     const record: PresenceRow = {
       handle,
@@ -344,9 +690,41 @@ export class WorkspaceHub {
       branch: optionalString(body.branch, 500),
       active_card_id: optionalString(body.active_card_id, 200),
       updated_at: nowIso(),
+      ...(connectedAgents ? { connected_agents: connectedAgents } : {}),
     };
 
-    await this.state.storage.put(`presence:${handle}`, record);
+    const signature = JSON.stringify([
+      record.machine_id,
+      record.status,
+      record.repo,
+      record.branch,
+      record.active_card_id,
+      record.connected_agents ?? null,
+    ]);
+    const nowMs = Date.now();
+    let previous = this.presenceWrites.get(handle);
+    if (!previous) {
+      const existing = await this.state.storage.get<PresenceRow>(`presence:${handle}`);
+      if (existing && typeof existing.updated_at === "string") {
+        const existingSignature = JSON.stringify([
+          existing.machine_id,
+          existing.status,
+          existing.repo ?? null,
+          existing.branch ?? null,
+          existing.active_card_id ?? null,
+          existing.connected_agents ?? null,
+        ]);
+        const existingAt = Date.parse(existing.updated_at);
+        if (Number.isFinite(existingAt)) {
+          previous = { at: existingAt, signature: existingSignature };
+          this.presenceWrites.set(handle, previous);
+        }
+      }
+    }
+    if (!previous || previous.signature !== signature || nowMs - previous.at >= PRESENCE_WRITE_INTERVAL_MS) {
+      await this.state.storage.put(`presence:${handle}`, record);
+      this.presenceWrites.set(handle, { at: nowMs, signature });
+    }
     this.broadcastLocal("presence", record);
     return json({ presence: record });
   }
@@ -376,6 +754,7 @@ export class WorkspaceHub {
 
   private broadcastLocal(event: string, data: unknown): void {
     const bytes = sseFrame(event, data);
+    this.sendToWebSockets(event, data);
     for (const client of [...this.clients.values()]) {
       if (client.tasksOnly) continue;
       this.deliver(client, bytes, undefined);

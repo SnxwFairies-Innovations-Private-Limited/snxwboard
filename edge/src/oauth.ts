@@ -8,6 +8,7 @@ import {
   clearSessionCookieHeader,
   constantTimeEqual,
   identityForEmail,
+  identityForWorkspaceEmail,
   parseBearer,
   parseCookieValue,
   sha256Hex,
@@ -64,7 +65,7 @@ function decodeJwtPayload(token: string): Record<string, unknown> | null {
   }
 }
 
-function webAppOrigin(env: Env): string {
+export function webAppOrigin(env: Env): string {
   const configured = env.WEB_APP_URL?.trim().replace(/\/+$/, "");
   if (configured && /^https?:\/\//i.test(configured)) return configured;
   return isSnxwboxStaging(env) ? "https://snxwbox.snxwboard.app" : "https://snxwboard.app";
@@ -99,8 +100,12 @@ function providerCredentials(env: Env, provider: OAuthProvider): { clientId: str
   return { clientId, clientSecret };
 }
 
+function isHostedMultiTenant(env: Env): boolean {
+  return env.HOSTED_MULTI_TENANT?.trim().toLowerCase() === "true";
+}
+
 function oauthConfigError(env: Env, provider: OAuthProvider): { code: string; message: string } | null {
-  if (getOwnerEmails(env).length === 0) {
+  if (!isHostedMultiTenant(env) && getOwnerEmails(env).length === 0) {
     return { code: "oauth_not_configured", message: "OWNER_EMAILS is not configured; OAuth sign-in is disabled" };
   }
   if (!env.SESSION_SECRET?.trim()) {
@@ -127,15 +132,16 @@ function randomState(): string {
 }
 
 async function signState(secret: string, payload: OAuthStatePayload): Promise<string> {
-  return signCookieValue(JSON.stringify(payload), secret);
+  return signCookieValue(JSON.stringify({ ...payload, typ: "oauth-state" }), secret, "oauth-state");
 }
 
 async function readState(secret: string, value: string | null): Promise<OAuthStatePayload | null> {
   if (!value) return null;
-  const text = await verifyCookieValue(value, secret);
+  const text = await verifyCookieValue(value, secret, "oauth-state");
   if (!text) return null;
   try {
-    const parsed = JSON.parse(text) as Partial<OAuthStatePayload>;
+    const parsed = JSON.parse(text) as Partial<OAuthStatePayload> & { typ?: unknown };
+    if (parsed.typ !== "oauth-state") return null;
     if (
       typeof parsed.state !== "string" ||
       (parsed.provider !== "google" && parsed.provider !== "github") ||
@@ -165,13 +171,16 @@ function defaultHandle(email: string): string {
   return `@${cleaned || "user"}`;
 }
 
-async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | null> {
-  const existing = await identityForEmail(env.DB, email);
-  if (existing) return existing;
-  const owners = getOwnerEmails(env);
-  const primary = email === owners[0];
-  const role = primary ? "owner" : "admin";
+function workspaceSlugFor(email: string): string {
+  const local = (email.split("@")[0] ?? "workspace")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return `${local || "workspace"}-${crypto.randomUUID().slice(0, 8)}`;
+}
 
+async function uniqueHandleFor(env: Env, email: string): Promise<string> {
   const base = defaultHandle(email);
   let handle = base;
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -181,14 +190,88 @@ async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | 
     if (!taken) break;
     handle = `${base}-${crypto.randomUUID().slice(0, 6)}`.slice(0, 64);
   }
+  return handle;
+}
+
+async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | null> {
+  const owners = getOwnerEmails(env);
+  const isOwnerList = owners.includes(email);
   const now = nowIso();
-  try {
-    await env.DB.prepare(
-      `INSERT INTO identities (id, handle, email, display_name, role, board_view, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'full', ?, ?)`,
+  if (isOwnerList) {
+    const ownerRole = email === owners[0] ? "owner" : "admin";
+    const existingRow = await env.DB.prepare(
+      "SELECT id, email_verified_at FROM identities WHERE email = ? AND workspace_id = 'workspace'",
     )
-      .bind(newId("idn"), handle, email, email.split("@")[0] ?? null, role, now, now)
-      .run();
+      .bind(email)
+      .first<{ id: string; email_verified_at: string | null }>();
+    if (existingRow) {
+      const firstVerification = existingRow.email_verified_at === null;
+      const statements = [
+        env.DB.prepare(
+          `UPDATE identities SET email_verified_at = NULL
+            WHERE email = ? AND workspace_id <> 'workspace' AND email_verified_at IS NOT NULL`,
+        ).bind(email),
+        env.DB.prepare(
+          `UPDATE identities
+              SET email_verified_at = ?, role = ?, updated_at = ?${firstVerification ? ", token_hash = NULL" : ""}
+            WHERE id = ? AND workspace_id = 'workspace'`,
+        ).bind(now, ownerRole, now, existingRow.id),
+      ];
+      if (firstVerification) {
+        statements.push(
+          env.DB.prepare("DELETE FROM identity_sessions WHERE identity_id = ?").bind(existingRow.id),
+          env.DB.prepare("DELETE FROM identity_invites WHERE identity_id = ?").bind(existingRow.id),
+        );
+      }
+      await env.DB.batch(statements);
+      return identityForWorkspaceEmail(env.DB, email, "workspace");
+    }
+    const handle = await uniqueHandleFor(env, email);
+    const identityId = newId("idn");
+    try {
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE identities SET email_verified_at = NULL
+            WHERE email = ? AND workspace_id <> 'workspace' AND email_verified_at IS NOT NULL`,
+        ).bind(email),
+        env.DB.prepare(
+          `INSERT INTO identities
+             (id, handle, email, display_name, role, board_view, workspace_id, email_verified_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'full', 'workspace', ?, ?, ?)`,
+        ).bind(identityId, handle, email, email.split("@")[0] ?? null, ownerRole, now, now, now),
+      ]);
+    } catch {
+      const raced = await identityForWorkspaceEmail(env.DB, email, "workspace");
+      if (raced) return raced;
+      return null;
+    }
+    return identityForWorkspaceEmail(env.DB, email, "workspace");
+  }
+  if (!isHostedMultiTenant(env)) return null;
+  const existing = await identityForEmail(env.DB, email);
+  if (existing) return existing;
+  const handle = await uniqueHandleFor(env, email);
+  const identityId = newId("idn");
+  const workspaceId = newId("ws");
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO workspaces (id, slug, name, owner_identity_id, sandbox_enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)`,
+      ).bind(
+        workspaceId,
+        workspaceSlugFor(email),
+        `${email.split("@")[0] || "My"} workspace`,
+        identityId,
+        now,
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO identities
+           (id, handle, email, display_name, role, board_view, workspace_id, email_verified_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'owner', 'full', ?, ?, ?, ?)`,
+      ).bind(identityId, handle, email, email.split("@")[0] ?? null, workspaceId, now, now, now),
+    ]);
   } catch {
     const raced = await identityForEmail(env.DB, email);
     if (raced) return raced;
@@ -201,13 +284,14 @@ async function sessionCookieFor(env: Env, identity: Identity, email: string): Pr
   const secret = env.SESSION_SECRET?.trim();
   if (!secret) return null;
   const payload = {
+    typ: "session",
     sub: identity.id,
     email: identity.email ?? email,
     handle: identity.handle,
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
-  const token = await signCookieValue(JSON.stringify(payload), secret);
+  const token = await signCookieValue(JSON.stringify(payload), secret, "session");
   return buildCookieHeader(SESSION_COOKIE_NAME, token, SESSION_TTL_SECONDS, "None");
 }
 
@@ -389,7 +473,8 @@ function providerCallback(provider: OAuthProvider) {
     }
     const email = exchanged.email;
     const allowed = getOwnerEmails(c.env);
-    if (!allowed.includes(email)) {
+    const hosted = isHostedMultiTenant(c.env);
+    if (!hosted && !allowed.includes(email)) {
       return jsonError(c, 403, "email_not_allowed", "This email is not allowed to sign in");
     }
     const identity = await ensureOAuthIdentity(c.env, email);
@@ -400,7 +485,8 @@ function providerCallback(provider: OAuthProvider) {
       actor: identity.handle,
       action: "auth.oauth_login",
       subject: provider,
-      detail: { email },
+      detail: { email, workspace_id: identity.workspace_id },
+      workspace_id: identity.workspace_id,
     }).run();
     return redirectWithCookie(`${webAppOrigin(c.env)}${stored.next}`, [
       sessionCookie,
@@ -424,6 +510,13 @@ export function handleAuthMe(c: Context<AppEnv>): Response {
     role: identity.role,
     board_view: identity.board_view,
     person: identity.person,
+    workspace_id: identity.workspace_id,
+    device_id: identity.device_id ?? null,
+    device_name: identity.device_name ?? null,
+    machine_id: identity.machine_id,
+    mcp_url: "https://mcp.snxwboard.app",
+    hosted_multi_tenant: isHostedMultiTenant(c.env),
+    auth_method: identity.auth_method ?? null,
   });
 }
 

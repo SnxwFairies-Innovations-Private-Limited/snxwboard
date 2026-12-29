@@ -40,8 +40,10 @@ func init() {
 const usage = `snxw — local event daemon for coding agents
 
 usage:
+  snxw login               connect this machine to snxwboard without copying secrets
+  snxw logout              forget the saved cloud connection for this machine
   snxw up                  run the daemon in the foreground (HTTP API, UI, POST /mcp)
-  snxw status              print daemon health
+  snxw status              print daemon health and cloud connection status
   snxw open                open the board in your browser, signed in
   snxw token               print the auth token
   snxw emit <kind> [json]  post an event to the daemon
@@ -69,7 +71,7 @@ environment:
   XDG_CONFIG_HOME          base config dir for OpenCode ($XDG_CONFIG_HOME/opencode)
   OPENCODE_SERVER_URL      opencode serve URL required to stream live OpenCode sessions over SSE
   OPENCODE_SERVER_PASSWORD optional bearer token for OPENCODE_SERVER_URL
-  SNXW_CLOUD_URL           hosted control plane URL (optional; all 5 cloud vars required)
+  SNXW_CLOUD_URL           hosted control plane URL (saved by snxw login in cloud.env; env overrides)
   SNXW_CLOUD_TOKEN         bearer token for presence, inbox stream and message ack
   SNXW_OPS_SECRET          HMAC-SHA256 secret for POST /v1/ops/events
   SNXW_HANDLE              agent handle on the control plane (e.g. @builder-1)
@@ -89,6 +91,10 @@ func run(args []string) error {
 		return nil
 	}
 	switch args[0] {
+	case "login":
+		return runLogin(args[1:])
+	case "logout":
+		return runLogout()
 	case "up":
 		return runUp()
 	case "status":
@@ -152,16 +158,19 @@ func runUp() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if cloudCfg := cloudsync.ConfigFromEnv(); cloudCfg.Enabled() {
+	if cloudCfg := cloudsync.LoadConfig(cfg.Dir); cloudCfg.Enabled() {
 		bridge = cloudsync.New(cloudCfg, cloudsync.Options{
-			Sessions: srv.SessionsSnapshot,
+			Sessions: func(ctx context.Context) ([]fold.Session, error) {
+				return srv.SessionsSnapshot(ctx)
+			},
 			Ingest: func(_ context.Context, ev store.Event) error {
 				if !srv.EnqueueEvent(ev) {
 					return errors.New("ingest buffer full")
 				}
 				return nil
 			},
-			Logger: logger,
+			ConnectedAgents: connectedAgentNames,
+			Logger:          logger,
 		})
 		bridge.Start(ctx)
 		defer bridge.Stop()
@@ -208,6 +217,12 @@ func runStatus() error {
 		return errors.New("daemon unhealthy")
 	}
 	fmt.Printf("ok snxw %s (%s)\n", health.Version, cfg.Addr)
+	cloudCfg := cloudsync.LoadConfig(cfg.Dir)
+	if cloudCfg.Enabled() {
+		fmt.Printf("cloud: %s @ %s\n", cloudCfg.Handle, cloudCfg.CloudURL)
+	} else {
+		fmt.Println("cloud: not connected (run snxw login)")
+	}
 	return nil
 }
 

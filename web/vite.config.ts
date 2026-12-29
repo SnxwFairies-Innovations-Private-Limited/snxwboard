@@ -9,6 +9,7 @@ function strictCspPlugin(): Plugin {
     name: 'snxwboard-strict-csp',
     apply: 'build',
     transformIndexHtml(html) {
+      if (html.includes('http-equiv="Content-Security-Policy"')) return html;
       const meta = `    <meta http-equiv="Content-Security-Policy" content="${PRODUCTION_CSP_META}" />`;
       return html.replace('<head>', `<head>\n${meta}`);
     },

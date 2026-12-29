@@ -120,7 +120,7 @@ describe("schedules", () => {
     ).toBeTruthy();
   });
 
-  it("bounds each scheduled tick to at most 20 due schedules and only writes board messages", async () => {
+  it("caps each workspace fairly per tick and only writes board messages", async () => {
     const { env, db } = createTestContext();
     await seedIdentity(db, "@owner", "owner");
     await seedIdentity(db, "@agent", "builder");
@@ -128,24 +128,35 @@ describe("schedules", () => {
     const now = new Date().toISOString();
     const insert = db.db.prepare(
       `INSERT INTO schedules
-         (id, name, cron, from_handle, to_handle, command, body, enabled, next_run_at, last_run_at, created_by, created_at, updated_at)
-       VALUES (?, ?, '0 * * * *', '@owner', '@agent', NULL, ?, 1, '2026-11-25T10:00:00.000Z', NULL, '@owner', ?, ?)`,
+         (id, workspace_id, name, cron, from_handle, to_handle, command, body, enabled, next_run_at, last_run_at, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, '0 * * * *', '@owner', '@agent', NULL, ?, 1, '2026-11-25T10:00:00.000Z', NULL, '@owner', ?, ?)`,
     );
     for (let i = 1; i <= 25; i += 1) {
-      insert.run(`sch_bulk_${i}`, `bulk-${i}`, `msg-${i}`, now, now);
+      insert.run(`sch_bulk_${i}`, "workspace", `bulk-${i}`, `msg-${i}`, now, now);
+    }
+    db.db
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, sandbox_enabled, created_at, updated_at) VALUES ('ws_other','other','Other',0,?,?)",
+      )
+      .run(now, now);
+    for (let i = 1; i <= 12; i += 1) {
+      insert.run(`sch_other_${i}`, "ws_other", `other-${i}`, `other-msg-${i}`, now, now);
     }
 
     const tick = new Date("2026-11-25T10:00:30.000Z");
     const first = await runDueSchedules(env, tick);
-    expect(first.fired).toBe(20);
-    expect(db.query("SELECT seq FROM messages")).toHaveLength(20);
+    expect(first.fired).toBe(10);
+    expect(db.query("SELECT seq FROM messages WHERE workspace_id = 'workspace'")).toHaveLength(5);
+    expect(db.query("SELECT seq FROM messages WHERE workspace_id = 'ws_other'")).toHaveLength(5);
 
-    await worker.scheduled(
-      { cron: "* * * * *", scheduledTime: tick.getTime(), noRetry() {} } as unknown as ScheduledController,
-      env,
-      { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
-    );
-    expect(db.query("SELECT seq FROM messages")).toHaveLength(25);
+    for (let run = 0; run < 4; run += 1) {
+      await worker.scheduled(
+        { cron: "* * * * *", scheduledTime: tick.getTime(), noRetry() {} } as unknown as ScheduledController,
+        env,
+        { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
+      );
+    }
+    expect(db.query("SELECT seq FROM messages")).toHaveLength(37);
 
     expect(db.query("SELECT id FROM cards")).toHaveLength(0);
     expect(db.query("SELECT id FROM standards")).toHaveLength(0);
