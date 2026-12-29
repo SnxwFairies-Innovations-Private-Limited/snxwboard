@@ -32,6 +32,21 @@ jobs:
           bun-version: "1.4.5"
       - name: Install edge dependencies
         run: bun install --cwd edge --frozen-lockfile
+      - name: Record D1 Time Travel bookmark
+        id: d1-bookmark
+        working-directory: edge
+        run: |
+          set -euo pipefail
+          info_file="${RUNNER_TEMP}/d1-time-travel-info.json"
+          bunx wrangler d1 time-travel info snxwboard --json > "$info_file"
+          bookmark="$(jq -r '.bookmark // empty' "$info_file")"
+          if [ -z "$bookmark" ]; then
+            echo "::error::No D1 Time Travel bookmark returned before migration"
+            exit 1
+          fi
+          echo "D1 Time Travel bookmark before migration: ${bookmark}"
+          echo "D1_PRE_MIGRATION_BOOKMARK=${bookmark}" >> "$GITHUB_ENV"
+          echo "D1 Time Travel bookmark before migration: \`${bookmark}\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Migrate D1 (remote)
         working-directory: edge
         run: bun run db:migrate:remote
@@ -54,6 +69,8 @@ jobs:
         if: failure() && steps.smoke.outcome == 'failure'
         working-directory: edge
         run: |
+          bookmark="${D1_PRE_MIGRATION_BOOKMARK:-unavailable}"
           echo "::warning::Smoke check failed; rolling the Worker back to the previous version."
+          echo "::warning::The database is NOT rolled back. Migration 0007 changed unique keys, so Workers older than it fail on GitHub webhooks and digest writes against the new schema. A human must fix forward or restore the database using the recorded Time Travel bookmark (${bookmark})."
           bunx wrangler rollback --message "auto-rollback: failed /health after deploy ${GITHUB_SHA}" || {
             echo "::error::Automatic rollback failed. Needs a human now."; exit 1; }

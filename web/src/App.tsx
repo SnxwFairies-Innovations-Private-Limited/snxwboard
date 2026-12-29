@@ -545,14 +545,15 @@ export function App(props: AppProps) {
 
     const hasToken = sessionToken.trim().length > 0;
 
-    void Promise.all([
+    let snapshotGeneration = 0;
+    const loadSnapshot = (generation: number): void => void Promise.all([
       client.getCardsWithMeta(),
       client.getPresence(),
       client.getStandards(),
       client.getSchedules(),
     ])
       .then(([cardRes, nextPresence, nextStandards, nextSchedules]) => {
-        if (cancelled) return;
+        if (cancelled || generation !== snapshotGeneration) return;
         setCards(cardRes.cards);
         setWipCap(cardRes.wip_cap);
         setPresence(nextPresence);
@@ -570,7 +571,7 @@ export function App(props: AppProps) {
           client.getStandup(24),
           client.listRuns({ limit: 100 }),
         ]).then((settled) => {
-          if (cancelled) return;
+          if (cancelled || generation !== snapshotGeneration) return;
           if (settled[0].status === 'fulfilled' && Array.isArray(settled[0].value)) setOpsEvents(settled[0].value);
           if (settled[1].status === 'fulfilled' && Array.isArray(settled[1].value)) setOpsDigests(settled[1].value);
           if (settled[2].status === 'fulfilled' && settled[2].value) setFactorySummary(settled[2].value);
@@ -587,7 +588,7 @@ export function App(props: AppProps) {
         });
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || generation !== snapshotGeneration) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           if (hasToken) {
             setStreamStatus('auth_error');
@@ -597,15 +598,25 @@ export function App(props: AppProps) {
             setAuthPhase('unauthenticated');
           }
         } else {
-          setStreamStatus('closed');
+          if (generation === 0) setStreamStatus('closed');
           showToast('Could not reach edge API. Verify URL and CORS settings.');
         }
       });
+    loadSnapshot(snapshotGeneration);
 
+    let wasConnected = false;
+    let dropped = false;
     const sub = client.subscribeInboxStream({
       handle: activeHandle,
       onStatusChange: (status) => {
         if (cancelled) return;
+        if (status !== 'connected') {
+          dropped = wasConnected;
+        } else {
+          if (dropped) loadSnapshot(++snapshotGeneration);
+          wasConnected = true;
+          dropped = false;
+        }
         setStreamStatus(status);
         if (status === 'auth_error' || status === 'connected') void onSessionCheck?.();
       },

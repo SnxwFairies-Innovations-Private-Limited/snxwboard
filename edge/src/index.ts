@@ -1948,7 +1948,11 @@ async function scheduled(event: ScheduledController, env: Env, _ctx: ExecutionCo
     for (let batch = 0; batch < 25; batch += 1) {
       const result = await env.DB.prepare(
         `DELETE FROM ops_events
-          WHERE seq IN (SELECT seq FROM ops_events WHERE received_at < ? LIMIT 1000)`,
+          WHERE seq IN (
+            SELECT seq FROM ops_events
+             WHERE workspace_id <> 'workspace' AND received_at < ?
+             LIMIT 1000
+          )`,
       )
         .bind(retentionCutoff)
         .run();

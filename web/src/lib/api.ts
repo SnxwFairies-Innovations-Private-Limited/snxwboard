@@ -1299,11 +1299,16 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
         let settled = false;
         let openTimer: ReturnType<typeof setTimeout> | undefined;
         let pingTimer: ReturnType<typeof setInterval> | undefined;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearTimers = () => {
+          if (openTimer !== undefined) clearTimeout(openTimer);
+          if (pingTimer !== undefined) clearInterval(pingTimer);
+          if (idleTimer !== undefined) clearTimeout(idleTimer);
+        };
         const finish = (authError = false) => {
           if (settled) return;
           settled = true;
-          if (openTimer !== undefined) clearTimeout(openTimer);
-          if (pingTimer !== undefined) clearInterval(pingTimer);
+          clearTimers();
           if (activeSocket === ws) activeSocket = null;
           try {
             ws.close();
@@ -1311,10 +1316,21 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
           }
           resolve({ opened, authRejected: authError });
         };
+        const noteActivity = () => {
+          if (idleTimer !== undefined) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            try {
+              ws.send('ping');
+            } catch {
+            }
+            idleTimer = setTimeout(() => finish(), 10_000);
+          }, 50_000);
+        };
         openTimer = setTimeout(() => {
           if (!opened) finish();
         }, 5000);
         ws.onopen = () => {
+          if (settled) return;
           if (closed || controller.signal.aborted) {
             finish();
             return;
@@ -1323,6 +1339,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
           if (openTimer !== undefined) clearTimeout(openTimer);
           retries = 0;
           options.onStatusChange?.('connected');
+          noteActivity();
           pingTimer = setInterval(() => {
             try {
               ws.send('ping');
@@ -1331,7 +1348,8 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
           }, 25000);
         };
         ws.onmessage = (event: MessageEvent) => {
-          if (closed || controller.signal.aborted) return;
+          if (settled || closed || controller.signal.aborted) return;
+          noteActivity();
           if (typeof event.data !== 'string') return;
           let frame: unknown;
           try {

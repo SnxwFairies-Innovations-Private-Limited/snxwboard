@@ -147,7 +147,7 @@ export function DevicesPanel({ client, apiUrl, authMode }: DevicesPanelProps) {
         <p role="status" className="text-ink-muted text-xs">
           Loading connected devices…
         </p>
-      ) : devices.length === 0 ? (
+      ) : devices.length === 0 && !error ? (
         <div className="surface-panel rounded-2xl border border-dashed p-5 text-center">
           <p className="text-ink-muted text-xs">No devices connected yet. Run snxw login on any machine.</p>
         </div>

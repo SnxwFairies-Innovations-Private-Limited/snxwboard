@@ -302,11 +302,11 @@ x-ops-signature: sha256=<hex hmac>
 content-encoding: identity | gzip
 ```
 
-The preferred signature is `HMAC-SHA256(secret, "<timestamp>." + rawBody)` over the timestamp and
-bytes as sent (the gzip bytes when compressed), binding the timestamp to the signature. Raw-body
-`HMAC-SHA256(secret, rawBody)` is also accepted for wire-contract compatibility. The timestamp must
-be within 300 seconds (past or future). Bodies are capped at 1 MB before and after inflation, and
-the cap is enforced while streaming the request, not after buffering it.
+The only accepted signature is `HMAC-SHA256(secret, "<timestamp>." + rawBody)` over the timestamp
+and bytes as sent (the gzip bytes when compressed), binding the timestamp to the signature.
+Signatures over `rawBody` alone are rejected. The timestamp must be within 300 seconds (past or
+future). Bodies are capped at 1 MB before and after inflation, and the cap is enforced while
+streaming the request, not after buffering it.
 
 Event ids are unique. When a sender omits an id, one is derived from the decompressed body and the
 event's position, so a re-delivery inside the window is idempotent. All inserted events from one
@@ -364,8 +364,9 @@ guarded on the exact post-update version, so a lost race produces no audit row r
   backlog; a reader that stops draining is evicted instead of blocking a `POST`.
 - Cron processes at most 20 schedules per minute, and ops ingest broadcasts one batched frame per
   request, both to stay inside the Free plan's per-invocation subrequest budget.
-- `messages`, `ops_events` and `audit_events` are append-only. Add a retention job (or a scheduled
-  `DELETE`) before the 5 GB D1 limit matters for your workspace.
+- `messages` and `audit_events` are append-only. The hourly Cron pass deletes `ops_events` older
+  than 30 days for every workspace except the original `workspace`, whose history is kept. Add a
+  retention job (or a scheduled `DELETE`) for the rest before the 5 GB D1 limit matters.
 - `bun run deploy:dry` bundles the Worker without contacting Cloudflare.
 
 ---
@@ -385,7 +386,7 @@ bun run deploy:dry      # wrangler deploy --dry-run
 (`iss`, `aud`, `exp`, `nbf`, key rotation, misconfiguration and malformed claim fail-closed),
 builder self-approval and role-based decision `403`, observer read-only enforcement (including
 message acks), `done`-card creation/lease protection, null-creator schedule delete protection,
-HMAC bad signature and past/future stale replay `401`, raw-body and prefixed signatures,
+HMAC bad signature and past/future stale replay `401`, raw-body signatures rejected and timestamp-prefixed signatures accepted,
 idempotency without an id, streaming body caps with lying `Content-Length` on REST, MCP and ops,
 SQL parameterisation and `LIKE` wildcard escaping, non-leakage of tokens/hashes/secrets across all
 responses, concurrent per-handle SSE isolation and newline-safe framing, unread replay and
