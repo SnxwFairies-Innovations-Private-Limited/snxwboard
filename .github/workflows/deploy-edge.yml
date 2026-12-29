@@ -71,6 +71,6 @@ jobs:
         run: |
           bookmark="${D1_PRE_MIGRATION_BOOKMARK:-unavailable}"
           echo "::warning::Smoke check failed; rolling the Worker back to the previous version."
-          echo "::warning::The database is NOT rolled back. Migration 0007 changed unique keys, so older Workers fail on GitHub webhooks and digest writes against the new schema. A human must fix forward or restore the database using the recorded Time Travel bookmark (${bookmark})."
+          echo "::warning::The database is NOT rolled back. Migration 0007 changed unique keys, so Workers older than it fail on GitHub webhooks and digest writes against the new schema. A human must fix forward or restore the database using the recorded Time Travel bookmark (${bookmark})."
           bunx wrangler rollback --message "auto-rollback: failed /health after deploy ${GITHUB_SHA}" || {
             echo "::error::Automatic rollback failed. Needs a human now."; exit 1; }

@@ -414,12 +414,13 @@ describe('Hibernatable WebSocket inbox transport', () => {
       );
       const statuses: string[] = [];
       const client = new SnxwBoardClient({ baseUrl: 'https://api.example.com', token: 'placeholder-token' });
+      const events: string[] = [];
       const sub = client.subscribeInboxStream({
         handle: '@owner',
         reconnectDelayMs: 1000,
         maxReconnectDelayMs: 1000,
         maxRetries: 3,
-        onEvent: () => undefined,
+        onEvent: (event) => events.push(event.event),
         onStatusChange: (status) => statuses.push(status),
       });
       await vi.advanceTimersByTimeAsync(0);
@@ -429,7 +430,7 @@ describe('Hibernatable WebSocket inbox transport', () => {
       expect(statuses).toContain('connected');
 
       await vi.advanceTimersByTimeAsync(50_000);
-      expect(first.sent.filter((item) => item === 'ping')).toHaveLength(2);
+      expect(first.sent.filter((item) => item === 'ping')).toHaveLength(3);
       expect(first.closed).toBe(false);
 
       first.onmessage?.({ data: 'pong' });
@@ -438,6 +439,8 @@ describe('Hibernatable WebSocket inbox transport', () => {
 
       await vi.advanceTimersByTimeAsync(31_000);
       expect(first.closed).toBe(true);
+      first.onmessage?.({ data: JSON.stringify({ event: 'message', data: {} }) });
+      expect(events).toEqual([]);
 
       await vi.advanceTimersByTimeAsync(1_100);
       expect(FakeSocket.instances.length).toBeGreaterThanOrEqual(2);

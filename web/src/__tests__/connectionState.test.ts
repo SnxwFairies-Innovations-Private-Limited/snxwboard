@@ -142,6 +142,7 @@ describe('App connection/auth states', () => {
     const respond = (body: unknown): Response =>
       new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     const calls: Record<string, number> = {};
+    let failCards = false;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -151,6 +152,7 @@ describe('App connection/auth states', () => {
         }
         const path = new URL(url).pathname;
         calls[path] = (calls[path] ?? 0) + 1;
+        if (path === '/v1/cards' && failCards) throw new TypeError('offline');
         if (path === '/v1/cards') return respond({ cards: [] });
         if (path === '/v1/presence') return respond({ presence: [] });
         if (path === '/v1/runs') return respond({ runs: [] });
@@ -203,5 +205,22 @@ describe('App connection/auth states', () => {
     expect(calls['/v1/cards']).toBe(2);
     expect(calls['/v1/presence']).toBe(2);
     expect(calls['/v1/runs']).toBe(2);
-  });
+
+    failCards = true;
+    await act(async () => {
+      FakeSocket.instances[1]!.onclose?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1700));
+    });
+    await act(async () => {
+      FakeSocket.instances.at(-1)!.onopen?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(calls['/v1/cards']).toBe(3);
+    expect(container.textContent).toContain('Could not reach edge API');
+    expect(container.textContent).not.toContain('Offline');
+  }, 10_000);
 });

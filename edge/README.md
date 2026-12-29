@@ -364,8 +364,9 @@ guarded on the exact post-update version, so a lost race produces no audit row r
   backlog; a reader that stops draining is evicted instead of blocking a `POST`.
 - Cron processes at most 20 schedules per minute, and ops ingest broadcasts one batched frame per
   request, both to stay inside the Free plan's per-invocation subrequest budget.
-- `messages`, `ops_events` and `audit_events` are append-only. Add a retention job (or a scheduled
-  `DELETE`) before the 5 GB D1 limit matters for your workspace.
+- `messages` and `audit_events` are append-only. The hourly Cron pass deletes `ops_events` older
+  than 30 days for every workspace except the original `workspace`, whose history is kept. Add a
+  retention job (or a scheduled `DELETE`) for the rest before the 5 GB D1 limit matters.
 - `bun run deploy:dry` bundles the Worker without contacting Cloudflare.
 
 ---

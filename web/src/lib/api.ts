@@ -1318,12 +1318,19 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
         };
         const noteActivity = () => {
           if (idleTimer !== undefined) clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => finish(), 60_000);
+          idleTimer = setTimeout(() => {
+            try {
+              ws.send('ping');
+            } catch {
+            }
+            idleTimer = setTimeout(() => finish(), 10_000);
+          }, 50_000);
         };
         openTimer = setTimeout(() => {
           if (!opened) finish();
         }, 5000);
         ws.onopen = () => {
+          if (settled) return;
           if (closed || controller.signal.aborted) {
             finish();
             return;
@@ -1341,7 +1348,7 @@ export class SnxwBoardClient implements CompanyTasksApi, TeamApi {
           }, 25000);
         };
         ws.onmessage = (event: MessageEvent) => {
-          if (closed || controller.signal.aborted) return;
+          if (settled || closed || controller.signal.aborted) return;
           noteActivity();
           if (typeof event.data !== 'string') return;
           let frame: unknown;

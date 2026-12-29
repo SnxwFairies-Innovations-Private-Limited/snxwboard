@@ -545,80 +545,77 @@ export function App(props: AppProps) {
 
     const hasToken = sessionToken.trim().length > 0;
 
-    const loadSnapshot = () => {
-      void Promise.all([
-        client.getCardsWithMeta(),
-        client.getPresence(),
-        client.getStandards(),
-        client.getSchedules(),
-      ])
-        .then(([cardRes, nextPresence, nextStandards, nextSchedules]) => {
-          if (cancelled) return;
-          setCards(cardRes.cards);
-          setWipCap(cardRes.wip_cap);
-          setPresence(nextPresence);
-          setStandards(nextStandards);
-          setSchedules(nextSchedules);
-          void Promise.allSettled([
-            client.getOpsEvents({ limit: 80 }),
-            client.getOpsDigests(20),
-            client.getOpsSummary(24),
-            client.getShipStatus(),
-            client.getProjects(),
-            client.getNotes(),
-            client.getTemplates(),
-            client.getWorkLogs(),
-            client.getStandup(24),
-            client.listRuns({ limit: 100 }),
-          ]).then((settled) => {
-            if (cancelled) return;
-            if (settled[0].status === 'fulfilled' && Array.isArray(settled[0].value)) setOpsEvents(settled[0].value);
-            if (settled[1].status === 'fulfilled' && Array.isArray(settled[1].value)) setOpsDigests(settled[1].value);
-            if (settled[2].status === 'fulfilled' && settled[2].value) setFactorySummary(settled[2].value);
-            if (settled[3].status === 'fulfilled' && settled[3].value?.counts) setShipStatus(settled[3].value);
-            if (settled[4].status === 'fulfilled' && Array.isArray(settled[4].value)) setProjects(settled[4].value);
-            if (settled[5].status === 'fulfilled' && Array.isArray(settled[5].value)) setNotes(settled[5].value);
-            if (settled[6].status === 'fulfilled' && Array.isArray(settled[6].value)) setTemplates(settled[6].value);
-            if (settled[7].status === 'fulfilled' && Array.isArray(settled[7].value?.work_logs)) {
-              setWorkLogs(settled[7].value.work_logs);
-              setTotalWorkSeconds(settled[7].value.total_seconds);
-            }
-            if (settled[8].status === 'fulfilled' && settled[8].value) setStandup(settled[8].value);
-            if (settled[9].status === 'fulfilled' && Array.isArray(settled[9].value)) setRuns(settled[9].value);
-          });
-        })
-        .catch((err: unknown) => {
-          if (cancelled) return;
-          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-            if (hasToken) {
-              setStreamStatus('auth_error');
-              showToast('Signed out / token rejected. Check your credentials in Settings.');
-            } else {
-              setIdentity(null);
-              setAuthPhase('unauthenticated');
-            }
-          } else {
-            setStreamStatus('closed');
-            showToast('Could not reach edge API. Verify URL and CORS settings.');
+    let snapshotGeneration = 0;
+    const loadSnapshot = (generation: number): void => void Promise.all([
+      client.getCardsWithMeta(),
+      client.getPresence(),
+      client.getStandards(),
+      client.getSchedules(),
+    ])
+      .then(([cardRes, nextPresence, nextStandards, nextSchedules]) => {
+        if (cancelled || generation !== snapshotGeneration) return;
+        setCards(cardRes.cards);
+        setWipCap(cardRes.wip_cap);
+        setPresence(nextPresence);
+        setStandards(nextStandards);
+        setSchedules(nextSchedules);
+        void Promise.allSettled([
+          client.getOpsEvents({ limit: 80 }),
+          client.getOpsDigests(20),
+          client.getOpsSummary(24),
+          client.getShipStatus(),
+          client.getProjects(),
+          client.getNotes(),
+          client.getTemplates(),
+          client.getWorkLogs(),
+          client.getStandup(24),
+          client.listRuns({ limit: 100 }),
+        ]).then((settled) => {
+          if (cancelled || generation !== snapshotGeneration) return;
+          if (settled[0].status === 'fulfilled' && Array.isArray(settled[0].value)) setOpsEvents(settled[0].value);
+          if (settled[1].status === 'fulfilled' && Array.isArray(settled[1].value)) setOpsDigests(settled[1].value);
+          if (settled[2].status === 'fulfilled' && settled[2].value) setFactorySummary(settled[2].value);
+          if (settled[3].status === 'fulfilled' && settled[3].value?.counts) setShipStatus(settled[3].value);
+          if (settled[4].status === 'fulfilled' && Array.isArray(settled[4].value)) setProjects(settled[4].value);
+          if (settled[5].status === 'fulfilled' && Array.isArray(settled[5].value)) setNotes(settled[5].value);
+          if (settled[6].status === 'fulfilled' && Array.isArray(settled[6].value)) setTemplates(settled[6].value);
+          if (settled[7].status === 'fulfilled' && Array.isArray(settled[7].value?.work_logs)) {
+            setWorkLogs(settled[7].value.work_logs);
+            setTotalWorkSeconds(settled[7].value.total_seconds);
           }
+          if (settled[8].status === 'fulfilled' && settled[8].value) setStandup(settled[8].value);
+          if (settled[9].status === 'fulfilled' && Array.isArray(settled[9].value)) setRuns(settled[9].value);
         });
-    };
-    loadSnapshot();
+      })
+      .catch((err: unknown) => {
+        if (cancelled || generation !== snapshotGeneration) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          if (hasToken) {
+            setStreamStatus('auth_error');
+            showToast('Signed out / token rejected. Check your credentials in Settings.');
+          } else {
+            setIdentity(null);
+            setAuthPhase('unauthenticated');
+          }
+        } else {
+          if (generation === 0) setStreamStatus('closed');
+          showToast('Could not reach edge API. Verify URL and CORS settings.');
+        }
+      });
+    loadSnapshot(snapshotGeneration);
 
     let wasConnected = false;
-    let reloadOnConnect = false;
+    let dropped = false;
     const sub = client.subscribeInboxStream({
       handle: activeHandle,
       onStatusChange: (status) => {
         if (cancelled) return;
-        if (status === 'connected') {
-          if (reloadOnConnect) {
-            reloadOnConnect = false;
-            loadSnapshot();
-          }
+        if (status !== 'connected') {
+          dropped = wasConnected;
+        } else {
+          if (dropped) loadSnapshot(++snapshotGeneration);
           wasConnected = true;
-        } else if (wasConnected) {
-          reloadOnConnect = true;
+          dropped = false;
         }
         setStreamStatus(status);
         if (status === 'auth_error' || status === 'connected') void onSessionCheck?.();
