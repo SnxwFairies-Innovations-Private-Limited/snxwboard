@@ -83,12 +83,10 @@ main() {
     *":$BIN_DIR:"*) ;;
     *) printf 'Add %s to your PATH to run it by name.\n' "$BIN_DIR" ;;
   esac
-  printf '\nNext:\n'
-  printf '  snxw up\n'
-  printf '  snxw connect claude\n'
-  printf '  snxw connect codex\n'
-  printf '  snxw connect cursor\n'
-  printf '  snxw open\n'
+  printf '\nNext (15 seconds, zero env vars):\n'
+  printf '  snxw login     # connects this machine to snxwboard.app and auto-detects Claude/Codex/Cursor/OpenCode\n'
+  printf '  snxw up        # starts syncing live sessions & approvals\n'
+  printf '\nOr run locally without cloud sync: snxw up && snxw open\n'
 }
 
 main "$@"

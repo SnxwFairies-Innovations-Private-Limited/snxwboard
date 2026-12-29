@@ -30,6 +30,7 @@ export type AuthMode = 'bearer' | 'cloudflare_access';
 export type SurfaceTab =
   | 'documents'
   | 'inbox'
+  | 'devices'
   | 'tasks'
   | 'ops'
   | 'factory'

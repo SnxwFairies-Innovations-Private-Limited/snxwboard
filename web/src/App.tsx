@@ -4,12 +4,14 @@ import {
   Activity,
   BookOpen,
   Building2,
+  ChevronDown,
   Factory,
   FileText,
   FolderKanban,
   GitFork,
   Inbox,
   Kanban,
+  Laptop,
   Layers,
   LogOut,
   Moon,
@@ -19,6 +21,7 @@ import {
   Sun,
   Zap,
 } from 'lucide-react';
+import { DevicesPanel } from './components/DevicesPanel';
 import { SignInScreen } from './components/SignInScreen';
 import { StagingBanner } from './components/StagingBanner';
 import { Toast, useToast } from './components/Toast';
@@ -281,6 +284,7 @@ import type {
   CreateTemplatePayload,
   CreateWorkLogPayload,
   DecisionPayload,
+  DeviceRecord,
   DispatchSandboxPayload,
   FactorySummary,
   Note,
@@ -307,6 +311,7 @@ import type {
 
 const CONFIG_STORAGE_KEY = 'snxwboard.connection.v1';
 const TOKEN_SESSION_KEY = 'snxwboard.session.token.v1';
+const NAV_EXPANDED_STORAGE_KEY = 'snxwboard.nav.expanded.v1';
 
 function loadInitialConfig(): ConnectionConfig {
   const envApi = (import.meta.env?.VITE_SNXWBOARD_API_URL as string | undefined)?.trim();
@@ -345,6 +350,11 @@ function loadInitialConfig(): ConnectionConfig {
 
 function loadSessionToken(): string {
   return safeStorageGet('session', TOKEN_SESSION_KEY) ?? '';
+}
+
+function loadNavExpanded(): boolean {
+  const stored = safeStorageGet('local', NAV_EXPANDED_STORAGE_KEY);
+  return stored === '1' || stored === 'true';
 }
 
 function loadInitialTheme(): ThemeMode {
@@ -418,6 +428,8 @@ export function App(props: AppProps) {
   const [sessionToken, setSessionToken] = useState<string>(() => initialToken ?? loadSessionToken());
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [activeTab, setActiveTab] = useState<SurfaceTab>(initialTab ?? 'inbox');
+  const [navExpanded, setNavExpanded] = useState<boolean>(loadNavExpanded);
+  const [devices, setDevices] = useState<DeviceRecord[]>([]);
   const [identity, setIdentity] = useState<AuthMe | null>(null);
   const [authPhase, setAuthPhase] = useState<'checking' | 'authenticated' | 'unauthenticated'>(() =>
     (initialToken ?? loadSessionToken()).trim() ? 'authenticated' : 'checking',
@@ -541,6 +553,7 @@ export function App(props: AppProps) {
     setWorkLogs([]);
     setTotalWorkSeconds(0);
     setStandup(null);
+    setDevices([]);
     setStreamStatus('connecting');
 
     const hasToken = sessionToken.trim().length > 0;
@@ -569,6 +582,7 @@ export function App(props: AppProps) {
           client.getWorkLogs(),
           client.getStandup(24),
           client.listRuns({ limit: 100 }),
+          client.getDevices(),
         ]).then((settled) => {
           if (cancelled) return;
           if (settled[0].status === 'fulfilled' && Array.isArray(settled[0].value)) setOpsEvents(settled[0].value);
@@ -584,6 +598,7 @@ export function App(props: AppProps) {
           }
           if (settled[8].status === 'fulfilled' && settled[8].value) setStandup(settled[8].value);
           if (settled[9].status === 'fulfilled' && Array.isArray(settled[9].value)) setRuns(settled[9].value);
+          if (settled[10].status === 'fulfilled' && Array.isArray(settled[10].value)) setDevices(settled[10].value);
         });
       })
       .catch((err: unknown) => {
@@ -970,6 +985,7 @@ export function App(props: AppProps) {
     setRuns([]);
     setTemplates([]);
     setWorkLogs([]);
+    setDevices([]);
     setStandup(null);
     showToast('Signed out.');
   };
@@ -1172,26 +1188,53 @@ export function App(props: AppProps) {
   const streamBadge = STREAM_STATUS_BADGE[streamStatus];
 
   const activePresenceCount = presence.filter((n) => n.status !== 'offline').length;
+  const connectedDeviceCount = devices.filter((d) => !d.revoked_at).length;
+  const onlineDeviceCount = devices.filter((d) => !d.revoked_at && d.online).length;
+  const connectedDevicesCount = Math.max(connectedDeviceCount, activePresenceCount);
+  const devicesBadgeCount = onlineDeviceCount || activePresenceCount || undefined;
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
 
-  const tabs: { id: SurfaceTab; label: string; shortLabel?: string; count?: number; icon: typeof Inbox }[] = [
-    { id: 'documents', label: 'Documents', shortLabel: 'Docs', count: notes.length || undefined, icon: FileText },
+  type TabDef = {
+    id: SurfaceTab;
+    label: string;
+    shortLabel?: string;
+    count?: number;
+    icon: typeof Inbox;
+  };
+
+  const coreTabs: TabDef[] = [
     { id: 'inbox', label: 'Review Inbox', shortLabel: 'Inbox', count: needsYouCards.length, icon: Inbox },
-    { id: 'tasks', label: 'Tasks', count: overdueTasks || undefined, icon: Building2 },
-    { id: 'ops', label: 'Ops', count: opsEvents.length, icon: Activity },
-    { id: 'factory', label: 'Factory', icon: Factory },
-    { id: 'ship', label: 'Ship', count: shipStatus?.counts?.error || undefined, icon: Ship },
-    { id: 'board', label: 'Delivery Board', shortLabel: 'Board', count: cards.length, icon: Kanban },
-    { id: 'projects', label: 'Projects', count: projects.length, icon: FolderKanban },
-    { id: 'graph', label: 'Graph', icon: GitFork },
-    { id: 'workspace', label: 'Workspace', icon: Layers },
-    { id: 'fleet', label: 'Fleet & Cron', shortLabel: 'Fleet', count: activePresenceCount, icon: Radio },
-    { id: 'standards', label: 'Standards', count: standards.length, icon: BookOpen },
+    { id: 'documents', label: 'Documents', shortLabel: 'Docs', count: notes.length || undefined, icon: FileText },
+    { id: 'devices', label: 'Devices', shortLabel: 'Devices', count: devicesBadgeCount, icon: Laptop },
+    { id: 'standards', label: 'Standards', shortLabel: 'Standards', count: standards.length || undefined, icon: BookOpen },
   ];
 
-  const mobileTabs = tabs.filter((t) =>
-    ['documents', 'inbox', 'tasks', 'ops', 'board', 'ship', 'workspace'].includes(t.id),
-  );
+  const advancedTabs: TabDef[] = [
+    { id: 'board', label: 'Delivery Board', shortLabel: 'Board', count: cards.length || undefined, icon: Kanban },
+    { id: 'tasks', label: 'Tasks', shortLabel: 'Tasks', count: overdueTasks || undefined, icon: Building2 },
+    { id: 'ops', label: 'Ops', shortLabel: 'Ops', count: opsEvents.length || undefined, icon: Activity },
+    { id: 'factory', label: 'Factory', shortLabel: 'Factory', icon: Factory },
+    { id: 'ship', label: 'Ship', shortLabel: 'Ship', count: shipStatus?.counts?.error || undefined, icon: Ship },
+    { id: 'projects', label: 'Projects', shortLabel: 'Projects', count: projects.length || undefined, icon: FolderKanban },
+    { id: 'graph', label: 'Graph', shortLabel: 'Graph', icon: GitFork },
+    { id: 'workspace', label: 'Workspace', shortLabel: 'Workspace', icon: Layers },
+    { id: 'fleet', label: 'Fleet & Cron', shortLabel: 'Fleet', count: activePresenceCount || undefined, icon: Radio },
+  ];
+
+  const activeAdvancedTab = advancedTabs.find((tab) => tab.id === activeTab);
+  const visibleDesktopTabs = [
+    ...coreTabs,
+    ...(navExpanded ? advancedTabs : activeAdvancedTab ? [activeAdvancedTab] : []),
+  ];
+  const mobileTabs = coreTabs;
+
+  const toggleNavExpanded = () => {
+    setNavExpanded((prev) => {
+      const next = !prev;
+      safeStorageSet('local', NAV_EXPANDED_STORAGE_KEY, next ? '1' : '0');
+      return next;
+    });
+  };
 
   if (authPhase !== 'authenticated') {
     return (
@@ -1291,13 +1334,14 @@ export function App(props: AppProps) {
           className="border-t border-[var(--border-subtle)]"
         >
           <div className="mx-auto flex max-w-7xl items-center gap-1 overflow-x-auto px-4 py-1.5 sm:px-6">
-            {tabs.map((tab) => {
+            {visibleDesktopTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
+                  data-tab-id={tab.id}
                   onPointerEnter={() => prefetchTab(tab.id)}
                   onFocus={() => prefetchTab(tab.id)}
                   onTouchStart={() => prefetchTab(tab.id)}
@@ -1328,6 +1372,18 @@ export function App(props: AppProps) {
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={toggleNavExpanded}
+              aria-expanded={navExpanded}
+              aria-label="More views"
+              className="text-ink-muted hover:bg-[var(--bg-surface-muted)] ml-auto inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition"
+            >
+              <span>More</span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 transition ${navExpanded ? 'rotate-180' : ''}`}
+              />
+            </button>
           </div>
         </nav>
       </header>
@@ -1381,7 +1437,84 @@ export function App(props: AppProps) {
             busyCardId={busyCardId}
             streamStatus={streamStatus}
             wipCap={wipCap}
+            connectedDevicesCount={connectedDevicesCount}
+            onOpenDevices={() => setActiveTab('devices')}
           />
+        )}
+
+        {activeTab === 'devices' && (
+          <div className="mx-auto max-w-4xl space-y-6">
+            <div className="surface-sunrise-wash flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-5 py-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h1 className="text-ink text-lg font-semibold tracking-tight">Devices</h1>
+                  <span className="signal-shipped inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold">
+                    <span className="dot-shipped h-1.5 w-1.5 rounded-full" />
+                    {connectedDevicesCount} connected
+                  </span>
+                </div>
+                <p className="text-ink-muted mt-1 text-xs">
+                  Connect any laptop, workstation, or Cloud VM in 15 seconds. Approve in the
+                  browser and revoke any machine in one click.
+                </p>
+              </div>
+            </div>
+
+            <DevicesPanel client={client} apiUrl={config.apiUrl} authMode={config.authMode} />
+
+            <section
+              aria-label="Live Agent Presence"
+              className="surface-panel space-y-3 rounded-2xl border p-5"
+            >
+              <div className="flex items-start gap-2.5">
+                <Radio className="text-ink-muted mt-0.5 h-5 w-5" />
+                <div>
+                  <h2 className="text-ink text-base font-semibold">Live Agent Presence</h2>
+                  <p className="text-ink-muted text-xs">
+                    Machines and agents currently reporting into this workspace.
+                  </p>
+                </div>
+              </div>
+              {presence.length === 0 ? (
+                <p className="text-ink-muted text-xs">
+                  No live agents reporting yet. Run snxw login and snxw up on any machine.
+                </p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {presence.map((node) => (
+                    <li
+                      key={node.id}
+                      className="surface-muted flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              node.status === 'offline' ? 'bg-ink-muted/50' : 'dot-running'
+                            }`}
+                          />
+                          <span className="text-ink truncate text-sm font-semibold">
+                            {node.machine_name}
+                          </span>
+                          <span className="text-ink-muted font-mono text-[11px]">
+                            {node.handle}
+                          </span>
+                        </div>
+                        {(node.active_repo || node.active_branch) && (
+                          <p className="text-ink-muted mt-1 truncate font-mono text-[11px]">
+                            {[node.active_repo, node.active_branch].filter(Boolean).join(' · ')}
+                          </p>
+                        )}
+                      </div>
+                      <span className="surface-panel text-ink-secondary rounded-full border px-2 py-0.5 text-[11px] font-medium">
+                        {node.status}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
         )}
 
         {activeTab === 'tasks' && (
@@ -1543,7 +1676,7 @@ export function App(props: AppProps) {
 
       <nav
         aria-label="Mobile Navigation"
-        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-7 border-t backdrop-blur-md md:hidden"
+        className="surface-header fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t backdrop-blur-md md:hidden"
       >
         {mobileTabs.map((tab) => {
           const Icon = tab.icon;

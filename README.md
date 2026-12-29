@@ -5,7 +5,33 @@
 [![ci](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/actions/workflows/ci.yml/badge.svg)](https://github.com/SnxwFairies-Innovations-Private-Limited/snxwboard/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, Cursor, and OpenCode — protecting human attention, blocking self-approving agents (`403`), and turning your exact taste into permanent MCP standards (`snxw://standards`).
+Open-source decision cockpit for Claude Code, Codex, Cursor, and OpenCode across your laptop, workstations, and VMs. Keep using the agents you already use — only decisions that need you land in one calm Review Inbox.
+
+- → **Connect** Claude Code, Codex, Cursor & OpenCode across your laptop, workstations & VMs in 15 seconds (`snxw login`).
+- → **One AI builds, another checks** — only what needs your decision lands in one calm Review Inbox.
+- → **Press `a` to approve, `f` to revise** — every repeated mistake becomes a permanent rule (`snxw://standards`).
+- → **Agents can never self-approve** (`403` fail-closed) — `main` stays yours.
+
+## Start in 15 seconds
+
+### Hosted (instant, free)
+
+1. Sign in with Google or GitHub at [snxwboard.app](https://snxwboard.app).
+2. Connect your machine:
+
+```sh
+curl -fsSL https://snxwboard.app/install.sh | sh && snxw login
+```
+
+### Local-only
+
+```sh
+curl -fsSL https://snxwboard.app/install.sh | sh && snxw up && snxw open
+```
+
+No API keys or env vars to copy-paste. `snxw login` opens your browser to approve the machine and auto-detects Claude Code, Codex, Cursor, and OpenCode. Then `snxw up` starts syncing live sessions and approvals.
+
+## Why snxwboard
 
 - **Outbound-only, zero open ports.** One small Go binary and one SQLite WAL file bind `127.0.0.1`, reject non-loopback `Host`/`Origin` headers (DNS-rebinding defence), and sync outbound over signed gzip + SSE to Cloudflare Workers (`edge/`) with zero exposed ports.
 - **Human-paced Review Inbox.** Configurable `MAX_NEEDS_YOU` WIP cap pauses new agent `claim_lease` calls when your queue fills, with one-tap `Approve`, `Revise`, `Snooze 2h`, and `Revert`.
@@ -21,7 +47,7 @@ An open-source Go + Cloudflare decision cockpit for Claude Code, Codex, Cursor, 
 
 **Current release: `v0.1.0`.** [ROADMAP.md](ROADMAP.md) lists what shipped and what comes next.
 
-## Quick start
+## Local daemon quick start
 
 ```sh
 curl -fsSL https://snxwboard.app/install.sh | sh

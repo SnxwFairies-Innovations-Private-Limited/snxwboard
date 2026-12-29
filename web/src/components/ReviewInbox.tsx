@@ -6,7 +6,11 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   GitBranch,
+  GitPullRequest,
+  Image as ImageIcon,
+  Laptop,
   Link2,
   MessageSquareWarning,
   PauseCircle,
@@ -14,10 +18,12 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  Video,
   XCircle,
 } from 'lucide-react';
 import { SafeText } from './SafeText';
 import { isStreamDisconnected } from '../lib/api';
+import { SAFE_LINK_REL, sanitizeExternalUrl } from '../lib/security';
 import type {
   AppStreamStatus,
   Card,
@@ -40,6 +46,118 @@ export interface ReviewInboxProps {
   busyCardId: string | null;
   streamStatus?: AppStreamStatus;
   wipCap?: WipCapState;
+  connectedDevicesCount?: number;
+  onOpenDevices?: () => void;
+}
+
+export type CardProofKind = 'video' | 'screenshot' | 'pr' | 'link';
+
+export interface CardProofLink {
+  url: string;
+  label: string;
+  kind: CardProofKind;
+  host: string;
+}
+
+export interface CardProof {
+  goal: string | null;
+  links: CardProofLink[];
+  checks: string[];
+}
+
+const PROOF_URL_RE = /https?:\/\/[^\s<>()[\]{}"']+/gi;
+
+const PROOF_KIND_UI: Record<
+  CardProofKind,
+  { label: string; icon: typeof ShieldCheck }
+> = {
+  video: { label: 'Video Proof', icon: Video },
+  screenshot: { label: 'Screenshot Proof', icon: ImageIcon },
+  pr: { label: 'Pull Request', icon: GitPullRequest },
+  link: { label: 'Proof Link', icon: Link2 },
+};
+
+function trimTrailingPunctuation(raw: string): string {
+  let candidate = raw;
+  while (candidate.length > 0 && /[.,;:!?]$/.test(candidate)) {
+    candidate = candidate.slice(0, -1);
+  }
+  return candidate;
+}
+
+function classifyProofUrl(raw: string): CardProofLink | null {
+  const safe = sanitizeExternalUrl(trimTrailingPunctuation(raw));
+  if (!safe) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(safe);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname.toLowerCase();
+  let kind: CardProofKind = 'link';
+  if (
+    /\.(mp4|webm|mov|m4v)$/.test(path) ||
+    host === 'loom.com' ||
+    host.endsWith('.loom.com') ||
+    host === 'youtu.be' ||
+    host === 'youtube.com' ||
+    host.endsWith('.youtube.com')
+  ) {
+    kind = 'video';
+  } else if (/\.(png|jpe?g|webp|gif|avif)$/.test(path)) {
+    kind = 'screenshot';
+  } else if (
+    (host === 'github.com' || host === 'www.github.com') &&
+    /^\/[^/]+\/[^/]+\/pull\/\d+/.test(path)
+  ) {
+    kind = 'pr';
+  }
+  let label: string;
+  if (kind === 'pr') {
+    const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)/);
+    label = match ? `${match[1]}/${match[2]} #${match[3]}` : 'Pull Request';
+  } else if (kind === 'video' || kind === 'screenshot') {
+    const file = parsed.pathname.split('/').filter(Boolean).pop();
+    label = file || parsed.hostname;
+  } else {
+    label = parsed.hostname + (parsed.pathname === '/' ? '' : parsed.pathname);
+  }
+  return { url: safe, label, kind, host: parsed.hostname };
+}
+
+export function extractCardProof(card: Card): CardProof {
+  const text = [card.summary, card.reviewer_notes]
+    .filter((value): value is string => Boolean(value && value.trim()))
+    .join('\n');
+  const goalMatch = text.match(/^\s*(?:goal|objective)\s*:\s*(.+)$/im);
+  const goal = goalMatch ? goalMatch[1]!.trim() : null;
+
+  const links: CardProofLink[] = [];
+  const seenUrls = new Set<string>();
+  for (const match of text.matchAll(PROOF_URL_RE)) {
+    const classified = classifyProofUrl(match[0]);
+    if (!classified || seenUrls.has(classified.url)) continue;
+    seenUrls.add(classified.url);
+    links.push(classified);
+  }
+
+  const checks: string[] = [];
+  const seenChecks = new Set<string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^[-*•]\s*/, '');
+    if (!line) continue;
+    if (/^(?:tests?|verification|checks?|verified|ci)\s*:/i.test(line) || /\bPASS(?:ED)?\b/.test(line)) {
+      if (!seenChecks.has(line)) {
+        seenChecks.add(line);
+        checks.push(line);
+      }
+    }
+  }
+
+  return { goal, links, checks };
 }
 
 function isCardSnoozed(card: Card, nowMs = Date.now()): boolean {
@@ -147,11 +265,14 @@ export function ReviewInbox({
   busyCardId,
   streamStatus,
   wipCap,
+  connectedDevicesCount = 0,
+  onOpenDevices,
 }: ReviewInboxProps) {
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
   const [promoteFlags, setPromoteFlags] = useState<Record<string, boolean>>({});
   const [standardTitles, setStandardTitles] = useState<Record<string, string>>({});
+  const [copied, setCopied] = useState<string | null>(null);
   const feedbackRef = useRef<HTMLTextAreaElement | null>(null);
 
   const needsYouCards = cards.filter(isCardAwaitingDecision);
@@ -161,6 +282,12 @@ export function ReviewInbox({
   const activeWip = wipCap?.active_needs_you ?? needsYouCards.length;
   const wipPaused = wipCap ? wipCap.paused : maxWip > 0 && needsYouCards.length >= maxWip;
   const visibleCards = getVisibleInboxCards(cards, showOtherStatuses);
+  const streamReady =
+    !isStreamDisconnected(streamStatus) &&
+    streamStatus !== 'connecting' &&
+    streamStatus !== 'reconnecting';
+  const showQuickStart =
+    streamReady && cards.length === 0 && connectedDevicesCount === 0;
   const effectiveSelectedCardId =
     selectedCardId && visibleCards.some((c) => c.id === selectedCardId)
       ? selectedCardId
@@ -174,6 +301,18 @@ export function ReviewInbox({
 
   const toggleDiff = (cardId: string) => {
     setExpandedDiffs((prev) => ({ ...prev, [cardId]: !prev[cardId] }));
+  };
+
+  const copyText = async (text: string, key: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+      }
+      setCopied(key);
+      setTimeout(() => setCopied((current) => (current === key ? null : current)), 1800);
+    } catch {
+      setCopied(null);
+    }
   };
 
   const handleSubmitRevision = async (card: Card) => {
@@ -246,39 +385,124 @@ export function ReviewInbox({
       </div>
 
       {visibleCards.length === 0 ? (
-        <div className="surface-panel rounded-2xl border border-dashed p-12 text-center">
-          {isStreamDisconnected(streamStatus) ? (
-            <>
-              <p className="text-ink text-sm font-semibold">
-                {streamStatus === 'auth_error' ? 'Token rejected' : 'Connect to your board'}
-              </p>
-              <p className="text-ink-muted mt-1 text-xs">
-                {streamStatus === 'auth_error'
-                  ? 'Your sign-in was rejected. Sign in again to load live cards.'
-                  : 'Sign in to load live cards from your workspace.'}
-              </p>
-            </>
-          ) : streamStatus === 'connecting' || streamStatus === 'reconnecting' ? (
-            <>
-              <p className="text-ink text-sm font-semibold">Connecting to your board…</p>
-              <p className="text-ink-muted mt-1 text-xs">Live cards will appear here once connected.</p>
-            </>
-          ) : (
-            <>
-              <CheckCircle2 className="signal-shipped mx-auto h-9 w-9 rounded-full border p-1.5" />
-              <p className="text-ink mt-3 text-sm font-semibold">
-                Inbox clear — no cards waiting on your decision.
-              </p>
-              <p className="text-ink-muted mt-1 text-xs">
-                Press{' '}
-                <kbd className="surface-muted text-ink rounded border px-1.5 py-0.5 text-[11px]">
-                  Q
-                </kbd>{' '}
-                to capture a task or switch to the Delivery Board.
-              </p>
-            </>
-          )}
-        </div>
+        showQuickStart ? (
+          <div className="surface-panel space-y-5 rounded-2xl border p-6 sm:p-8">
+            <div className="flex items-start gap-3">
+              <Laptop className="text-ink-muted mt-0.5 h-5 w-5 shrink-0" />
+              <div>
+                <h2 className="text-ink text-base font-semibold">
+                  Connect your first machine in 15 seconds
+                </h2>
+                <p className="text-ink-muted mt-1 text-xs">
+                  Keep using Claude Code, Codex, Cursor, or OpenCode. Only decisions that need you
+                  land here.
+                </p>
+              </div>
+            </div>
+
+            <ol className="space-y-4">
+              <li>
+                <p className="text-ink text-xs font-semibold">1. Install and sign in</p>
+                <div className="surface-muted mt-1.5 flex items-center justify-between gap-2 rounded-lg border px-3 py-2">
+                  <code className="text-ink overflow-x-auto font-mono text-xs">
+                    curl -fsSL https://snxwboard.app/install.sh | sh && snxw login
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        'curl -fsSL https://snxwboard.app/install.sh | sh && snxw login',
+                        'install',
+                      )
+                    }
+                    aria-label="Copy install command"
+                    className="text-ink-secondary inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
+                  >
+                    {copied === 'install' ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copied === 'install' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </li>
+              <li>
+                <p className="text-ink text-xs font-semibold">2. Approve in your browser</p>
+                <p className="text-ink-muted mt-1 text-xs">
+                  Click Approve in your browser — no API keys or env vars to copy-paste.
+                </p>
+              </li>
+            </ol>
+
+            <div className="surface-muted flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2">
+              <div>
+                <p className="text-ink-muted text-[11px] font-medium">Hosted MCP</p>
+                <code className="text-ink font-mono text-xs">https://mcp.snxwboard.app</code>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyText('https://mcp.snxwboard.app', 'mcp')}
+                aria-label="Copy hosted MCP URL"
+                className="text-ink-secondary inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
+              >
+                {copied === 'mcp' ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copied === 'mcp' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+
+            {onOpenDevices && (
+              <button
+                type="button"
+                onClick={onOpenDevices}
+                className="btn-secondary inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition"
+              >
+                <Laptop className="h-3.5 w-3.5" />
+                Manage Connected Devices
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="surface-panel rounded-2xl border border-dashed p-12 text-center">
+            {isStreamDisconnected(streamStatus) ? (
+              <>
+                <p className="text-ink text-sm font-semibold">
+                  {streamStatus === 'auth_error' ? 'Token rejected' : 'Connect to your board'}
+                </p>
+                <p className="text-ink-muted mt-1 text-xs">
+                  {streamStatus === 'auth_error'
+                    ? 'Your sign-in was rejected. Sign in again to load live cards.'
+                    : 'Sign in to load live cards from your workspace.'}
+                </p>
+              </>
+            ) : streamStatus === 'connecting' || streamStatus === 'reconnecting' ? (
+              <>
+                <p className="text-ink text-sm font-semibold">Connecting to your board…</p>
+                <p className="text-ink-muted mt-1 text-xs">
+                  Live cards will appear here once connected.
+                </p>
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="signal-shipped mx-auto h-9 w-9 rounded-full border p-1.5" />
+                <p className="text-ink mt-3 text-sm font-semibold">
+                  Inbox zero — nothing needs you right now
+                </p>
+                <p className="text-ink-muted mt-1 text-xs">
+                  Press{' '}
+                  <kbd className="surface-muted text-ink rounded border px-1.5 py-0.5 text-[11px]">
+                    Q
+                  </kbd>{' '}
+                  to capture a task or switch to the Delivery Board.
+                </p>
+              </>
+            )}
+          </div>
+        )
       ) : (
         <div className="space-y-4">
           {visibleCards.map((card) => {
@@ -290,6 +514,7 @@ export function ReviewInbox({
             const isBusy = busyCardId === card.id;
             const promoteChecked = Boolean(promoteFlags[card.id]);
             const canRevise = Boolean(card.lease_agent);
+            const proof = extractCardProof(card);
 
             return (
               <article
@@ -360,6 +585,58 @@ export function ReviewInbox({
                         Independent review ({card.reviewer_handle ?? 'reviewer'}):
                       </span>{' '}
                       <SafeText text={card.reviewer_notes} />
+                    </div>
+                  )}
+
+                  {(proof.goal ||
+                    proof.links.length > 0 ||
+                    proof.checks.length > 0 ||
+                    (!card.diff && proof.links.length === 0)) && (
+                    <div className="mt-3.5 space-y-2">
+                      {proof.goal && (
+                        <p className="text-ink-secondary text-xs leading-relaxed">
+                          <span className="text-ink font-semibold">Goal:</span>{' '}
+                          <SafeText text={proof.goal} />
+                        </p>
+                      )}
+                      {(proof.links.length > 0 || proof.checks.length > 0) && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {proof.links.map((link) => {
+                            const iconMeta = PROOF_KIND_UI[link.kind];
+                            const ProofIcon = iconMeta.icon;
+                            return (
+                              <a
+                                key={link.url}
+                                href={link.url}
+                                target="_blank"
+                                rel={SAFE_LINK_REL}
+                                onClick={(e) => e.stopPropagation()}
+                                className="surface-muted text-ink-secondary inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition hover:opacity-90"
+                              >
+                                <ProofIcon className="h-3.5 w-3.5 shrink-0" />
+                                <span className="text-ink font-medium">{iconMeta.label}</span>
+                                <span className="truncate font-mono text-[11px]">
+                                  {link.label}
+                                </span>
+                              </a>
+                            );
+                          })}
+                          {proof.checks.map((check) => (
+                            <span
+                              key={check}
+                              className="signal-shipped inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">
+                                <SafeText text={check} />
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {!card.diff && proof.links.length === 0 && (
+                        <p className="text-ink-muted text-[11px]">No proof attached yet</p>
+                      )}
                     </div>
                   )}
 
@@ -447,7 +724,10 @@ export function ReviewInbox({
                           className="h-4 w-4 rounded"
                         />
                         <Sparkles className="h-3.5 w-3.5" />
-                        <span>Promote feedback to Standard (snxw://standards)</span>
+                        <span>
+                          Save as permanent rule (snxw://standards) — every repeated mistake becomes
+                          a rule
+                        </span>
                       </label>
                       {promoteChecked && (
                         <input
