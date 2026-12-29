@@ -285,6 +285,9 @@ func TestDaemonShutdownDeliversQueuedEvents(t *testing.T) {
 	addr := listener.Addr().String()
 	listener.Close()
 	t.Setenv("SNXW_ADDR", addr)
+	if _, err := config.Load(); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
