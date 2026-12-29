@@ -1816,4 +1816,221 @@ describe("security hardening regressions", () => {
       )?.token_hash,
     ).toBeNull();
   });
+
+  it("closes an open member WebSocket when access is set to none after sign-out", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await seedIdentity(ctx.db, "@owner", "owner");
+      expect(
+        (
+          await call(app, env, "/v1/people", {
+            method: "POST",
+            token: owner.token,
+            body: { name: "Asha" },
+          })
+        ).status,
+      ).toBe(200);
+      const granted = await call(app, env, "/v1/team", {
+        method: "POST",
+        token: owner.token,
+        body: { person: "Asha", view: "full" },
+      });
+      expect(granted.status).toBe(200);
+      const { invite } = (await granted.json()) as { invite: { code: string } };
+      const accepted = await call(app, env, "/v1/invites/accept", {
+        method: "POST",
+        body: { code: invite.code },
+      });
+      expect(accepted.status).toBe(200);
+      const { token } = (await accepted.json()) as { token: string };
+      const member = ctx.db.one<{ id: string; handle: string }>(
+        "SELECT id, handle FROM identities WHERE person = 'Asha' AND workspace_id = 'workspace'",
+      )!;
+      const opened = await call(app, env, `/v1/inbox/ws?handle=${encodeURIComponent(member.handle)}`, {
+        headers: { upgrade: "websocket" },
+        token,
+      });
+      expect(opened.status).toBe(101);
+      const socket = ctx.state.sockets[0] as FakeWebSocket;
+      expect(
+        (
+          await call(app, env, "/v1/me/sign-out", {
+            method: "POST",
+            token,
+          })
+        ).status,
+      ).toBe(200);
+      const revoked = await call(app, env, "/v1/team", {
+        method: "POST",
+        token: owner.token,
+        body: { person: "Asha", view: "none" },
+      });
+      expect(revoked.status).toBe(200);
+      expect(socket.closed).toEqual({ code: 4001, reason: "access changed" });
+      expect(
+        ctx.db.query(
+          "SELECT id FROM audit_events WHERE action = 'team.access' AND subject = ? AND detail LIKE '%none%'",
+          member.handle,
+        ),
+      ).toHaveLength(0);
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("retries team revocation after a hub failure without adding audit rows", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const base = deviceEnv(ctx.env);
+      const owner = await seedIdentity(ctx.db, "@owner", "owner");
+      const member = await seedIdentity(ctx.db, "@member", "builder");
+      const memberRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = '@member'")!;
+      ctx.db.db.prepare("UPDATE identities SET person = 'Asha' WHERE id = ?").run(memberRow.id);
+      const opened = await call(app, base, "/v1/inbox/ws?handle=@member", {
+        headers: { upgrade: "websocket" },
+        token: member.token,
+      });
+      expect(opened.status).toBe(101);
+      const socket = ctx.state.sockets[0] as FakeWebSocket;
+
+      const originalName = base.WORKSPACE_HUB.idFromName("workspace");
+      const baseHub = base.WORKSPACE_HUB.get(originalName);
+      const flakyHub = {
+        idFromName: (name: string) => base.WORKSPACE_HUB.idFromName(name),
+        get: () => ({
+          fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+            if (init?.method === "DELETE") throw new Error("hub unavailable");
+            return baseHub.fetch(input as never, init as never);
+          },
+        }),
+      };
+      const flakyEnv = {
+        ...base,
+        WORKSPACE_DAILY_BYTES_CAP: "1",
+        WORKSPACE_HUB: flakyHub as unknown as Env["WORKSPACE_HUB"],
+      } as Env;
+      const first = await call(app, flakyEnv, "/v1/team", {
+        method: "POST",
+        token: owner.token,
+        body: { person: "Asha", view: "none" },
+      });
+      expect(first.status).toBe(200);
+      expect(await first.json()).toMatchObject({ streams_error: true });
+      expect(socket.closed).toBeNull();
+      const auditCount = () =>
+        ctx.db.query(
+          "SELECT id FROM audit_events WHERE action = 'team.access' AND subject = '@member'",
+        ).length;
+      expect(auditCount()).toBe(1);
+
+      const retryEnv = { ...base, WORKSPACE_DAILY_BYTES_CAP: "1" } as Env;
+      const second = await call(app, retryEnv, "/v1/team", {
+        method: "POST",
+        token: owner.token,
+        body: { person: "Asha", view: "none" },
+      });
+      expect(second.status).toBe(200);
+      expect(socket.closed).toEqual({ code: 4001, reason: "access changed" });
+      expect(auditCount()).toBe(1);
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("rejects an active signed session cookie after a demoted member is set to none", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    await seedIdentity(ctx.db, "@member", "admin");
+    const memberRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = '@member'")!;
+    ctx.db.db
+      .prepare("UPDATE identities SET person = 'Asha', token_hash = NULL WHERE id = ?")
+      .run(memberRow.id);
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const cookieValue = await signCookieValue(
+      JSON.stringify({ typ: "session", sub: memberRow.id, sv: 1, exp }),
+      sessionSecret,
+      "session",
+    );
+    const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(cookieValue)}`;
+    const demoted = await call(app, env, "/v1/identities/@member", {
+      method: "PATCH",
+      token: owner.token,
+      body: { role: "builder" },
+    });
+    expect(demoted.status).toBe(200);
+    expect((await call(app, env, "/v1/me", { headers: { cookie } })).status).toBe(200);
+    const revoked = await call(app, env, "/v1/team", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Asha", view: "none" },
+    });
+    expect(revoked.status).toBe(200);
+    expect((await call(app, env, "/v1/me", { headers: { cookie } })).status).toBe(401);
+  });
+
+  it("blocks an admin from deleting an owner's linked person identity", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const admin = await seedIdentity(ctx.db, "@admin", "admin");
+    const ownerRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = '@owner'")!;
+    ctx.db.db.prepare("UPDATE identities SET person = 'Boss' WHERE id = ?").run(ownerRow.id);
+    expect(
+      (
+        await call(app, env, "/v1/people", {
+          method: "POST",
+          token: admin.token,
+          body: { name: "Boss" },
+        })
+      ).status,
+    ).toBe(200);
+    const denied = await call(app, env, `/v1/people/${encodeURIComponent("Boss")}`, {
+      method: "DELETE",
+      token: admin.token,
+    });
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { error: { code: string } }).error.code).toBe("forbidden");
+    const ownerDenied = await call(app, env, `/v1/people/${encodeURIComponent("Boss")}`, {
+      method: "DELETE",
+      token: owner.token,
+    });
+    expect(ownerDenied.status).toBe(403);
+    expect(
+      ctx.db.one<{ person: string | null }>("SELECT person FROM identities WHERE id = ?", ownerRow.id)?.person,
+    ).toBe("Boss");
+    expect(ctx.db.query("SELECT name FROM task_people WHERE name = 'Boss'")).toHaveLength(1);
+    expect((await call(app, env, "/v1/cards", { token: owner.token })).status).toBe(200);
+  });
+
+  it("enforces the active device cap atomically across concurrent approvals", async () => {
+    const ctx = createTestContext();
+    const env = { ...deviceEnv(ctx.env), MAX_DEVICES_PER_WORKSPACE: "1" } as Env;
+    const owner = await cookieOwner(ctx, env);
+    const first = await startDevice(env, { device_name: "Laptop A", machine_id: "machine-c1" });
+    const second = await startDevice(env, { device_name: "Laptop B", machine_id: "machine-c2" });
+    const [one, two] = await Promise.all([
+      call(app, env, "/v1/auth/device/approve", {
+        method: "POST",
+        headers: csrfHeaders(owner.cookie),
+        body: { code: first.user_code },
+      }),
+      call(app, env, "/v1/auth/device/approve", {
+        method: "POST",
+        headers: csrfHeaders(owner.cookie),
+        body: { code: second.user_code },
+      }),
+    ]);
+    expect([one.status, two.status].sort()).toEqual([200, 429]);
+    const failed = one.status === 429 ? one : two;
+    expect(((await failed.json()) as { error: { code: string } }).error.code).toBe(
+      "device_limit_reached",
+    );
+    expect(
+      ctx.db.query("SELECT id FROM devices WHERE workspace_id = 'workspace' AND revoked_at IS NULL"),
+    ).toHaveLength(1);
+  });
 });

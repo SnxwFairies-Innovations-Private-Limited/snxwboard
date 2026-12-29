@@ -514,19 +514,7 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
   )
     .bind(workspaceId, pending.machine_id)
     .first<DeviceRow>();
-  if (!replaced) {
-    const deviceCap = parseMaxDevices(c.env.MAX_DEVICES_PER_WORKSPACE);
-    if (deviceCap > 0) {
-      const activeCount = await c.env.DB.prepare(
-        "SELECT COUNT(*) AS c FROM devices WHERE workspace_id = ? AND revoked_at IS NULL",
-      )
-        .bind(workspaceId)
-        .first<{ c: number }>();
-      if (Number(activeCount?.c ?? 0) >= deviceCap) {
-        return jsonError(c, 429, "device_limit_reached", "Active device limit reached for this workspace");
-      }
-    }
-  }
+  const deviceCap = parseMaxDevices(c.env.MAX_DEVICES_PER_WORKSPACE);
   const handle =
     replaced?.handle ?? (await uniqueDeviceHandle(c.env, identity, pending.device_name, pending.machine_id));
   const deviceId = newId("dev");
@@ -545,13 +533,44 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
   });
   const now = nowIso();
 
+  const approveRequestStmt =
+    deviceCap > 0
+      ? c.env.DB.prepare(
+          `UPDATE device_auth_requests
+              SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
+                  grant_ciphertext = ?, approved_at = ?
+            WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?
+              AND (
+                EXISTS (
+                  SELECT 1 FROM devices
+                   WHERE workspace_id = ? AND machine_id = ? AND revoked_at IS NULL
+                )
+                OR (
+                  SELECT COUNT(*) FROM devices
+                   WHERE workspace_id = ? AND revoked_at IS NULL
+                ) < ?
+              )`,
+        ).bind(
+          workspaceId,
+          identity.id,
+          deviceId,
+          grantCiphertext,
+          now,
+          codeHash,
+          now,
+          workspaceId,
+          pending.machine_id,
+          workspaceId,
+          deviceCap,
+        )
+      : c.env.DB.prepare(
+          `UPDATE device_auth_requests
+              SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
+                  grant_ciphertext = ?, approved_at = ?
+            WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?`,
+        ).bind(workspaceId, identity.id, deviceId, grantCiphertext, now, codeHash, now);
   const statements = [
-    c.env.DB.prepare(
-      `UPDATE device_auth_requests
-          SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
-              grant_ciphertext = ?, approved_at = ?
-        WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?`,
-    ).bind(workspaceId, identity.id, deviceId, grantCiphertext, now, codeHash, now),
+    approveRequestStmt,
     c.env.DB.prepare(
       `UPDATE devices
           SET revoked_at = ?, updated_at = ?
@@ -638,12 +657,15 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
 
   if (Number(results[0]?.meta?.changes ?? 0) === 0) {
     const existing = await c.env.DB.prepare(
-      "SELECT expires_at FROM device_auth_requests WHERE user_code_hash = ?",
+      "SELECT status, expires_at FROM device_auth_requests WHERE user_code_hash = ?",
     )
       .bind(codeHash)
-      .first<{ expires_at: string }>();
+      .first<{ status: string; expires_at: string }>();
     if (!existing || Date.parse(existing.expires_at) <= Date.now()) {
       return jsonError(c, 410, "expired_token", "Device authorization request has expired");
+    }
+    if (existing.status === "pending") {
+      return jsonError(c, 429, "device_limit_reached", "Active device limit reached for this workspace");
     }
     return jsonError(c, 409, "already_handled", "Device authorization request was already handled");
   }

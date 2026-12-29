@@ -131,7 +131,7 @@ import {
   handleMe,
   handleSetTeamAccess,
   handleSignOut,
-  teamMemberHasActiveAccess,
+  teamMemberExists,
 } from "./team";
 import { handleMcp } from "./mcp";
 import {
@@ -381,7 +381,7 @@ async function isConditionalQuotaExempt(
   if (method === "POST" && path === "/v1/team") {
     const view = typeof body.view === "string" ? body.view : "";
     const person = typeof body.person === "string" ? body.person.trim() : "";
-    if (view === "none") return teamMemberHasActiveAccess(env, identity.workspace_id, person);
+    if (view === "none") return teamMemberExists(env, identity.workspace_id, person);
     if (!person || BOARD_VIEW_RANK[view] === undefined) return false;
     const existing = await env.DB.prepare(
       "SELECT board_view FROM identities WHERE workspace_id = ? AND person = ? AND role NOT IN ('owner', 'admin')",

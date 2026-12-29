@@ -72,9 +72,19 @@ export async function closeIdentityStreams(
   workspaceId: string,
   identityId: string,
 ): Promise<void> {
-  const url = new URL("https://workspace-hub/streams");
-  url.searchParams.set("identity_id", identityId);
-  await hubStub(env, workspaceId).fetch(url.toString(), { method: "DELETE" });
+  let lastError = "";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const url = new URL("https://workspace-hub/streams");
+      url.searchParams.set("identity_id", identityId);
+      const response = await hubStub(env, workspaceId).fetch(url.toString(), { method: "DELETE" });
+      if (!response.ok) throw new Error(`hub status ${response.status}`);
+      return;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : "hub error";
+    }
+  }
+  throw new Error(`failed to close identity streams: ${lastError}`);
 }
 
 export async function identityHasActiveAccess(
@@ -102,6 +112,20 @@ export async function identityHasActiveAccess(
     Number(row.invites) > 0 ||
     Number(row.devices) > 0
   );
+}
+
+export async function teamMemberExists(
+  env: Env,
+  workspaceId: string,
+  person: string,
+): Promise<boolean> {
+  if (!person) return false;
+  const member = await env.DB.prepare(
+    "SELECT 1 AS ok FROM identities WHERE workspace_id = ? AND person = ? AND role NOT IN ('owner', 'admin') LIMIT 1",
+  )
+    .bind(workspaceId, person)
+    .first<{ ok: number }>();
+  return Boolean(member);
 }
 
 export async function teamMemberHasActiveAccess(
@@ -242,20 +266,20 @@ async function setAccess(env: Env, identity: Identity, body: Record<string, unkn
   let streamsError = false;
   if (access === "none") {
     if (!member) return { member: null, invite: null };
-    if (!(await identityHasActiveAccess(env, ws, member.id))) {
-      const [updated] = await listMembers(env, ws, person);
-      return { member: updated ? presentMember(updated) : null, invite: null };
+    const priorActiveAccess = await identityHasActiveAccess(env, ws, member.id);
+    const statements = [...revokeAccessStmts(env, member.id, ws)];
+    if (priorActiveAccess) {
+      statements.push(
+        auditStmt(env.DB, {
+          actor: identity.handle,
+          action: "team.access",
+          subject: member.handle,
+          detail: { view: access },
+          workspace_id: ws,
+        }),
+      );
     }
-    await env.DB.batch([
-      ...revokeAccessStmts(env, member.id, ws),
-      auditStmt(env.DB, {
-        actor: identity.handle,
-        action: "team.access",
-        subject: member.handle,
-        detail: { view: access },
-        workspace_id: ws,
-      }),
-    ]);
+    await env.DB.batch(statements);
     try {
       await closeIdentityStreams(env, ws, member.id);
     } catch (error) {

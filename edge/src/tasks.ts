@@ -915,12 +915,18 @@ export const handleDeletePerson = (c: Context<AppEnv>) =>
     const ws = identity.workspace_id;
     const name = c.req.param("name") ?? "";
     const member = await c.env.DB.prepare(
-      "SELECT id, handle FROM identities WHERE person = ? AND workspace_id = ?",
+      "SELECT id, handle, role FROM identities WHERE person = ? AND workspace_id = ?",
     )
       .bind(name, ws)
-      .first<{ id: string; handle: string }>();
+      .first<{ id: string; handle: string; role: string }>();
     if (member && !isPrivileged(identity)) {
       throw new TaskError(403, "forbidden", "Only owner or admin may remove someone who can sign in");
+    }
+    if (member?.role === "owner") {
+      throw new TaskError(403, "forbidden", "Owner identities cannot be removed through people deletion");
+    }
+    if (member?.role === "admin" && identity.role !== "owner") {
+      throw new TaskError(403, "forbidden", "Only an owner may remove an admin's linked identity");
     }
     const personRow = await c.env.DB.prepare(
       "SELECT name FROM task_people WHERE workspace_id = ? AND name = ?",
@@ -928,8 +934,19 @@ export const handleDeletePerson = (c: Context<AppEnv>) =>
       .bind(ws, name)
       .first<{ name: string }>();
     if (!personRow) throw new TaskError(404, "not_found", "Person not found");
+    const deletePersonSql =
+      identity.role === "owner"
+        ? "DELETE FROM task_people WHERE workspace_id = ? AND name = ?"
+        : `DELETE FROM task_people
+            WHERE workspace_id = ? AND name = ?
+              AND NOT EXISTS (
+                SELECT 1 FROM identities i
+                 WHERE i.workspace_id = task_people.workspace_id
+                   AND i.person = task_people.name
+                   AND i.role IN ('owner', 'admin')
+              )`;
     const statements = [
-      c.env.DB.prepare("DELETE FROM task_people WHERE workspace_id = ? AND name = ?").bind(ws, name),
+      c.env.DB.prepare(deletePersonSql).bind(ws, name),
       c.env.DB.prepare(
         `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
          SELECT ?, ?, ?, 'person.delete', ?, ?, ?
@@ -944,10 +961,12 @@ export const handleDeletePerson = (c: Context<AppEnv>) =>
       ),
     ];
     if (member) {
+      const roleGuard = identity.role === "owner" ? "" : " AND role NOT IN ('owner', 'admin')";
       statements.push(
         ...revokeAccessStmts(c.env, member.id, ws),
         c.env.DB.prepare(
-          "UPDATE identities SET person = NULL, board_view = 'mine' WHERE id = ? AND workspace_id = ?",
+          `UPDATE identities SET person = NULL, board_view = 'mine'
+            WHERE id = ? AND workspace_id = ?${roleGuard}`,
         ).bind(member.id, ws),
       );
     }
