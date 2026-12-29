@@ -215,7 +215,7 @@ describe("hibernatable WebSockets on WorkspaceHub", () => {
 
       const idRow = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = ?", "@owner")!;
       const cookieValue = await signCookieValue(
-        JSON.stringify({ typ: "session", sub: idRow.id, exp: Math.floor(Date.now() / 1000) + 3600 }),
+        JSON.stringify({ typ: "session", sub: idRow.id, sv: 1, exp: Math.floor(Date.now() / 1000) + 3600 }),
         env.SESSION_SECRET,
         "session",
       );
@@ -516,6 +516,56 @@ describe("hibernatable WebSockets on WorkspaceHub", () => {
       expect(frames[2]?.id).toBe(2);
       expect(JSON.stringify(frames[2])).toContain("live-after-ready");
       expect(JSON.stringify(frames)).not.toContain("duplicate-replay-seq");
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("closes the socket and clears replay state when D1 replay fails", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const failingDb = new Proxy(ctx.db, {
+        get(target, prop, receiver) {
+          if (prop === "prepare") {
+            return (sql: string) => {
+              if (sql.includes("FROM messages") && sql.includes("SELECT")) {
+                return {
+                  bind: () => ({
+                    all: async () => {
+                      throw new Error("D1 replay failed");
+                    },
+                  }),
+                };
+              }
+              return target.prepare(sql);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const hub = new WorkspaceHub(
+        ctx.state as unknown as ConstructorParameters<typeof WorkspaceHub>[0],
+        { ...ctx.env, DB: failingDb as unknown as typeof ctx.env.DB },
+      );
+      const response = await hub.fetch(
+        new Request("https://workspace-hub/ws?handle=@agent&workspace_id=workspace", {
+          headers: { upgrade: "websocket" },
+        }),
+      );
+      expect(response.status).toBe(500);
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe("replay_failed");
+      const socket = ctx.state.sockets[0] as FakeWebSocket;
+      expect(socket.closed).toEqual({ code: 1011, reason: "replay failed" });
+      const broadcast = await hub.fetch(
+        new Request("https://workspace-hub/broadcast", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ event: "card", data: { id: "card_after_fail" } }),
+        }),
+      );
+      expect(broadcast.status).toBe(200);
+      expect(((await broadcast.json()) as { delivered: number }).delivered).toBe(0);
     } finally {
       restorePair();
     }

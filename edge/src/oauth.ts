@@ -213,7 +213,7 @@ async function ensureOAuthIdentity(env: Env, email: string): Promise<Identity | 
         ).bind(email),
         env.DB.prepare(
           `UPDATE identities
-              SET email_verified_at = ?, role = ?, updated_at = ?${firstVerification ? ", token_hash = NULL" : ""}
+              SET email_verified_at = ?, role = ?, board_view = 'full', updated_at = ?${firstVerification ? ", token_hash = NULL" : ""}
             WHERE id = ? AND workspace_id = 'workspace'`,
         ).bind(now, ownerRole, now, existingRow.id),
       ];
@@ -288,6 +288,7 @@ async function sessionCookieFor(env: Env, identity: Identity, email: string): Pr
     sub: identity.id,
     email: identity.email ?? email,
     handle: identity.handle,
+    sv: identity.session_version,
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };

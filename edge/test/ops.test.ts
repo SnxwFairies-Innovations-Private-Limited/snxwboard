@@ -243,6 +243,7 @@ describe("ops ingest", () => {
     const limited = await postOps(env, oneEvent, { ip: "198.51.100.52" });
     expect(limited.status).toBe(429);
     expect(((await limited.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
     expect(db.one<{ ops_events: number }>("SELECT ops_events FROM workspace_daily_quotas WHERE workspace_id = 'workspace'")?.ops_events).toBe(2);
 
     const { env: byteBase, db: byteDb } = createTestContext();
@@ -309,6 +310,10 @@ describe("ops ingest", () => {
       }),
     );
     expect((await postOps(env, batch)).status).toBe(200);
+    expect(db.one<{ resolves: string | null }>("SELECT resolves FROM ops_events WHERE id = 'e_fixed'")?.resolves).toBe(
+      "e_broken",
+    );
+    expect(db.one<{ resolves: string | null }>("SELECT resolves FROM ops_events WHERE id = 'e_broken'")?.resolves).toBeNull();
 
     const listRes = await app.request("/v1/ops/events?limit=20", {
       headers: { authorization: `Bearer ${owner.token}` },

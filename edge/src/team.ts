@@ -33,23 +33,55 @@ function randomToken(prefix = ""): string {
 
 const inDays = (days: number) => new Date(Date.now() + days * DAY_MS).toISOString();
 
-export function revokeAccessStmts(env: Env, identityId: string): D1PreparedStatement[] {
+export function revokeAccessStmts(
+  env: Env,
+  identityId: string,
+  workspaceId = "workspace",
+): D1PreparedStatement[] {
+  const now = nowIso();
   return [
     env.DB.prepare("DELETE FROM identity_sessions WHERE identity_id = ?").bind(identityId),
     env.DB.prepare("DELETE FROM identity_invites WHERE identity_id = ?").bind(identityId),
+    env.DB.prepare(
+      "UPDATE identities SET session_version = session_version + 1, updated_at = ? WHERE id = ? AND workspace_id = ?",
+    ).bind(now, identityId, workspaceId),
+    env.DB.prepare(
+      `UPDATE devices SET revoked_at = ?, updated_at = ?
+        WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL`,
+    ).bind(now, now, identityId, workspaceId),
   ];
 }
 
 export async function closeStreams(
   env: Env,
-  handle: string,
+  handle: string | null,
   workspaceId = "workspace",
   deviceId?: string | null,
+  identityId?: string | null,
 ): Promise<void> {
   const url = new URL("https://workspace-hub/streams");
-  url.searchParams.set("handle", handle);
+  if (handle) url.searchParams.set("handle", handle);
   if (deviceId) url.searchParams.set("device_id", deviceId);
+  if (identityId) url.searchParams.set("identity_id", identityId);
   await hubStub(env, workspaceId).fetch(url.toString(), { method: "DELETE" });
+}
+
+export async function revokeIdentityAccess(
+  env: Env,
+  identityId: string,
+  handle: string,
+  workspaceId = "workspace",
+): Promise<void> {
+  const devices = await env.DB.prepare(
+    "SELECT id FROM devices WHERE owner_identity_id = ? AND workspace_id = ? AND revoked_at IS NULL",
+  )
+    .bind(identityId, workspaceId)
+    .all<{ id: string }>();
+  await env.DB.batch(revokeAccessStmts(env, identityId, workspaceId));
+  await closeStreams(env, handle, workspaceId, null, identityId);
+  for (const device of devices.results ?? []) {
+    await closeStreams(env, null, workspaceId, device.id);
+  }
 }
 
 async function listMembers(env: Env, workspaceId: string, person?: string) {
@@ -137,15 +169,15 @@ async function setAccess(env: Env, identity: Identity, body: Record<string, unkn
   const [existing] = await listMembers(env, ws, person);
   const member = existing ? await requireMember(env, ws, person) : null;
   if (access === "none") {
-    if (member) await env.DB.batch(revokeAccessStmts(env, member.id));
+    if (member) await revokeIdentityAccess(env, member.id, member.handle, ws);
   } else if (member) {
     await env.DB.prepare(
       "UPDATE identities SET board_view = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
     )
       .bind(access, nowIso(), member.id, ws)
       .run();
+    await closeStreams(env, member.handle, ws, null, member.id);
   }
-  if (member) await closeStreams(env, member.handle, ws);
   const current = member ?? (access === "none" ? null : await createMember(env, ws, person, access));
   await auditStmt(env.DB, {
     actor: identity.handle,

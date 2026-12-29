@@ -26,12 +26,13 @@ CREATE TABLE identities_new (
   person            TEXT,
   workspace_id      TEXT NOT NULL DEFAULT 'workspace',
   email_verified_at TEXT,
+  session_version   INTEGER NOT NULL DEFAULT 1,
   created_at        TEXT NOT NULL,
   updated_at        TEXT NOT NULL
 );
 INSERT INTO identities_new
-  (id, handle, email, display_name, role, token_hash, machine_id, board_view, person, workspace_id, email_verified_at, created_at, updated_at)
-SELECT id, handle, email, display_name, role, token_hash, machine_id, board_view, person, workspace_id, NULL, created_at, updated_at
+  (id, handle, email, display_name, role, token_hash, machine_id, board_view, person, workspace_id, email_verified_at, session_version, created_at, updated_at)
+SELECT id, handle, email, display_name, role, token_hash, machine_id, board_view, person, workspace_id, NULL, 1, created_at, updated_at
 FROM identities;
 DROP TABLE identities;
 ALTER TABLE identities_new RENAME TO identities;
@@ -60,6 +61,7 @@ CREATE TABLE ops_events_new (
   type         TEXT NOT NULL,
   source       TEXT,
   payload      TEXT NOT NULL,
+  resolves     TEXT,
   received_at  TEXT NOT NULL,
   UNIQUE (workspace_id, id)
 );
@@ -69,6 +71,7 @@ DROP TABLE ops_events;
 ALTER TABLE ops_events_new RENAME TO ops_events;
 CREATE INDEX idx_ops_events_received ON ops_events(received_at);
 CREATE INDEX idx_ops_events_workspace_seq ON ops_events(workspace_id, seq);
+CREATE INDEX idx_ops_events_resolves ON ops_events(workspace_id, resolves) WHERE resolves IS NOT NULL;
 
 CREATE TABLE ops_digests_new (
   workspace_id TEXT NOT NULL DEFAULT 'workspace',
@@ -229,6 +232,8 @@ CREATE TABLE workspace_daily_quotas (
   day          TEXT NOT NULL,
   ops_events   INTEGER NOT NULL DEFAULT 0,
   ops_bytes    INTEGER NOT NULL DEFAULT 0,
+  write_rows   INTEGER NOT NULL DEFAULT 0,
+  write_bytes  INTEGER NOT NULL DEFAULT 0,
   updated_at   TEXT NOT NULL,
   PRIMARY KEY (workspace_id, day)
 );

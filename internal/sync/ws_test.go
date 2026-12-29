@@ -270,3 +270,61 @@ func containsBytes(haystack, needle []byte) bool {
 	}
 	return false
 }
+
+func TestCloudBridgeRetriesWebSocketAfterSSEFallbackEnds(t *testing.T) {
+	var wsCalls, streamCalls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/inbox/ws":
+			if wsCalls.Add(1) == 1 {
+				http.Error(w, "websocket unsupported", http.StatusNotFound)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"event":"ready","replayed_through":0}`))
+			<-r.Context().Done()
+		case "/v1/inbox/stream":
+			streamCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(":ok\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		case "/v1/presence":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	bridge := New(Config{
+		CloudURL:          ts.URL,
+		Token:             "snxd_ws_retry_token_0123456789",
+		OpsSecret:         "fake-ws-retry-secret",
+		Handle:            "@builder-1",
+		MachineID:         "workstation-1",
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     time.Hour,
+		ReconnectInitial:  10 * time.Millisecond,
+		ReconnectMax:      20 * time.Millisecond,
+	}, Options{Logger: discardLogger()})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.Start(ctx)
+	deadline := time.Now().Add(3 * time.Second)
+	for (wsCalls.Load() < 2 || streamCalls.Load() < 1) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	bridge.Stop()
+	if wsCalls.Load() < 2 {
+		t.Fatalf("expected WebSocket retry after SSE fallback, wsCalls=%d", wsCalls.Load())
+	}
+	if streamCalls.Load() < 1 {
+		t.Fatalf("expected one SSE fallback session, streamCalls=%d", streamCalls.Load())
+	}
+}

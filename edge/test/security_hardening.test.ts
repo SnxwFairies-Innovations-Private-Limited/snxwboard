@@ -3,6 +3,7 @@ import worker, { app } from "../src/index";
 import {
   SESSION_COOKIE_NAME,
   identityForDeviceId,
+  sha256Hex,
   signCookieValue,
   verifyCookieValue,
 } from "../src/auth";
@@ -42,7 +43,7 @@ async function cookieOwner(
   const row = ctx.db.one<{ id: string }>("SELECT id FROM identities WHERE handle = ?", handle)!;
   const exp = Math.floor(Date.now() / 1000) + 3600;
   const value = await signCookieValue(
-    JSON.stringify({ typ: "session", sub: row.id, exp }),
+    JSON.stringify({ typ: "session", sub: row.id, sv: 1, exp }),
     env.SESSION_SECRET!,
     "session",
   );
@@ -346,7 +347,7 @@ describe("security hardening regressions", () => {
     });
   });
 
-  it("nulls email_verified_at on PATCH and keeps owner email reserved outside default workspace", async () => {
+  it("blocks verified self-email changes, clears verified_at on other PATCH email changes, and keeps owner email reserved", async () => {
     const ctx = createTestContext();
     const env = {
       ...deviceEnv(ctx.env),
@@ -361,7 +362,51 @@ describe("security hardening regressions", () => {
     )!;
     expect(aliceRow.workspace_id).not.toBe("workspace");
 
-    const patchEmail = await call(app, env, `/v1/identities/${encodeURIComponent(aliceRow.handle)}`, {
+    const selfPatch = await call(app, env, `/v1/identities/${encodeURIComponent(aliceRow.handle)}`, {
+      method: "PATCH",
+      headers: csrfHeaders(aliceCookie),
+      body: { email: "victim@corp.com" },
+    });
+    expect(selfPatch.status).toBe(403);
+    expect(((await selfPatch.json()) as { error: { code: string } }).error.code).toBe(
+      "email_change_unsupported",
+    );
+    const aliceAfter = ctx.db.one<{ email: string; email_verified_at: string | null }>(
+      "SELECT email, email_verified_at FROM identities WHERE id = ?",
+      aliceRow.id,
+    )!;
+    expect(aliceAfter.email).toBe("alice@example.com");
+    expect(aliceAfter.email_verified_at).not.toBeNull();
+
+    const unchangedEmail = await call(app, env, `/v1/identities/${encodeURIComponent(aliceRow.handle)}`, {
+      method: "PATCH",
+      headers: csrfHeaders(aliceCookie),
+      body: { email: "alice@example.com", display_name: "Alice" },
+    });
+    expect(unchangedEmail.status).toBe(200);
+    const aliceUnchanged = ctx.db.one<{ email_verified_at: string | null; display_name: string }>(
+      "SELECT email_verified_at, display_name FROM identities WHERE id = ?",
+      aliceRow.id,
+    )!;
+    expect(aliceUnchanged.email_verified_at).toBe(aliceAfter.email_verified_at);
+    expect(aliceUnchanged.display_name).toBe("Alice");
+
+    const teammate = await call(app, env, "/v1/identities", {
+      method: "POST",
+      headers: csrfHeaders(aliceCookie),
+      body: { handle: "@teammate", email: "old@corp.com", role: "builder" },
+    });
+    expect(teammate.status).toBe(200);
+    const teammateRow = ctx.db.one<{ id: string; email_verified_at: string | null }>(
+      "SELECT id, email_verified_at FROM identities WHERE handle = '@teammate'",
+    )!;
+    expect(teammateRow.email_verified_at).toBeNull();
+    const verifiedAt = new Date().toISOString();
+    ctx.db.db
+      .prepare("UPDATE identities SET email_verified_at = ? WHERE id = ?")
+      .run(verifiedAt, teammateRow.id);
+
+    const patchEmail = await call(app, env, "/v1/identities/@teammate", {
       method: "PATCH",
       headers: csrfHeaders(aliceCookie),
       body: { email: "victim@corp.com" },
@@ -369,7 +414,7 @@ describe("security hardening regressions", () => {
     expect(patchEmail.status).toBe(200);
     const patched = ctx.db.one<{ email: string; email_verified_at: string | null; workspace_id: string }>(
       "SELECT email, email_verified_at, workspace_id FROM identities WHERE id = ?",
-      aliceRow.id,
+      teammateRow.id,
     )!;
     expect(patched.email).toBe("victim@corp.com");
     expect(patched.email_verified_at).toBeNull();
@@ -383,12 +428,6 @@ describe("security hardening regressions", () => {
     expect(victimRow.workspace_id).not.toBe(aliceRow.workspace_id);
     expect((await call(app, env, "/v1/auth/me", { headers: { cookie: victimCookie } })).status).toBe(200);
 
-    const teammate = await call(app, env, "/v1/identities", {
-      method: "POST",
-      headers: csrfHeaders(aliceCookie),
-      body: { handle: "@teammate", email: "teammate@example.com", role: "builder" },
-    });
-    expect(teammate.status).toBe(200);
     const patchReserved = await call(app, env, "/v1/identities/@teammate", {
       method: "PATCH",
       headers: csrfHeaders(aliceCookie),
@@ -456,6 +495,232 @@ describe("security hardening regressions", () => {
     ).toHaveLength(0);
     expect((await call(app, env, "/v1/cards", { token: oldToken })).status).toBe(401);
     expect((await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } })).status).toBe(200);
+  });
+
+  it("rejects owner emails for default-workspace admins and resets an unverified owner row to full view", async () => {
+    const ctx = createTestContext();
+    const env = {
+      ...deviceEnv(ctx.env),
+      HOSTED_MULTI_TENANT: "true",
+      OWNER_EMAILS: "owner@example.com",
+      GOOGLE_CLIENT_ID: "google-client-id",
+      GOOGLE_CLIENT_SECRET: "google-client-secret",
+    } as Env;
+    const admin = await seedIdentity(ctx.db, "@admin", "admin", undefined, "admin@example.com");
+    const spoof = await call(app, env, "/v1/identities", {
+      method: "POST",
+      token: admin.token,
+      body: { handle: "@spoof-owner", email: "owner@example.com", role: "builder" },
+    });
+    expect(spoof.status).toBe(403);
+    expect(((await spoof.json()) as { error: { message: string } }).error.message).toContain("reserved");
+
+    const target = await call(app, env, "/v1/identities", {
+      method: "POST",
+      token: admin.token,
+      body: { handle: "@target", role: "builder" },
+    });
+    expect(target.status).toBe(200);
+    const spoofPatch = await call(app, env, "/v1/identities/@target", {
+      method: "PATCH",
+      token: admin.token,
+      body: { email: "owner@example.com" },
+    });
+    expect(spoofPatch.status).toBe(403);
+    expect(((await spoofPatch.json()) as { error: { message: string } }).error.message).toContain("reserved");
+
+    const now = new Date().toISOString();
+    ctx.db.db
+      .prepare(
+        `INSERT INTO identities
+           (id, handle, email, display_name, role, board_view, workspace_id, email_verified_at, created_at, updated_at)
+         VALUES ('idn_seed_owner', '@seed-owner', 'owner@example.com', 'Seed', 'admin', 'mine', 'workspace', NULL, ?, ?)`,
+      )
+      .run(now, now);
+    const ownerCookie = await oauthSignIn(env, "owner@example.com");
+    const ownerRow = ctx.db.one<{ handle: string; role: string; board_view: string; email_verified_at: string | null }>(
+      "SELECT handle, role, board_view, email_verified_at FROM identities WHERE email = 'owner@example.com' AND email_verified_at IS NOT NULL",
+    )!;
+    expect(ownerRow).toMatchObject({
+      handle: "@seed-owner",
+      role: "owner",
+      board_view: "full",
+    });
+    expect(ownerRow.email_verified_at).not.toBeNull();
+    const me = await call(app, env, "/v1/auth/me", { headers: { cookie: ownerCookie } });
+    expect(await me.json()).toMatchObject({ role: "owner", board_view: "full" });
+  });
+
+  it("returns 409 when an identity role changes concurrently during PATCH", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await cookieOwner(ctx, env, "@owner");
+    await seedIdentity(ctx.db, "@target", "builder");
+    const real = ctx.db;
+    const proxyDb = {
+      prepare(sql: string) {
+        const stmt = real.prepare(sql);
+        if (sql.includes("UPDATE identities SET") && sql.includes("AND role = ?")) {
+          return {
+            bind: (...values: unknown[]) => {
+              const bound = stmt.bind(...values);
+              return {
+                execute: () => {
+                  real.db
+                    .prepare("UPDATE identities SET role = 'observer' WHERE handle = ?")
+                    .run("@target");
+                  return bound.execute();
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+      batch: (statements: Array<{ execute: () => unknown }>) => real.batch(statements as never),
+    };
+    const concurrentEnv = { ...env, DB: proxyDb as unknown as Env["DB"] };
+    const res = await call(app, concurrentEnv, "/v1/identities/@target", {
+      method: "PATCH",
+      headers: csrfHeaders(owner.cookie),
+      body: { role: "admin" },
+    });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: { message: string } }).error.message).toContain(
+      "Identity role changed concurrently",
+    );
+  });
+
+  it("enforces the default per-workspace identity cap", async () => {
+    const ctx = createTestContext();
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    for (let i = 0; i < 24; i += 1) {
+      const res = await call(app, ctx.env, "/v1/identities", {
+        method: "POST",
+        token: owner.token,
+        body: { handle: `@extra${i}`, role: "builder" },
+      });
+      expect(res.status, `create ${i}`).toBe(200);
+    }
+    const capped = await call(app, ctx.env, "/v1/identities", {
+      method: "POST",
+      token: owner.token,
+      body: { handle: "@extra24", role: "builder" },
+    });
+    expect(capped.status).toBe(429);
+    expect(((await capped.json()) as { error: { code: string } }).error.code).toBe("identity_limit_reached");
+  });
+
+  it("rejects document writes over the daily workspace byte quota without storing them", async () => {
+    const ctx = createTestContext();
+    const env = { ...ctx.env, WORKSPACE_DAILY_BYTES_CAP: "120" } as Env;
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    const first = await call(app, env, "/v1/documents", {
+      method: "POST",
+      token: owner.token,
+      body: { slug: "small", title: "Small", body: "ok" },
+    });
+    expect(first.status).toBe(200);
+    const excess = await call(app, env, "/v1/documents", {
+      method: "POST",
+      token: owner.token,
+      body: { slug: "excess", title: "Excess", body: "x".repeat(300) },
+    });
+    expect(excess.status).toBe(429);
+    expect(((await excess.json()) as { error: { code: string } }).error.code).toBe("quota_exceeded");
+    expect(Number(excess.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(ctx.db.query("SELECT slug FROM notes ORDER BY slug")).toEqual([{ slug: "small" }]);
+  });
+
+  it("closes a user's own and device streams and blocks device tokens on board view changes", async () => {
+    const restorePair = installFakeWebSocketPair();
+    try {
+      const ctx = createTestContext();
+      const env = deviceEnv(ctx.env);
+      const owner = await cookieOwner(ctx, env, "@owner");
+      const secondOwner = await cookieOwner(ctx, env, "@owner2");
+      const { device, grant } = await createDevice(env, owner.cookie);
+
+      const ownSocketRes = await call(app, env, "/v1/inbox/ws?handle=@owner", {
+        headers: { upgrade: "websocket" },
+        token: owner.token,
+      });
+      expect(ownSocketRes.status).toBe(101);
+      const deviceSocketRes = await call(
+        app,
+        env,
+        `/v1/inbox/ws?handle=${encodeURIComponent(device.handle)}`,
+        { headers: { upgrade: "websocket" }, token: grant.cloud_token },
+      );
+      expect(deviceSocketRes.status).toBe(101);
+      const ownSocket = ctx.state.sockets[0] as FakeWebSocket;
+      const deviceSocket = ctx.state.sockets[1] as FakeWebSocket;
+
+      const moved = await call(app, env, "/v1/identities/@owner", {
+        method: "PATCH",
+        headers: csrfHeaders(secondOwner.cookie),
+        body: { board_view: "mine" },
+      });
+      expect(moved.status).toBe(200);
+      expect(ownSocket.closed).toEqual({ code: 4001, reason: "access changed" });
+      expect(deviceSocket.closed).toEqual({ code: 4001, reason: "access changed" });
+      expect((await call(app, env, "/v1/cards", { token: grant.cloud_token })).status).toBe(401);
+    } finally {
+      restorePair();
+    }
+  });
+
+  it("cuts off both cookie sessions and device tokens when team access is set to none", async () => {
+    const ctx = createTestContext();
+    const env = deviceEnv(ctx.env);
+    const owner = await seedIdentity(ctx.db, "@owner", "owner");
+    expect((await call(app, env, "/v1/people", { method: "POST", token: owner.token, body: { name: "Asha" } })).status).toBe(200);
+    const granted = await call(app, env, "/v1/team", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Asha", view: "full" },
+    });
+    expect(granted.status).toBe(200);
+    const member = ctx.db.one<{ id: string; handle: string; role: string }>(
+      "SELECT id, handle, role FROM identities WHERE person = 'Asha' AND workspace_id = 'workspace'",
+    )!;
+    expect(member.role).toBe("builder");
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const cookieValue = await signCookieValue(
+      JSON.stringify({ typ: "session", sub: member.id, sv: 1, exp }),
+      sessionSecret,
+      "session",
+    );
+    const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(cookieValue)}`;
+    const deviceToken = "snxd_member_device_token_123456";
+    const now = new Date().toISOString();
+    ctx.db.db
+      .prepare(
+        `INSERT INTO devices
+           (id, workspace_id, owner_identity_id, device_name, machine_id, os, arch, handle,
+            token_hash, ops_secret_salt, connected_agents, last_seen_at, created_at, updated_at, revoked_at)
+         VALUES ('dev_member', 'workspace', ?, 'Asha Laptop', 'machine-asha', '', '', '@asha-laptop',
+                 ?, 'salt', '[]', NULL, ?, ?, NULL)`,
+      )
+      .run(member.id, await sha256Hex(deviceToken), now, now);
+
+    expect((await call(app, env, "/v1/me", { headers: { cookie } })).status).toBe(200);
+    expect((await call(app, env, "/v1/cards", { token: deviceToken })).status).toBe(200);
+
+    const revoked = await call(app, env, "/v1/team", {
+      method: "POST",
+      token: owner.token,
+      body: { person: "Asha", view: "none" },
+    });
+    expect(revoked.status).toBe(200);
+    expect((await call(app, env, "/v1/me", { headers: { cookie } })).status).toBe(401);
+    expect((await call(app, env, "/v1/cards", { token: deviceToken })).status).toBe(401);
+    expect(
+      ctx.db.one<{ session_version: number }>("SELECT session_version FROM identities WHERE id = ?", member.id)?.session_version,
+    ).toBe(2);
+    expect(
+      ctx.db.one<{ revoked_at: string | null }>("SELECT revoked_at FROM devices WHERE id = 'dev_member'")?.revoked_at,
+    ).not.toBeNull();
   });
 
   it("enforces global CSRF on cookie-authenticated mutations including logout and MCP", async () => {

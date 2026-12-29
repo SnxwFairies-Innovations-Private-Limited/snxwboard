@@ -15,6 +15,7 @@ import {
   readStreamCapped,
 } from "./http";
 import { takeFixedRateLimit } from "./ratelimit";
+import { secondsUntilUtcMidnight } from "./quotas";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SKEW_SECONDS = 300;
@@ -46,6 +47,7 @@ interface NormalisedEvent {
   type: string;
   source: string | null;
   payload: unknown;
+  resolves: string | null;
   receivedAt: string;
 }
 
@@ -87,6 +89,12 @@ async function sha256HexBytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function extractResolves(payload: unknown): string | null {
+  if (!isRecord(payload)) return null;
+  const value = payload.resolves;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 function normaliseEvents(parsed: unknown, seed: string): NormalisedEvent[] | null {
   const rawList = isRecord(parsed) && Array.isArray(parsed.events) ? parsed.events : [parsed];
   if (rawList.length === 0) return [];
@@ -108,11 +116,13 @@ function normaliseEvents(parsed: unknown, seed: string): NormalisedEvent[] | nul
         ? raw.id.trim().slice(0, 200)
         : `ops_${seed.slice(0, 40)}_${index}`;
     const source = typeof raw.source === "string" ? raw.source.trim().slice(0, 200) : null;
+    const payload = raw.payload === undefined ? raw : raw.payload;
     events.push({
       id,
       type,
       source: source || null,
-      payload: raw.payload === undefined ? raw : raw.payload,
+      payload,
+      resolves: extractResolves(payload),
       receivedAt,
     });
   }
@@ -258,16 +268,15 @@ export async function listNormalizedOpsEvents(
   const rawRows = rows.results ?? [];
   const resolvedIds = new Set<string>();
   const resolverRows = await env.DB.prepare(
-    `SELECT payload FROM ops_events
-      WHERE workspace_id = ? AND payload LIKE '%"resolves"%'
+    `SELECT resolves FROM ops_events
+      WHERE workspace_id = ? AND resolves IS NOT NULL
       ORDER BY seq DESC LIMIT 500`,
   )
     .bind(workspaceId)
-    .all<{ payload: string }>();
+    .all<{ resolves: string | null }>();
   for (const r of resolverRows.results ?? []) {
-    const parsed = safeParseJson(r.payload);
-    if (isRecord(parsed) && typeof parsed.resolves === "string" && parsed.resolves.trim()) {
-      resolvedIds.add(parsed.resolves.trim());
+    if (typeof r.resolves === "string" && r.resolves.trim()) {
+      resolvedIds.add(r.resolves.trim());
     }
   }
 
@@ -404,6 +413,11 @@ function fixedLimitResponse(c: Context<AppEnv>, retryAfter: number): Response {
   return jsonError(c, 429, "rate_limited", "Too many ops requests");
 }
 
+function quotaExceededResponse(c: Context<AppEnv>): Response {
+  c.header("retry-after", String(secondsUntilUtcMidnight()));
+  return jsonError(c, 429, "quota_exceeded", "Daily workspace ops quota exceeded");
+}
+
 export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
   let secret = "";
   let workspaceId = "workspace";
@@ -492,7 +506,7 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
     const maxEvents = eventsCap === 0 ? Number.MAX_SAFE_INTEGER : eventsCap;
     const maxBytes = bytesCap === 0 ? Number.MAX_SAFE_INTEGER : bytesCap;
     if (events.length > maxEvents || plain.byteLength > maxBytes) {
-      return jsonError(c, 429, "quota_exceeded", "Daily workspace ops quota exceeded");
+      return quotaExceededResponse(c);
     }
     const day = new Date().toISOString().slice(0, 10);
     const quotaRow = await c.env.DB.prepare(
@@ -509,15 +523,23 @@ export async function handleOpsEvent(c: Context<AppEnv>): Promise<Response> {
       .bind(workspaceId, day, events.length, plain.byteLength, nowIso(), maxEvents, maxBytes)
       .first();
     if (!quotaRow) {
-      return jsonError(c, 429, "quota_exceeded", "Daily workspace ops quota exceeded");
+      return quotaExceededResponse(c);
     }
   }
 
   const statements = events.map((event) =>
     c.env.DB.prepare(
-      `INSERT OR IGNORE INTO ops_events (workspace_id, id, type, source, payload, received_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).bind(workspaceId, event.id, event.type, event.source, JSON.stringify(event.payload), event.receivedAt),
+      `INSERT OR IGNORE INTO ops_events (workspace_id, id, type, source, payload, resolves, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      workspaceId,
+      event.id,
+      event.type,
+      event.source,
+      JSON.stringify(event.payload),
+      event.resolves,
+      event.receivedAt,
+    ),
   );
 
   const results: Array<{

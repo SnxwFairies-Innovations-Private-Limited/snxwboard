@@ -27,6 +27,7 @@ interface Client {
   handle: string;
   tasksOnly: boolean;
   deviceId: string | null;
+  identityId: string | null;
   writer: WritableStreamDefaultWriter<Uint8Array>;
   ready: boolean;
   pending: QueuedFrame[];
@@ -39,6 +40,7 @@ interface SocketAttachment {
   handle: string;
   tasksOnly: boolean;
   deviceId: string | null;
+  identityId: string | null;
   workspaceId: string;
   connectedAt: number;
 }
@@ -118,10 +120,12 @@ export class WorkspaceHub {
     if (request.method === "DELETE" && url.pathname === "/streams") {
       const handle = url.searchParams.get("handle");
       const deviceId = url.searchParams.get("device_id");
+      const identityId = url.searchParams.get("identity_id");
       let closed = 0;
       const matches = [...this.clients.values()].filter((client) => {
         if (handle && client.handle !== handle) return false;
         if (deviceId && client.deviceId !== deviceId) return false;
+        if (identityId && client.identityId !== identityId) return false;
         return true;
       });
       for (const client of matches) {
@@ -133,6 +137,7 @@ export class WorkspaceHub {
         if (!attachment) continue;
         if (handle && attachment.handle !== handle) continue;
         if (deviceId && attachment.deviceId !== deviceId) continue;
+        if (identityId && attachment.identityId !== identityId) continue;
         try {
           ws.close(4001, "access changed");
           closed += 1;
@@ -168,6 +173,7 @@ export class WorkspaceHub {
         handle: record.handle,
         tasksOnly: record.tasksOnly === true,
         deviceId: typeof record.deviceId === "string" ? record.deviceId : null,
+        identityId: typeof record.identityId === "string" ? record.identityId : null,
         workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : "workspace",
         connectedAt: typeof record.connectedAt === "number" ? record.connectedAt : 0,
       };
@@ -194,6 +200,7 @@ export class WorkspaceHub {
     }
     const tasksOnly = url.searchParams.get("tasks_only") === "1";
     const deviceId = optionalString(url.searchParams.get("device_id"), 120);
+    const identityId = optionalString(url.searchParams.get("identity_id"), 120);
     const workspaceId = this.workspaceFor(url);
     const nowMs = Date.now();
     const clientAddress = url.searchParams.get("client_ip")?.trim() || "unknown";
@@ -275,6 +282,7 @@ export class WorkspaceHub {
       handle,
       tasksOnly,
       deviceId,
+      identityId,
       workspaceId,
       connectedAt: nowMs,
     } satisfies SocketAttachment);
@@ -282,52 +290,62 @@ export class WorkspaceHub {
     let cursor = lastEventId ?? 0;
     this.replaying.add(server);
     this.replayBuffers.set(server, []);
-    if (!tasksOnly) {
-      for (;;) {
-        const page =
-          lastEventId === null
-            ? await this.env.DB.prepare(
-                `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
-                   FROM messages
-                  WHERE workspace_id = ? AND to_handle = ? AND status = 'unread' AND seq > ?
-                  ORDER BY seq ASC
-                  LIMIT ?`,
-              )
-                .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
-                .all<MessageRow>()
-            : await this.env.DB.prepare(
-                `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
-                   FROM messages
-                  WHERE workspace_id = ? AND to_handle = ? AND seq > ?
-                  ORDER BY seq ASC
-                  LIMIT ?`,
-              )
-                .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
-                .all<MessageRow>();
-        const rows = page.results ?? [];
-        for (const message of rows) {
-          server.send(
-            JSON.stringify({ event: "message", id: message.seq, data: messagePayload(message) }),
-          );
-          cursor = message.seq;
+    try {
+      if (!tasksOnly) {
+        for (;;) {
+          const page =
+            lastEventId === null
+              ? await this.env.DB.prepare(
+                  `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
+                     FROM messages
+                    WHERE workspace_id = ? AND to_handle = ? AND status = 'unread' AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?`,
+                )
+                  .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
+                  .all<MessageRow>()
+              : await this.env.DB.prepare(
+                  `SELECT seq, id, thread_id, card_id, from_handle, to_handle, command, body, status, created_at, updated_at
+                     FROM messages
+                    WHERE workspace_id = ? AND to_handle = ? AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?`,
+                )
+                  .bind(workspaceId, handle, cursor, REPLAY_LIMIT)
+                  .all<MessageRow>();
+          const rows = page.results ?? [];
+          for (const message of rows) {
+            server.send(
+              JSON.stringify({ event: "message", id: message.seq, data: messagePayload(message) }),
+            );
+            cursor = message.seq;
+          }
+          if (rows.length < REPLAY_LIMIT) break;
         }
-        if (rows.length < REPLAY_LIMIT) break;
       }
-    }
-    server.send(JSON.stringify({ event: "ready", replayed_through: cursor }));
-    this.replaying.delete(server);
-    const buffered = this.replayBuffers.get(server) ?? [];
-    this.replayBuffers.delete(server);
-    const sentSeqs = new Set<number>();
-    for (const item of buffered) {
-      if (typeof item.seq === "number") {
-        if (item.seq <= cursor || sentSeqs.has(item.seq)) continue;
-        sentSeqs.add(item.seq);
+      server.send(JSON.stringify({ event: "ready", replayed_through: cursor }));
+      this.replaying.delete(server);
+      const buffered = this.replayBuffers.get(server) ?? [];
+      this.replayBuffers.delete(server);
+      const sentSeqs = new Set<number>();
+      for (const item of buffered) {
+        if (typeof item.seq === "number") {
+          if (item.seq <= cursor || sentSeqs.has(item.seq)) continue;
+          sentSeqs.add(item.seq);
+        }
+        try {
+          server.send(item.frame);
+        } catch {
+        }
       }
+    } catch {
+      this.replaying.delete(server);
+      this.replayBuffers.delete(server);
       try {
-        server.send(item.frame);
+        server.close(1011, "replay failed");
       } catch {
       }
+      return json({ error: { code: "replay_failed", message: "Failed to replay inbox" } }, 500);
     }
     try {
       return new Response(null, { status: 101, webSocket: client } as ResponseInit);
@@ -421,6 +439,7 @@ export class WorkspaceHub {
       handle,
       tasksOnly: url.searchParams.get("tasks_only") === "1",
       deviceId: optionalString(url.searchParams.get("device_id"), 120),
+      identityId: optionalString(url.searchParams.get("identity_id"), 120),
       writer,
       ready: false,
       pending: [],
@@ -600,7 +619,18 @@ export class WorkspaceHub {
       }
       if (this.replaying.has(ws)) {
         const buffer = this.replayBuffers.get(ws);
-        if (buffer) buffer.push({ frame, seq });
+        if (buffer) {
+          if (buffer.length >= MAX_BACKLOG) {
+            try {
+              ws.close(1011, "replay backlog overflow");
+            } catch {
+            }
+            this.replaying.delete(ws);
+            this.replayBuffers.delete(ws);
+            continue;
+          }
+          buffer.push({ frame, seq });
+        }
         continue;
       }
       try {
