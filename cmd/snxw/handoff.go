@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/snxwfairies/snxwboard/internal/config"
+	"github.com/snxwfairies/snxwboard/internal/mcpboard"
 )
 
 func runHandoff(args []string) error {
@@ -173,6 +175,10 @@ func handoffRequest(method, path string, body any, wantStatus int) error {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != wantStatus {
+		backend := mcpboard.NewHTTPBackend(cfg.Addr, cfg.Token)
+		if err := backend.OutdatedDaemonError(context.Background(), req.URL.Path, resp.StatusCode, raw); err != nil {
+			return err
+		}
 		return fmt.Errorf("%s %s failed: %s: %s", method, path, resp.Status, bytes.TrimSpace(raw))
 	}
 	fmt.Printf("%s\n", bytes.TrimSpace(raw))

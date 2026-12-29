@@ -30,6 +30,13 @@ const (
 	writeTimeout          = 10 * time.Second
 )
 
+type CloudStatus struct {
+	Enabled   bool   `json:"enabled"`
+	Connected bool   `json:"connected"`
+	Handle    string `json:"handle,omitempty"`
+	URL       string `json:"url,omitempty"`
+}
+
 type Options struct {
 	Store          *store.Store
 	Token          string
@@ -38,16 +45,18 @@ type Options struct {
 	IngestCapacity int
 	StaleAfter     time.Duration
 	OnFlush        func(events []store.Event, sessions []fold.Session)
+	CloudStatus    func() CloudStatus
 }
 
 type Server struct {
-	st      *store.Store
-	token   string
-	version string
-	log     *slog.Logger
-	ingest  chan store.Event
-	folder  *fold.Folder
-	onFlush func(events []store.Event, sessions []fold.Session)
+	st          *store.Store
+	token       string
+	version     string
+	log         *slog.Logger
+	ingest      chan store.Event
+	folder      *fold.Folder
+	onFlush     func(events []store.Event, sessions []fold.Session)
+	cloudStatus func() CloudStatus
 
 	staleAfter time.Duration
 
@@ -74,17 +83,18 @@ func New(opts Options) *Server {
 		opts.StaleAfter = defaultStaleAfter
 	}
 	return &Server{
-		staleAfter: opts.StaleAfter,
-		st:         opts.Store,
-		token:      opts.Token,
-		version:    opts.Version,
-		log:        opts.Logger,
-		ingest:     make(chan store.Event, opts.IngestCapacity),
-		folder:     fold.New(),
-		onFlush:    opts.OnFlush,
-		closing:    make(chan struct{}),
-		done:       make(chan struct{}),
-		subs:       make(map[*subscriber]struct{}),
+		staleAfter:  opts.StaleAfter,
+		st:          opts.Store,
+		token:       opts.Token,
+		version:     opts.Version,
+		log:         opts.Logger,
+		ingest:      make(chan store.Event, opts.IngestCapacity),
+		folder:      fold.New(),
+		onFlush:     opts.OnFlush,
+		cloudStatus: opts.CloudStatus,
+		closing:     make(chan struct{}),
+		done:        make(chan struct{}),
+		subs:        make(map[*subscriber]struct{}),
 	}
 }
 
@@ -208,7 +218,11 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version})
+	cloud := CloudStatus{}
+	if s.cloudStatus != nil {
+		cloud = s.cloudStatus()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version, "cloud": cloud})
 }
 
 func (s *Server) loopbackGuard(next http.Handler) http.Handler {
