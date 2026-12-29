@@ -1,5 +1,5 @@
 import type { MiddlewareHandler } from "hono";
-import type { AppEnv, Env } from "./types";
+import type { AppEnv, Env, Identity } from "./types";
 import { jsonError } from "./http";
 
 const WINDOW_MS = 60_000;
@@ -125,19 +125,63 @@ export function takeWorkspaceRateLimit(
   return takeFixedRateLimit(`ws:${workspaceId}`, Math.max(general * 2, 240), 1, now);
 }
 
+async function isSharedBucketExempt(
+  env: Env,
+  identity: Identity,
+  method: string,
+  path: string,
+): Promise<boolean> {
+  const upper = method.toUpperCase();
+  if (upper === "POST" && path === "/v1/devices/self/revoke") {
+    return identity.auth_method === "device" && Boolean(identity.device_id);
+  }
+  const match =
+    upper === "DELETE"
+      ? /^\/v1\/devices\/([^/]+)$/.exec(path)
+      : upper === "POST"
+        ? /^\/v1\/devices\/([^/]+)\/revoke$/.exec(path)
+        : null;
+  const rawId = match?.[1];
+  if (!rawId || rawId === "self") return false;
+  let id = rawId;
+  try {
+    id = decodeURIComponent(rawId);
+  } catch {
+  }
+  try {
+    const row = await env.DB.prepare(
+      "SELECT revoked_at FROM devices WHERE id = ? AND workspace_id = ?",
+    )
+      .bind(id, identity.workspace_id || "workspace")
+      .first<{ revoked_at: string | null }>();
+    return Boolean(row && row.revoked_at === null);
+  } catch {
+    return false;
+  }
+}
+
 export const rateLimit: MiddlewareHandler<AppEnv> = async (c, next) => {
   const identity = c.get("identity");
   if (!identity) return next();
   const workspaceId = identity.workspace_id || "workspace";
-  const retryAfter =
-    takeWorkspaceRateLimit(c.env, workspaceId) ??
-    takeRateLimit(c.env, identity.handle, "general", 1, Date.now(), workspaceId) ??
-    (c.req.method === "POST" && c.req.path === CLIP_PATH
-      ? takeRateLimit(c.env, identity.handle, "clip", 1, Date.now(), workspaceId)
-      : null);
-  if (retryAfter !== null) {
-    c.header("retry-after", String(retryAfter));
+  const perHandle = takeRateLimit(c.env, identity.handle, "general", 1, Date.now(), workspaceId);
+  if (perHandle !== null) {
+    c.header("retry-after", String(perHandle));
     return jsonError(c, 429, "rate_limited", RATE_LIMITED_MESSAGE);
+  }
+  if (c.req.method === "POST" && c.req.path === CLIP_PATH) {
+    const clip = takeRateLimit(c.env, identity.handle, "clip", 1, Date.now(), workspaceId);
+    if (clip !== null) {
+      c.header("retry-after", String(clip));
+      return jsonError(c, 429, "rate_limited", RATE_LIMITED_MESSAGE);
+    }
+  }
+  if (!(await isSharedBucketExempt(c.env, identity, c.req.method, c.req.path))) {
+    const shared = takeWorkspaceRateLimit(c.env, workspaceId);
+    if (shared !== null) {
+      c.header("retry-after", String(shared));
+      return jsonError(c, 429, "rate_limited", RATE_LIMITED_MESSAGE);
+    }
   }
   return next();
 };

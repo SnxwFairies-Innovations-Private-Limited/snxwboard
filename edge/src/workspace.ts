@@ -365,28 +365,32 @@ export async function handleUpdateProject(c: Context<AppEnv>): Promise<Response>
 export async function handleDeleteProject(c: Context<AppEnv>): Promise<Response> {
   const denied = rejectObserver(c);
   if (denied) return denied;
-  const id = c.req.param("id");
+  const id = c.req.param("id") ?? "";
+  if (!id || id.length > 128) {
+    return jsonError(c, 400, "invalid_id", "Project id is invalid");
+  }
   const identity = c.get("identity");
-
+  const now = nowIso();
   const results = await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE cards SET project_id = NULL WHERE workspace_id = ? AND project_id = ?").bind(
-      identity.workspace_id,
-      id,
-    ),
-    c.env.DB.prepare("UPDATE notes SET project_id = NULL WHERE workspace_id = ? AND project_id = ?").bind(
-      identity.workspace_id,
-      id,
-    ),
+    c.env.DB.prepare(
+      `UPDATE cards SET project_id = NULL
+        WHERE workspace_id = ? AND project_id = ?
+          AND EXISTS (SELECT 1 FROM projects WHERE workspace_id = ? AND id = ?)`,
+    ).bind(identity.workspace_id, id, identity.workspace_id, id),
+    c.env.DB.prepare(
+      `UPDATE notes SET project_id = NULL
+        WHERE workspace_id = ? AND project_id = ?
+          AND EXISTS (SELECT 1 FROM projects WHERE workspace_id = ? AND id = ?)`,
+    ).bind(identity.workspace_id, id, identity.workspace_id, id),
     c.env.DB.prepare("DELETE FROM projects WHERE workspace_id = ? AND id = ?").bind(
       identity.workspace_id,
       id,
     ),
-    auditStmt(c.env.DB, {
-      actor: identity.handle,
-      action: "project.delete",
-      subject: id,
-      workspace_id: identity.workspace_id,
-    }),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'project.delete', ?, '{}', ?
+        WHERE changes() > 0`,
+    ).bind(identity.workspace_id, newId("aud"), identity.handle, id, now),
   ]);
   if (Number(results[2]?.meta?.changes ?? 0) === 0) {
     return jsonError(c, 404, "not_found", "Project not found");

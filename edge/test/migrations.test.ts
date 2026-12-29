@@ -30,42 +30,59 @@ function assertHardenedSchema(db: DatabaseSync): void {
 }
 
 describe("D1 migrations", () => {
-  it("applies 0001 through 0008 on a fresh database", () => {
+  it("applies 0001 through 0009 on a fresh database", () => {
     const db = new DatabaseSync(":memory:");
     try {
       for (const file of MIGRATION_FILES) db.exec(migrationSql(file));
-      expect(MIGRATION_FILES).toContain("0008_hardening_quotas_and_sessions.sql");
+      expect(MIGRATION_FILES).toContain("0009_ops_resolves_covering_index.sql");
       assertHardenedSchema(db);
     } finally {
       db.close();
     }
   });
 
-  it("upgrades an existing 0001..0007 database forward with 0008 without data loss", () => {
+  it("upgrades an existing 0001..0008 database forward with 0009 without data loss", () => {
     const db = new DatabaseSync(":memory:");
     try {
-      for (const file of MIGRATION_FILES.filter((name) => name < "0008")) {
+      for (const file of MIGRATION_FILES.filter((name) => name < "0009")) {
         db.exec(migrationSql(file));
       }
       const now = new Date().toISOString();
       db.prepare(
         "INSERT INTO identities (id, handle, role, workspace_id, created_at, updated_at) VALUES ('idn_pre', '@pre', 'builder', 'workspace', ?, ?)",
       ).run(now, now);
-      db.prepare(
+      const insertEvent = db.prepare(
         `INSERT INTO ops_events (workspace_id, id, type, source, payload, received_at)
-         VALUES ('workspace', 'evt_pre', 'deploy', 'test', '{}', ?)`,
-      ).run(now);
+         VALUES ('workspace', ?, ?, 'test', ?, ?)`,
+      );
+      insertEvent.run("evt_pre", "deploy", "{}", now);
+      insertEvent.run("evt_fixed_pre", "fixed", JSON.stringify({ resolves: "  evt_broken_pre  " }), now);
+      insertEvent.run("evt_bad_json", "fixed", "not-json", now);
+      insertEvent.run("evt_non_text_resolves", "fixed", JSON.stringify({ resolves: 42 }), now);
       db.prepare(
         "INSERT INTO workspace_daily_quotas (workspace_id, day, ops_events, ops_bytes, updated_at) VALUES ('workspace', '2026-12-29', 2, 10, ?)",
       ).run(now);
 
-      db.exec(migrationSql("0008_hardening_quotas_and_sessions.sql"));
+      db.exec(migrationSql("0009_ops_resolves_covering_index.sql"));
       assertHardenedSchema(db);
+      const indexSql = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_ops_events_resolves'")
+        .get() as { sql?: string } | undefined;
+      expect(indexSql?.sql).toContain("workspace_id, seq, resolves");
       expect(
         db.prepare("SELECT session_version FROM identities WHERE id = 'idn_pre'").get(),
       ).toMatchObject({ session_version: 1 });
       expect(
         db.prepare("SELECT resolves FROM ops_events WHERE id = 'evt_pre'").get(),
+      ).toMatchObject({ resolves: null });
+      expect(
+        db.prepare("SELECT resolves FROM ops_events WHERE id = 'evt_fixed_pre'").get(),
+      ).toMatchObject({ resolves: "evt_broken_pre" });
+      expect(
+        db.prepare("SELECT resolves FROM ops_events WHERE id = 'evt_bad_json'").get(),
+      ).toMatchObject({ resolves: null });
+      expect(
+        db.prepare("SELECT resolves FROM ops_events WHERE id = 'evt_non_text_resolves'").get(),
       ).toMatchObject({ resolves: null });
       expect(
         db
@@ -74,6 +91,16 @@ describe("D1 migrations", () => {
           )
           .get(),
       ).toMatchObject({ ops_events: 2, ops_bytes: 10, write_rows: 0, write_bytes: 0 });
+
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT resolves FROM ops_events
+            WHERE workspace_id = ? AND resolves IS NOT NULL
+            ORDER BY seq DESC LIMIT 500`,
+        )
+        .all("workspace") as Array<{ detail?: string }>;
+      expect(plan.some((row) => (row.detail ?? "").includes("idx_ops_events_resolves"))).toBe(true);
     } finally {
       db.close();
     }

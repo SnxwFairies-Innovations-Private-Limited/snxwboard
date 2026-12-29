@@ -57,3 +57,10 @@ export function parseMaxIdentities(raw: string | undefined): number {
   if (!trimmed || !/^\d+$/.test(trimmed)) return 25;
   return Number(trimmed);
 }
+
+export function parseMaxDevices(raw: string | undefined): number {
+  const trimmed = raw?.trim();
+  if (trimmed === "0") return 0;
+  if (!trimmed || !/^\d+$/.test(trimmed)) return 50;
+  return Number(trimmed);
+}

@@ -2,10 +2,11 @@ import type { Context } from "hono";
 import type { AppEnv, DeviceAuthRequestRow, DeviceRow, Env, Identity, PresenceRow } from "./types";
 import { DEVICE_TOKEN_PREFIX, constantTimeEqual, derivePurposeKey, isPrivileged, sha256Hex } from "./auth";
 import { parseAllowedOrigins } from "./cors";
-import { auditStmt, hubStub } from "./core";
+import { hubStub } from "./core";
 import { jsonError, newId, nowIso, readJsonObject } from "./http";
 import { webAppOrigin } from "./oauth";
 import { takeRateLimit } from "./ratelimit";
+import { parseMaxDevices } from "./quotas";
 
 const encoder = new TextEncoder();
 const USER_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -513,6 +514,7 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
   )
     .bind(workspaceId, pending.machine_id)
     .first<DeviceRow>();
+  const deviceCap = parseMaxDevices(c.env.MAX_DEVICES_PER_WORKSPACE);
   const handle =
     replaced?.handle ?? (await uniqueDeviceHandle(c.env, identity, pending.device_name, pending.machine_id));
   const deviceId = newId("dev");
@@ -531,13 +533,44 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
   });
   const now = nowIso();
 
+  const approveRequestStmt =
+    deviceCap > 0
+      ? c.env.DB.prepare(
+          `UPDATE device_auth_requests
+              SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
+                  grant_ciphertext = ?, approved_at = ?
+            WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?
+              AND (
+                EXISTS (
+                  SELECT 1 FROM devices
+                   WHERE workspace_id = ? AND machine_id = ? AND revoked_at IS NULL
+                )
+                OR (
+                  SELECT COUNT(*) FROM devices
+                   WHERE workspace_id = ? AND revoked_at IS NULL
+                ) < ?
+              )`,
+        ).bind(
+          workspaceId,
+          identity.id,
+          deviceId,
+          grantCiphertext,
+          now,
+          codeHash,
+          now,
+          workspaceId,
+          pending.machine_id,
+          workspaceId,
+          deviceCap,
+        )
+      : c.env.DB.prepare(
+          `UPDATE device_auth_requests
+              SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
+                  grant_ciphertext = ?, approved_at = ?
+            WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?`,
+        ).bind(workspaceId, identity.id, deviceId, grantCiphertext, now, codeHash, now);
   const statements = [
-    c.env.DB.prepare(
-      `UPDATE device_auth_requests
-          SET status = 'approved', workspace_id = ?, approved_by_identity_id = ?, device_id = ?,
-              grant_ciphertext = ?, approved_at = ?
-        WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?`,
-    ).bind(workspaceId, identity.id, deviceId, grantCiphertext, now, codeHash, now),
+    approveRequestStmt,
     c.env.DB.prepare(
       `UPDATE devices
           SET revoked_at = ?, updated_at = ?
@@ -624,12 +657,15 @@ export async function handleDeviceApprove(c: Context<AppEnv>): Promise<Response>
 
   if (Number(results[0]?.meta?.changes ?? 0) === 0) {
     const existing = await c.env.DB.prepare(
-      "SELECT expires_at FROM device_auth_requests WHERE user_code_hash = ?",
+      "SELECT status, expires_at FROM device_auth_requests WHERE user_code_hash = ?",
     )
       .bind(codeHash)
-      .first<{ expires_at: string }>();
+      .first<{ status: string; expires_at: string }>();
     if (!existing || Date.parse(existing.expires_at) <= Date.now()) {
       return jsonError(c, 410, "expired_token", "Device authorization request has expired");
+    }
+    if (existing.status === "pending") {
+      return jsonError(c, 429, "device_limit_reached", "Active device limit reached for this workspace");
     }
     return jsonError(c, 409, "already_handled", "Device authorization request was already handled");
   }
@@ -908,24 +944,27 @@ export async function handleRevokeDevice(c: Context<AppEnv>): Promise<Response> 
     if (csrf) return csrf;
   }
   const id = c.req.param("id") ?? "";
-  if (!id) return jsonError(c, 400, "invalid_id", "device id is required");
+  if (!id || id.length > 128) return jsonError(c, 400, "invalid_id", "device id is required");
   const device = await c.env.DB.prepare("SELECT * FROM devices WHERE id = ? AND workspace_id = ?")
     .bind(id, identity.workspace_id)
     .first<DeviceRow>();
   if (!device) return jsonError(c, 404, "not_found", "Device not found");
   const now = nowIso();
+  const detail = JSON.stringify({
+    device_name: device.device_name,
+    machine_id: device.machine_id,
+    handle: device.handle,
+  });
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE devices SET revoked_at = ?, updated_at = ?
         WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`,
     ).bind(now, now, id, identity.workspace_id),
-    auditStmt(c.env.DB, {
-      actor: identity.handle,
-      action: "device.revoked",
-      subject: id,
-      detail: { device_name: device.device_name, machine_id: device.machine_id, handle: device.handle },
-      workspace_id: device.workspace_id,
-    }),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'device.revoked', ?, ?, ?
+        WHERE changes() > 0`,
+    ).bind(device.workspace_id, newId("aud"), identity.handle, id, detail, now),
   ]);
   const revoked = Number(results[0]?.meta?.changes ?? 0) > 0;
   const closed = await closeDeviceStreams(c.env, device.workspace_id, id);
@@ -949,18 +988,21 @@ export async function handleSelfRevokeDevice(c: Context<AppEnv>): Promise<Respon
     .first<DeviceRow>();
   if (!device) return jsonError(c, 404, "not_found", "Device not found");
   const now = nowIso();
+  const detail = JSON.stringify({
+    device_name: device.device_name,
+    machine_id: device.machine_id,
+    self: true,
+  });
   const results = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE devices SET revoked_at = ?, updated_at = ?
         WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`,
     ).bind(now, now, device.id, identity.workspace_id),
-    auditStmt(c.env.DB, {
-      actor: identity.handle,
-      action: "device.revoked",
-      subject: device.id,
-      detail: { device_name: device.device_name, machine_id: device.machine_id, self: true },
-      workspace_id: device.workspace_id,
-    }),
+    c.env.DB.prepare(
+      `INSERT INTO audit_events (workspace_id, id, actor, action, subject, detail, created_at)
+       SELECT ?, ?, ?, 'device.revoked', ?, ?, ?
+        WHERE changes() > 0`,
+    ).bind(device.workspace_id, newId("aud"), identity.handle, device.id, detail, now),
   ]);
   const revoked = Number(results[0]?.meta?.changes ?? 0) > 0;
   const closed = await closeDeviceStreams(c.env, device.workspace_id, device.id);

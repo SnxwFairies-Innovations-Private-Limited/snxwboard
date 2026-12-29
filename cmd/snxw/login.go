@@ -269,8 +269,14 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 	var grant deviceGrant
 	pendingPrinted := false
 	transientFailures := 0
+	var forcedWait time.Duration
 	for {
-		if err := loginPollWait(ctx, interval); err != nil {
+		wait := interval
+		if forcedWait > 0 {
+			wait = forcedWait
+			forcedWait = 0
+		}
+		if err := loginPollWait(ctx, wait); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				fmt.Println("Login cancelled.")
 				return nil
@@ -317,7 +323,11 @@ func loginWithContext(ctx context.Context, opts loginOptions) error {
 				if seconds > 60 {
 					seconds = 60
 				}
-				interval = time.Duration(seconds) * time.Second
+				retryAfter := time.Duration(seconds) * time.Second
+				if retryAfter < interval {
+					retryAfter = interval
+				}
+				forcedWait = retryAfter
 			} else {
 				interval += 5 * time.Second
 				if interval > 60*time.Second {

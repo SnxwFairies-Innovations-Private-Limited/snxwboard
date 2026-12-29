@@ -1,7 +1,8 @@
 import { Cron } from "croner";
 import type { Env, MessageRow, ScheduleRow } from "./types";
 import { messagePayload, broadcast } from "./core";
-import { newId } from "./http";
+import { newId, utf8Length } from "./http";
+import { consumeWorkspaceWriteQuota } from "./quotas";
 
 function compile(cron: string): Cron {
   const trimmed = cron.trim();
@@ -73,6 +74,23 @@ export async function runDueSchedules(env: Env, now = new Date()): Promise<{ fir
           nowStr,
         ),
       ]);
+      continue;
+    }
+
+    const quota = await consumeWorkspaceWriteQuota(
+      env,
+      workspaceId,
+      utf8Length(schedule.body) + 256,
+      now.getTime(),
+    );
+    if (!quota.ok) {
+      await env.DB.prepare(
+        `UPDATE schedules
+            SET next_run_at = ?, updated_at = ?
+          WHERE id = ? AND workspace_id = ? AND enabled = 1 AND next_run_at = ?`,
+      )
+        .bind(next, nowStr, schedule.id, workspaceId, schedule.next_run_at)
+        .run();
       continue;
     }
 

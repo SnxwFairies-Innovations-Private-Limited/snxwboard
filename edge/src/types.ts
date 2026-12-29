@@ -31,6 +31,7 @@ export interface Env {
   OPS_DAILY_EVENTS_CAP?: string;
   OPS_DAILY_BYTES_CAP?: string;
   MAX_IDENTITIES_PER_WORKSPACE?: string;
+  MAX_DEVICES_PER_WORKSPACE?: string;
   WORKSPACE_DAILY_WRITES_CAP?: string;
   WORKSPACE_DAILY_BYTES_CAP?: string;
   GITHUB_WEBHOOK_SECRET?: string;
