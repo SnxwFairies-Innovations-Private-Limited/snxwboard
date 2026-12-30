@@ -234,15 +234,23 @@ async function authorizeRequest(c: Context<AppEnv>, params: URLSearchParams): Pr
   return { request, client };
 }
 
-function consentPage(request: OAuthRequest): Response {
-  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Connect SnxwBoard</title></head><body><main><h1>Connect to SnxwBoard</h1><p>This client requests access to your SnxwBoard account.</p><p>Permissions: ${request.scope}</p><form method="post" action="/oauth/mcp/authorize"><input type="hidden" name="csrf" value="${request.csrf}"><button name="decision" value="approve">Approve</button><button name="decision" value="deny">Deny</button></form></main></body></html>`;
+function googleOAuthConfigured(env: Env): boolean {
+  return Boolean(env.GOOGLE_CLIENT_ID?.trim() && env.GOOGLE_CLIENT_SECRET?.trim());
+}
+
+function consentPage(request: OAuthRequest, requireToken = false): Response {
+  const tokenField = requireToken
+    ? `<label style="display:block;margin:16px 0"><span>Owner API Token</span><input type="password" name="owner_token" required autocomplete="off" placeholder="snxw_..." style="display:block;width:100%;max-width:420px;padding:10px;margin-top:6px;border:1px solid #cbd5e1;border-radius:6px"></label>`
+    : "";
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Connect SnxwBoard</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 20px"><main><h1>Connect to SnxwBoard</h1><p>This client requests access to your SnxwBoard workspace.</p><p><strong>Permissions:</strong> ${request.scope}</p><form method="post" action="/oauth/mcp/authorize"><input type="hidden" name="csrf" value="${request.csrf}">${tokenField}<div style="display:flex;gap:12px;margin-top:20px"><button name="decision" value="approve" style="padding:10px 18px;background:#0f172a;color:#fff;border:0;border-radius:6px;cursor:pointer">Approve</button><button name="decision" value="deny" style="padding:10px 18px;background:#f1f5f9;color:#0f172a;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer">Deny</button></div></form></main></body></html>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 function authorizedIdentity(env: Env, identity: Identity): boolean {
-  if (!isPrivileged(identity) || !identity.email) return false;
+  if (!isPrivileged(identity)) return false;
   const owners = getOwnerEmails(env);
-  return owners.includes(identity.email.toLowerCase());
+  if (identity.email) return owners.includes(identity.email.toLowerCase());
+  return identity.role === "owner";
 }
 
 async function createCode(env: Env, request: OAuthRequest, identity: Identity): Promise<string> {
@@ -258,10 +266,18 @@ async function storeConsent(env: Env, request: OAuthRequest): Promise<void> {
 }
 
 export async function handleMcpAuthorize(c: Context<AppEnv>): Promise<Response> {
+  if (!c.env.SESSION_SECRET?.trim()) return oauthError(c, 503, "oauth_not_configured", "Session secret is not configured");
   if (c.req.method === "POST") {
     const params = await requestParameters(c);
     const stored = await openRequest(c.env, parseCookieValue(c.req.header("cookie") ?? null, PENDING_COOKIE));
-    const identity = await authenticateRequest(c.req.raw, c.env);
+    let identity = await authenticateRequest(c.req.raw, c.env);
+    const ownerToken = params.get("owner_token")?.trim() ?? "";
+    if (!identity && ownerToken) {
+      identity = await authenticateRequest(
+        new Request(c.req.url, { headers: { authorization: `Bearer ${ownerToken}` } }),
+        c.env,
+      );
+    }
     if (!stored || !identity || !authorizedIdentity(c.env, identity) || !constantTimeEqual(params.get("csrf") ?? "", stored.csrf)) {
       return oauthError(c, 403, "access_denied", "Consent could not be verified");
     }
@@ -289,6 +305,9 @@ export async function handleMcpAuthorize(c: Context<AppEnv>): Promise<Response> 
   const sealed = await sealRequest(c.env, parsed.request);
   if (!identity) {
     await storeConsent(c.env, parsed.request);
+    if (!googleOAuthConfigured(c.env)) {
+      return new Response(consentPage(parsed.request, true).body, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "set-cookie": pendingCookie(sealed, PENDING_TTL), "cache-control": "no-store" } });
+    }
     const login = new URL("/v1/auth/google/start", origin(c));
     login.searchParams.set("next", "/oauth/mcp/authorize/resume");
     return new Response(null, { status: 302, headers: { location: login.toString(), "set-cookie": pendingCookie(sealed, PENDING_TTL), "cache-control": "no-store" } });

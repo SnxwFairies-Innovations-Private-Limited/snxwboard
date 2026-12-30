@@ -145,7 +145,7 @@ describe("MCP OAuth 2.1", () => {
 
   it("supports a public PKCE DCR client and validates resource audience across api and mcp hosts", async () => {
     const { env: base, db } = createTestContext();
-    const env = oauthEnv(base);
+    const env = { ...oauthEnv(base), GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsec" };
     const cookie = await ownerCookie(db, env);
     const registered = await call(app, env, "/oauth/mcp/register", { method: "POST", body: { redirect_uris: [redirectUri], token_endpoint_auth_method: "none" } });
     expect(registered.status).toBe(201);
@@ -206,7 +206,7 @@ describe("MCP OAuth 2.1", () => {
 
   it("requires owner consent, checks CSRF and exchanges a single-use PKCE code", async () => {
     const { env: base, db } = createTestContext();
-    const env = oauthEnv(base);
+    const env = { ...oauthEnv(base), GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsec" };
     const cookie = await ownerCookie(db, env);
     const consent = await authRequest(env, cookie, "client-state");
     expect(consent.status).toBe(200);
@@ -250,7 +250,7 @@ describe("MCP OAuth 2.1", () => {
 
   it("rejects a wrong PKCE verifier and supports HTTP Basic client authentication", async () => {
     const { env: base, db } = createTestContext();
-    const env = oauthEnv(base);
+    const env = { ...oauthEnv(base), GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsec" };
     const cookie = await ownerCookie(db, env);
     const consent = await authRequest(env, cookie);
     const pending = consent.headers.get("set-cookie")!.split(";")[0]!;
@@ -266,7 +266,7 @@ describe("MCP OAuth 2.1", () => {
 
   it("rotates refresh tokens and revokes a family when an old token is replayed", async () => {
     const { env: base, db } = createTestContext();
-    const env = oauthEnv(base);
+    const env = { ...oauthEnv(base), GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsec" };
     const cookie = await ownerCookie(db, env);
     const consent = await authRequest(env, cookie);
     const pending = consent.headers.get("set-cookie")!.split(";")[0]!;
@@ -287,7 +287,7 @@ describe("MCP OAuth 2.1", () => {
 
   it("denies non-owner authorization and accepts static client credentials in the request body", async () => {
     const { env: base, db } = createTestContext();
-    const env = oauthEnv(base);
+    const env = { ...oauthEnv(base), GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsec" };
     const stranger = await seedIdentity(db, "@builder", "builder", undefined, "builder@example.com");
     const row = db.one<{ id: string; session_version: number }>("SELECT id, session_version FROM identities WHERE email = ?", "builder@example.com")!;
     const cookieValue = await signCookieValue(JSON.stringify({ typ: "session", sub: row.id, sv: row.session_version, exp: Math.floor(Date.now() / 1000) + 3600 }), env.SESSION_SECRET!, "session");
@@ -295,5 +295,34 @@ describe("MCP OAuth 2.1", () => {
     const denied = await authRequest(env, cookie);
     expect(denied.status).toBe(403);
     expect(stranger.token).toBeTruthy();
+  });
+
+  it("renders owner token consent fallback when Google OAuth is not configured and exchanges code on valid owner token", async () => {
+    const { env: base, db } = createTestContext();
+    const env = oauthEnv(base);
+    const ownerToken = await seedIdentity(db, "@owner_tok", "owner", undefined, "owner@example.com");
+    const regRes = await call(app, env, "/oauth/mcp/register", { method: "POST", headers: { "cf-connecting-ip": "198.51.100.77" }, body: { redirect_uris: [redirectUri] } });
+    const reg = await regRes.json() as { client_id: string };
+    const authRes = await call(app, env, `/oauth/mcp/authorize?response_type=code&client_id=${reg.client_id}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${await challenge()}&code_challenge_method=S256&state=tokstate`);
+    expect(authRes.status).toBe(200);
+    const html = await authRes.text();
+    expect(html).toContain('name="owner_token"');
+    const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const pending = (authRes.headers.get("set-cookie") ?? "").split(";")[0];
+    const badPost = await app.request("https://api.snxwboard.app/oauth/mcp/authorize", {
+      method: "POST",
+      headers: { cookie: pending, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf, decision: "approve", owner_token: "snxw_wrong" }),
+    }, env);
+    expect(badPost.status).toBe(403);
+    const goodPost = await app.request("https://api.snxwboard.app/oauth/mcp/authorize", {
+      method: "POST",
+      headers: { cookie: pending, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf, decision: "approve", owner_token: ownerToken.token }),
+    }, env);
+    expect(goodPost.status).toBe(302);
+    const loc = new URL(goodPost.headers.get("location") ?? "");
+    expect(loc.searchParams.get("state")).toBe("tokstate");
+    expect(loc.searchParams.get("code")).toBeTruthy();
   });
 });
