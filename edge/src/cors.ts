@@ -51,7 +51,7 @@ function matchMcpOrigin(requestOrigin: string | undefined, path: string): string
   const normalized = normalizeOrigin(requestOrigin);
   if (!normalized) return null;
   const url = new URL(normalized);
-  const domains = ["gemini.google.com", "vertexaisearch.cloud.google.com", "oauth.googleusercontent.com", "business.gemini.google", "claude.ai", "chatgpt.com", "chat.openai.com"];
+  const domains = ["gemini.google.com", "vertexaisearch.cloud.google.com", "oauth.googleusercontent.com", "oauth-redirect.googleusercontent.com", "business.gemini.google", "claude.ai", "chatgpt.com", "chat.openai.com"];
   if (url.protocol === "https:" && domains.includes(url.hostname)) return normalized;
   if (url.protocol === "http:" && url.port && (url.hostname === "localhost" || url.hostname === "127.0.0.1")) return normalized;
   return null;

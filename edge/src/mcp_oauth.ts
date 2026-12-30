@@ -116,7 +116,7 @@ function redirectAllowed(env: Env, value: string, allowPatterns: boolean): boole
   if (!allowPatterns) return false;
   if (url.protocol === "http:") return Boolean(url.port) && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
   if (url.protocol !== "https:") return false;
-  const domains = ["vertexaisearch.cloud.google.com", "gemini.google.com", "oauth.googleusercontent.com", "business.gemini.google", "claude.ai", "chatgpt.com", "chat.openai.com"];
+  const domains = ["vertexaisearch.cloud.google.com", "gemini.google.com", "oauth.googleusercontent.com", "oauth-redirect.googleusercontent.com", "business.gemini.google", "claude.ai", "chatgpt.com", "chat.openai.com"];
   return domains.includes(url.hostname);
 }
 
