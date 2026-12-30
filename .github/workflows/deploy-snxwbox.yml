@@ -1,9 +1,6 @@
 name: deploy-snxwbox
 
 on:
-  push:
-    branches: [main]
-    paths: ["edge/**", "web/**", ".github/workflows/deploy-snxwbox.yml"]
   workflow_dispatch:
 
 concurrency:
