@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { app } from "../src/index";
 import { buildCookieHeader, signCookieValue } from "../src/auth";
 import { call, createTestContext, seedIdentity } from "./harness";
@@ -6,6 +6,11 @@ import type { Env } from "../src/types";
 
 const redirectUri = "https://gemini.google.com/oauth/callback";
 const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
 
 async function challenge(value = verifier): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -55,6 +60,20 @@ async function authRequest(env: Env, cookie: string, state = "test-state"): Prom
   return app.request(`/oauth/mcp/authorize?${params}`, { headers: { cookie } }, env);
 }
 
+async function authorizeDynamicClient(env: Env, cookie: string, clientId: string, redirect: string): Promise<string> {
+  const params = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirect, code_challenge: await challenge(), code_challenge_method: "S256", state: "dynamic-state" });
+  const consent = await app.request(`https://api.snxwboard.app/oauth/mcp/authorize?${params}`, { headers: { cookie } }, env);
+  expect(consent.status).toBe(200);
+  const pending = consent.headers.get("set-cookie")!.split(";")[0]!;
+  const csrf = /name="csrf" value="([^"]+)"/.exec(await consent.text())?.[1] ?? "";
+  const approved = await app.request("https://api.snxwboard.app/oauth/mcp/authorize", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", cookie: `${cookie}; ${pending}` },
+    body: new URLSearchParams({ csrf, decision: "approve" }),
+  }, env);
+  return new URL(approved.headers.get("location")!).searchParams.get("code")!;
+}
+
 describe("MCP OAuth 2.1", () => {
   it("serves discovery metadata and challenges unauthenticated MCP requests", async () => {
     const { env } = createTestContext();
@@ -83,6 +102,14 @@ describe("MCP OAuth 2.1", () => {
     }
   });
 
+  it("advertises api.snxwboard.app as the authorization server for the MCP resource", async () => {
+    const { env } = createTestContext();
+    const response = await app.request("https://mcp.snxwboard.app/.well-known/oauth-protected-resource", {}, env);
+    expect(await response.json()).toMatchObject({ resource: "https://mcp.snxwboard.app/mcp", authorization_servers: ["https://api.snxwboard.app"] });
+    const metadata = await app.request("https://mcp.snxwboard.app/.well-known/oauth-authorization-server", {}, env);
+    expect(await metadata.json()).toMatchObject({ issuer: "https://api.snxwboard.app", authorization_endpoint: "https://api.snxwboard.app/oauth/mcp/authorize", token_endpoint: "https://api.snxwboard.app/oauth/mcp/token", registration_endpoint: "https://api.snxwboard.app/oauth/mcp/register" });
+  });
+
   it("allows MCP client origins and required MCP headers through preflight", async () => {
     const { env } = createTestContext();
     const allowed = await call(app, env, "/mcp", { method: "OPTIONS", headers: { origin: "https://gemini.google.com", "access-control-request-method": "POST", "access-control-request-headers": "authorization,content-type,mcp-session-id,accept" } });
@@ -101,6 +128,62 @@ describe("MCP OAuth 2.1", () => {
     expect(denied.status).toBe(400);
     const subdomain = await call(app, env, "/oauth/mcp/register", { method: "POST", body: { redirect_uris: ["https://evil.gemini.google.com/callback"] } });
     expect(subdomain.status).toBe(400);
+  });
+
+  it("allows the exact Google and Gemini callback hosts", async () => {
+    const { env } = createTestContext();
+    for (const uri of ["https://oauth.googleusercontent.com/callback", "https://business.gemini.google/oauth/callback"]) {
+      const response = await call(app, env, "/oauth/mcp/register", { method: "POST", body: { redirect_uris: [uri] } });
+      expect(response.status).toBe(201);
+    }
+    for (const origin of ["https://oauth.googleusercontent.com", "https://business.gemini.google"]) {
+      const response = await call(app, env, "/mcp", { method: "OPTIONS", headers: { origin, "access-control-request-method": "POST" } });
+      expect(response.status).toBe(204);
+      expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+    }
+  });
+
+  it("supports a public PKCE DCR client and validates resource audience across api and mcp hosts", async () => {
+    const { env: base, db } = createTestContext();
+    const env = oauthEnv(base);
+    const cookie = await ownerCookie(db, env);
+    const registered = await call(app, env, "/oauth/mcp/register", { method: "POST", body: { redirect_uris: [redirectUri], token_endpoint_auth_method: "none" } });
+    expect(registered.status).toBe(201);
+    const client = await registered.json() as { client_id: string; client_secret?: string; token_endpoint_auth_method: string };
+    expect(client.token_endpoint_auth_method).toBe("none");
+    expect(client.client_secret).toBeUndefined();
+    const code = await authorizeDynamicClient(env, cookie, client.client_id, redirectUri);
+    const issued = await app.request("https://api.snxwboard.app/oauth/mcp/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id: client.client_id, code, redirect_uri: redirectUri, code_verifier: verifier, resource: "https://mcp.snxwboard.app/mcp" }),
+    }, env);
+    expect(issued.status).toBe(200);
+    const tokens = await issued.json() as { access_token: string };
+    const mcpResponse = await app.request("https://mcp.snxwboard.app/mcp", { method: "POST", headers: { authorization: `Bearer ${tokens.access_token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "public-oauth-test" } } }) }, env);
+    expect(mcpResponse.status).toBe(200);
+
+    const confidential = await call(app, env, "/oauth/mcp/register", { method: "POST", body: { redirect_uris: [redirectUri], token_endpoint_auth_method: "client_secret_post" } });
+    const confidentialClient = await confidential.json() as { client_id: string; client_secret: string };
+    const confidentialCode = await authorizeDynamicClient(env, cookie, confidentialClient.client_id, redirectUri);
+    const missingSecret = await formRequest(env, "/oauth/mcp/token", { grant_type: "authorization_code", client_id: confidentialClient.client_id, code: confidentialCode, redirect_uri: redirectUri, code_verifier: verifier });
+    expect(missingSecret.status).toBe(401);
+    const wrongResource = await formRequest(env, "/oauth/mcp/token", { grant_type: "authorization_code", client_id: confidentialClient.client_id, client_secret: confidentialClient.client_secret, code: confidentialCode, redirect_uri: redirectUri, code_verifier: verifier, resource: "https://attacker.example/mcp" });
+    expect(wrongResource.status).toBe(400);
+  });
+
+  it("returns MCP resume redirects to the API origin that owns the session cookie", async () => {
+    const { env: base } = createTestContext();
+    const env = { ...oauthEnv(base), GOOGLE_CLIENT_ID: "google-id", GOOGLE_CLIENT_SECRET: "google-secret" };
+    const start = await app.request("https://api.snxwboard.app/v1/auth/google/start?next=/oauth/mcp/authorize/resume", {}, env);
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    const stateCookie = start.headers.get("set-cookie")!.split(";")[0]!;
+    const base64Url = (value: string) => btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    const idToken = `${base64Url(JSON.stringify({ alg: "RS256" }))}.${base64Url(JSON.stringify({ iss: "https://accounts.google.com", aud: "google-id", email: "owner@example.com", email_verified: true, exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
+    globalThis.fetch = (async () => Response.json({ access_token: "google-token", id_token: idToken })) as typeof fetch;
+    const callback = await app.request(`https://api.snxwboard.app/v1/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, { headers: { cookie: stateCookie } }, env);
+    expect(callback.headers.get("location")).toBe("https://api.snxwboard.app/oauth/mcp/authorize/resume");
+    expect(callback.headers.get("set-cookie")).toContain("snxw_session=");
   });
 
   it("preserves an unauthenticated authorization request until Google sign-in resumes", async () => {

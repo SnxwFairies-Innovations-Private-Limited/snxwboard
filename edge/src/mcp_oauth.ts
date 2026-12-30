@@ -46,6 +46,23 @@ function origin(c: Context<AppEnv>): string {
   return new URL(c.req.url).origin;
 }
 
+function authServerOrigin(requestOrigin: string): string {
+  return requestOrigin === "https://mcp.snxwboard.app" ? "https://api.snxwboard.app" : requestOrigin;
+}
+
+function acceptedResources(requestOrigin: string): Set<string> {
+  if (requestOrigin === "https://api.snxwboard.app" || requestOrigin === "https://mcp.snxwboard.app") {
+    return new Set(["https://api.snxwboard.app/mcp", "https://mcp.snxwboard.app/mcp", "https://mcp.snxwboard.app"]);
+  }
+  return new Set([`${requestOrigin}/mcp`, requestOrigin]);
+}
+
+function resourcesAllowed(requestOrigin: string, params: URLSearchParams): boolean {
+  const requested = [...params.getAll("resource"), ...params.getAll("audience")];
+  const accepted = acceptedResources(requestOrigin);
+  return requested.every((value) => accepted.has(value));
+}
+
 function oauthError(_c: Context<AppEnv>, status: number, code: string, message: string): Response {
   return new Response(JSON.stringify({ error: code, error_description: message }), {
     status,
@@ -99,7 +116,7 @@ function redirectAllowed(env: Env, value: string, allowPatterns: boolean): boole
   if (!allowPatterns) return false;
   if (url.protocol === "http:") return Boolean(url.port) && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
   if (url.protocol !== "https:") return false;
-  const domains = ["vertexaisearch.cloud.google.com", "gemini.google.com", "claude.ai", "chatgpt.com", "chat.openai.com"];
+  const domains = ["vertexaisearch.cloud.google.com", "gemini.google.com", "oauth.googleusercontent.com", "business.gemini.google", "claude.ai", "chatgpt.com", "chat.openai.com"];
   return domains.includes(url.hostname);
 }
 
@@ -265,6 +282,7 @@ export async function handleMcpAuthorize(c: Context<AppEnv>): Promise<Response> 
     return new Response(null, { status: 302, headers: { location: location.toString(), "set-cookie": pendingCookie("", 0), "cache-control": "no-store" } });
   }
   const params = await requestParameters(c);
+  if (!resourcesAllowed(origin(c), params)) return oauthError(c, 400, "invalid_target", "Resource is not supported");
   const parsed = await authorizeRequest(c, params);
   if (parsed instanceof Response) return parsed;
   const identity = await authenticateRequest(c.req.raw, c.env);
@@ -306,10 +324,16 @@ export async function handleMcpRegister(c: Context<AppEnv>): Promise<Response> {
   }
   const unique = [...new Set(redirects as string[])];
   const clientId = `snxw_${secureRandom(18)}`;
-  const clientSecret = secureRandom(32);
+  const authMethod = raw.token_endpoint_auth_method === undefined
+    ? "none"
+    : raw.token_endpoint_auth_method;
+  if (authMethod !== "none" && authMethod !== "client_secret_post" && authMethod !== "client_secret_basic") {
+    return oauthError(c, 400, "invalid_client_metadata", "Token endpoint authentication method is not supported");
+  }
+  const clientSecret = authMethod === "none" ? null : secureRandom(32);
   await c.env.DB.prepare("INSERT INTO mcp_oauth_clients (client_id, client_secret_hash, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)")
-    .bind(clientId, await sha256Hex(clientSecret), JSON.stringify(unique), new Date().toISOString()).run();
-  return c.json({ client_id: clientId, client_secret: clientSecret, client_id_issued_at: Math.floor(Date.now() / 1000), client_secret_expires_at: 0, redirect_uris: unique, token_endpoint_auth_method: "client_secret_post", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }, 201);
+    .bind(clientId, clientSecret ? await sha256Hex(clientSecret) : null, JSON.stringify(unique), new Date().toISOString()).run();
+  return c.json({ client_id: clientId, ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}), client_id_issued_at: Math.floor(Date.now() / 1000), redirect_uris: unique, token_endpoint_auth_method: authMethod, grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }, 201);
 }
 
 async function accessToken(env: Env, identity: Identity): Promise<string> {
@@ -335,14 +359,13 @@ async function rotateRefreshToken(
   scope: string,
 ): Promise<{ tokens: Record<string, unknown> | null; consumed: boolean }> {
   const refresh = `snxr_${secureRandom()}`;
-  const marker = `rotation:${secureRandom(16)}`;
   const now = Math.floor(Date.now() / 1000);
   const access = await accessToken(env, identity);
   const results = await env.DB.batch([
     env.DB.prepare("UPDATE mcp_oauth_refresh_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?")
-      .bind(marker, tokenHash, now),
+      .bind(now, tokenHash, now),
     env.DB.prepare("INSERT INTO mcp_oauth_refresh_tokens (token_hash, family_id, client_id, subject_identity_id, scope, expires_at) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM mcp_oauth_refresh_tokens WHERE token_hash = ? AND consumed_at = ? AND revoked_at IS NULL)")
-      .bind(await sha256Hex(refresh), familyId, clientId, identity.id, scope, now + REFRESH_TTL, tokenHash, marker),
+      .bind(await sha256Hex(refresh), familyId, clientId, identity.id, scope, now + REFRESH_TTL, tokenHash, now),
   ]);
   if (results[0]?.meta.changes !== 1 || results[1]?.meta.changes !== 1) {
     await env.DB.prepare("UPDATE mcp_oauth_refresh_tokens SET revoked_at = ? WHERE family_id = ?")
@@ -354,6 +377,7 @@ async function rotateRefreshToken(
 
 export async function handleMcpToken(c: Context<AppEnv>): Promise<Response> {
   const params = await requestParameters(c);
+  if (!resourcesAllowed(origin(c), params)) return oauthError(c, 400, "invalid_target", "Resource is not supported");
   const grantType = params.get("grant_type") ?? "";
   const clientId = params.get("client_id") ?? getBasicCredentials(c.req.header("authorization"))?.id ?? "";
   const client = clientId ? await lookupClient(c.env, clientId) : null;
@@ -400,10 +424,10 @@ export async function handleMcpToken(c: Context<AppEnv>): Promise<Response> {
 
 export function handleProtectedResourceMetadata(c: Context<AppEnv>): Response {
   const base = origin(c);
-  return c.json({ resource: `${base}/mcp`, authorization_servers: [base], bearer_methods_supported: ["header"], scopes_supported: SCOPE_VALUES });
+  return c.json({ resource: `${base}/mcp`, authorization_servers: [authServerOrigin(base)], bearer_methods_supported: ["header"], scopes_supported: SCOPE_VALUES });
 }
 
 export function handleAuthorizationServerMetadata(c: Context<AppEnv>): Response {
-  const base = origin(c);
-  return c.json({ issuer: base, authorization_endpoint: `${base}/oauth/mcp/authorize`, token_endpoint: `${base}/oauth/mcp/token`, registration_endpoint: `${base}/oauth/mcp/register`, response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"], scopes_supported: SCOPE_VALUES });
+  const base = authServerOrigin(origin(c));
+  return c.json({ issuer: base, authorization_endpoint: `${base}/oauth/mcp/authorize`, token_endpoint: `${base}/oauth/mcp/token`, registration_endpoint: `${base}/oauth/mcp/register`, response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"], scopes_supported: SCOPE_VALUES });
 }

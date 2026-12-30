@@ -500,7 +500,8 @@ function providerCallback(provider: OAuthProvider) {
       detail: { email, workspace_id: identity.workspace_id },
       workspace_id: identity.workspace_id,
     }).run();
-    return redirectWithCookie(`${webAppOrigin(c.env)}${stored.next}`, [
+    const redirectOrigin = stored.next.startsWith("/oauth/mcp/") ? requestOrigin(c) : webAppOrigin(c.env);
+    return redirectWithCookie(`${redirectOrigin}${stored.next}`, [
       sessionCookie,
       buildCookieHeader(OAUTH_STATE_COOKIE_NAME, "", 0, "Lax"),
     ]);
