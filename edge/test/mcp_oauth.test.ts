@@ -132,7 +132,7 @@ describe("MCP OAuth 2.1", () => {
 
   it("allows the exact Google and Gemini callback hosts", async () => {
     const { env } = createTestContext();
-    for (const uri of ["https://oauth.googleusercontent.com/callback", "https://business.gemini.google/oauth/callback"]) {
+    for (const uri of ["https://oauth.googleusercontent.com/callback", "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test", "https://business.gemini.google/oauth/callback"]) {
       const response = await call(app, env, "/oauth/mcp/register", { method: "POST", body: { redirect_uris: [uri] } });
       expect(response.status).toBe(201);
     }
