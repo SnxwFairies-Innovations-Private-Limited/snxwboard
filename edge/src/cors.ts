@@ -4,7 +4,7 @@ import { errorBody } from "./http";
 
 const CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS =
-  "Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control, X-Snxw-Csrf";
+  "Authorization, Content-Type, Last-Event-ID, Accept, Cache-Control, X-Snxw-Csrf, Mcp-Session-Id";
 const CORS_MAX_AGE = "600";
 
 function normalizeOrigin(raw: string): string | null {
@@ -42,6 +42,21 @@ function matchAllowedOrigin(
   return allowed.has(normalized) ? normalized : null;
 }
 
+function isMcpCorsPath(path: string): boolean {
+  return path === "/mcp" || path.startsWith("/oauth/mcp/") || path.startsWith("/.well-known/");
+}
+
+function matchMcpOrigin(requestOrigin: string | undefined, path: string): string | null {
+  if (!requestOrigin || !isMcpCorsPath(path)) return null;
+  const normalized = normalizeOrigin(requestOrigin);
+  if (!normalized) return null;
+  const url = new URL(normalized);
+  const domains = ["gemini.google.com", "vertexaisearch.cloud.google.com", "oauth.googleusercontent.com", "business.gemini.google", "claude.ai", "chatgpt.com", "chat.openai.com"];
+  if (url.protocol === "https:" && domains.includes(url.hostname)) return normalized;
+  if (url.protocol === "http:" && url.port && (url.hostname === "localhost" || url.hostname === "127.0.0.1")) return normalized;
+  return null;
+}
+
 function nextVaryValue(current: string | null): string | null {
   if (!current) return "Origin";
   const values = current.split(",").map((part) => part.trim().toLowerCase());
@@ -51,7 +66,8 @@ function nextVaryValue(current: string | null): string | null {
 
 export const corsMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   const origin = c.req.header("origin");
-  const allowedOrigin = matchAllowedOrigin(origin, c.env.CORS_ALLOWED_ORIGINS);
+  const configuredOrigin = matchAllowedOrigin(origin, c.env.CORS_ALLOWED_ORIGINS);
+  const allowedOrigin = configuredOrigin ?? matchMcpOrigin(origin, c.req.path);
 
   if (c.req.method === "OPTIONS") {
     if (!allowedOrigin) {
@@ -61,7 +77,7 @@ export const corsMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
       status: 204,
       headers: {
         "access-control-allow-origin": allowedOrigin,
-        "access-control-allow-credentials": "true",
+        ...(configuredOrigin ? { "access-control-allow-credentials": "true" } : {}),
         "access-control-allow-methods": CORS_ALLOW_METHODS,
         "access-control-allow-headers": CORS_ALLOW_HEADERS,
         "access-control-max-age": CORS_MAX_AGE,
@@ -75,7 +91,8 @@ export const corsMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
 
   if (allowedOrigin) {
     c.header("access-control-allow-origin", allowedOrigin);
-    c.header("access-control-allow-credentials", "true");
+    if (configuredOrigin) c.header("access-control-allow-credentials", "true");
+    c.header("access-control-expose-headers", "Mcp-Session-Id, WWW-Authenticate");
     const vary = nextVaryValue(c.res.headers.get("vary"));
     if (vary) {
       c.header("vary", vary);

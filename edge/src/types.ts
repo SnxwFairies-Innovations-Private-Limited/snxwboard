@@ -57,6 +57,9 @@ export interface Env {
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
   WEB_APP_URL?: string;
+  MCP_OAUTH_CLIENT_ID?: string;
+  MCP_OAUTH_CLIENT_SECRET?: string;
+  MCP_OAUTH_ALLOWED_REDIRECT_URIS?: string;
 }
 
 interface AppVars {

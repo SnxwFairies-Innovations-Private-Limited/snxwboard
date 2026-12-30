@@ -135,6 +135,14 @@ import {
 } from "./team";
 import { handleMcp } from "./mcp";
 import {
+  handleAuthorizationServerMetadata,
+  handleMcpAuthorize,
+  handleMcpAuthorizeResume,
+  handleMcpRegister,
+  handleMcpToken,
+  handleProtectedResourceMetadata,
+} from "./mcp_oauth";
+import {
   handleDeviceApprove,
   handleDeviceDeny,
   handleDeviceInfo,
@@ -460,6 +468,7 @@ app.use("/v1/*", async (c, next) => {
   }
   return next();
 });
+app.use("/mcp", requireAuth, rateLimit, enforceBoardView, cookieCsrfMiddleware);
 app.use("/mcp/*", requireAuth, rateLimit, enforceBoardView, cookieCsrfMiddleware);
 
 app.get("/health", (c) => c.json({ ok: true, service: "snxwboard-edge" }));
@@ -467,6 +476,15 @@ app.get("/robots.txt", (c) =>
   isSnxwboxStaging(c.env) ? c.text("User-agent: *\nDisallow: /\n") : c.notFound(),
 );
 app.post(SNXWBOX_RESET_PATH, handleSnxwboxReset);
+
+app.get("/.well-known/oauth-protected-resource", handleProtectedResourceMetadata);
+app.get("/.well-known/oauth-protected-resource/mcp", handleProtectedResourceMetadata);
+app.get("/.well-known/oauth-authorization-server", handleAuthorizationServerMetadata);
+app.get("/oauth/mcp/authorize", handleMcpAuthorize);
+app.post("/oauth/mcp/authorize", handleMcpAuthorize);
+app.get("/oauth/mcp/authorize/resume", handleMcpAuthorizeResume);
+app.post("/oauth/mcp/register", handleMcpRegister);
+app.post("/oauth/mcp/token", handleMcpToken);
 
 app.post("/v1/ops/events", handleOpsEvent);
 app.get("/v1/ops/events", handleListOpsEvents);

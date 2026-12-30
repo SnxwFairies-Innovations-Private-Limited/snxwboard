@@ -215,7 +215,7 @@ async function identityForStagingVisitor(env: Env): Promise<Identity | null> {
   return toIdentity(row, "access");
 }
 
-export type SigningPurpose = "session" | "ws-ticket" | "oauth-state" | "device-grant" | "device-ops";
+export type SigningPurpose = "session" | "ws-ticket" | "oauth-state" | "device-grant" | "device-ops" | "mcp-access";
 
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
   let binary = "";
@@ -359,6 +359,20 @@ export async function authenticateRequest(request: Request, env: Env): Promise<I
   if (bearer) {
     if (bearer.startsWith(DEVICE_TOKEN_PREFIX)) return identityForDeviceToken(env.DB, bearer);
     if (bearer.startsWith(SESSION_TOKEN_PREFIX)) return identityForSession(env.DB, bearer);
+    if (bearer.startsWith("snxm_")) {
+      const secret = env.SESSION_SECRET?.trim();
+      if (!secret) return null;
+      const text = await verifyCookieValue(bearer.slice(5), secret, "mcp-access");
+      if (!text) return null;
+      try {
+        const payload = JSON.parse(text) as { typ?: unknown; sub?: unknown; exp?: unknown };
+        if (payload.typ !== "mcp-access" || typeof payload.sub !== "string" || typeof payload.exp !== "number" || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+        const identity = await identityForId(env.DB, payload.sub);
+        return identity ? { ...identity, auth_method: "bearer" } : null;
+      } catch {
+        return null;
+      }
+    }
     return identityForToken(env.DB, bearer);
   }
 
@@ -388,6 +402,10 @@ export async function authenticateRequest(request: Request, env: Env): Promise<I
 export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const identity = await authenticateRequest(c.req.raw, c.env);
   if (!identity) {
+    if (c.req.path === "/mcp") {
+      const metadata = `${new URL(c.req.url).origin}/.well-known/oauth-protected-resource`;
+      c.header("www-authenticate", `Bearer realm="snxwboard", resource_metadata="${metadata}"`);
+    }
     return c.json(errorBody("unauthorized", "A valid bearer token or Access JWT is required"), 401);
   }
   c.set("identity", identity);
