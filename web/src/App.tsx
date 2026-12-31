@@ -20,6 +20,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { SignInScreen } from './components/SignInScreen';
+import { StudioDashboard } from './components/StudioDashboard';
 import { StagingBanner } from './components/StagingBanner';
 import { Toast, useToast } from './components/Toast';
 import {
@@ -417,7 +418,7 @@ export function App(props: AppProps) {
   const [config, setConfig] = useState<ConnectionConfig>(() => initialConfig ?? loadInitialConfig());
   const [sessionToken, setSessionToken] = useState<string>(() => initialToken ?? loadSessionToken());
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
-  const [activeTab, setActiveTab] = useState<SurfaceTab>(initialTab ?? 'inbox');
+  const [activeTab, setActiveTab] = useState<SurfaceTab | 'overview'>(initialTab ?? 'overview');
   const [identity, setIdentity] = useState<AuthMe | null>(null);
   const [authPhase, setAuthPhase] = useState<'checking' | 'authenticated' | 'unauthenticated'>(() =>
     (initialToken ?? loadSessionToken()).trim() ? 'authenticated' : 'checking',
@@ -1185,7 +1186,8 @@ export function App(props: AppProps) {
   const activePresenceCount = presence.filter((n) => n.status !== 'offline').length;
   const availableHandles = useMemo(() => presence.map((p) => p.handle), [presence]);
 
-  const tabs: { id: SurfaceTab; label: string; shortLabel?: string; count?: number; icon: typeof Inbox }[] = [
+  const tabs: { id: SurfaceTab | 'overview'; label: string; shortLabel?: string; count?: number; icon: typeof Inbox }[] = [
+    { id: 'overview', label: 'Overview', icon: Activity },
     { id: 'documents', label: 'Documents', shortLabel: 'Docs', count: notes.length || undefined, icon: FileText },
     { id: 'inbox', label: 'Review Inbox', shortLabel: 'Inbox', count: needsYouCards.length, icon: Inbox },
     { id: 'tasks', label: 'Tasks', count: overdueTasks || undefined, icon: Building2 },
@@ -1213,6 +1215,52 @@ export function App(props: AppProps) {
         isStaging={isStaging}
         onTokenSubmit={handleTokenSubmit}
       />
+    );
+  }
+
+  if (activeTab === 'overview') {
+    return (
+      <>
+        <StudioDashboard
+          cards={cards}
+          runs={runs}
+          presence={presence}
+          streamStatus={streamStatus}
+          identity={identity}
+          apiUrl={config.apiUrl}
+          authMode={config.authMode}
+          busyCardId={busyCardId}
+          onNavigate={setActiveTab}
+          onNewRun={() => setCaptureOpen(true)}
+          onApprove={(card) => void handleDecision(card.id, buildDecisionPayload('approve'))}
+          onInspect={(cardId) => {
+            setSelectedInboxCardId(cardId);
+            setActiveTab('inbox');
+          }}
+          onSignOut={() => void handleLogout()}
+          onSaveApiUrl={(nextUrl) => {
+            const safeUrl = sanitizeApiBaseUrl(nextUrl);
+            if (!safeUrl) {
+              showToast('Enter a valid HTTPS edge API endpoint.');
+              return;
+            }
+            handleSaveConfig({ ...config, apiUrl: safeUrl });
+          }}
+        />
+        <Toast toast={toast} onHide={hideToast} />
+        {captureOpen && (
+          <ChunkLoadErrorBoundary label="Quick Capture">
+            <Suspense fallback={<ModalLoadingOverlay label="Opening Quick Capture…" />}>
+              <QuickCaptureModal
+                open={captureOpen}
+                onClose={() => setCaptureOpen(false)}
+                availableHandles={availableHandles}
+                onSubmit={handleQuickCaptureSubmit}
+              />
+            </Suspense>
+          </ChunkLoadErrorBoundary>
+        )}
+      </>
     );
   }
 
@@ -1309,9 +1357,9 @@ export function App(props: AppProps) {
                 <button
                   key={tab.id}
                   type="button"
-                  onPointerEnter={() => prefetchTab(tab.id)}
-                  onFocus={() => prefetchTab(tab.id)}
-                  onTouchStart={() => prefetchTab(tab.id)}
+                  onPointerEnter={() => { if (tab.id !== 'overview') prefetchTab(tab.id); }}
+                  onFocus={() => { if (tab.id !== 'overview') prefetchTab(tab.id); }}
+                  onTouchStart={() => { if (tab.id !== 'overview') prefetchTab(tab.id); }}
                   onClick={() => setActiveTab(tab.id)}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition ${
                     isActive
@@ -1563,9 +1611,9 @@ export function App(props: AppProps) {
             <button
               key={tab.id}
               type="button"
-              onPointerEnter={() => prefetchTab(tab.id)}
-              onFocus={() => prefetchTab(tab.id)}
-              onTouchStart={() => prefetchTab(tab.id)}
+              onPointerEnter={() => { if (tab.id !== 'overview') prefetchTab(tab.id); }}
+              onFocus={() => { if (tab.id !== 'overview') prefetchTab(tab.id); }}
+              onTouchStart={() => { if (tab.id !== 'overview') prefetchTab(tab.id); }}
               onClick={() => setActiveTab(tab.id)}
               className={`flex flex-col items-center justify-center gap-1 py-2.5 text-[11px] font-medium ${
                 isActive ? 'text-ink font-semibold' : 'text-ink-muted'
