@@ -1,8 +1,7 @@
 name: Nightly Full CI (WS2)
 
 on:
-  schedule:
-    - cron: '45 23 * * *' # 05:15 IST on WS2
+  # schedule disabled (Jan 2027 WS2 retirement / quota guardrail — manual workflow_dispatch only)
   workflow_dispatch:
 
 concurrency:
